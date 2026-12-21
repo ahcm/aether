@@ -1,0 +1,445 @@
+#![forbid(unsafe_code)]
+
+//! Aether Client SDK for Policy Broker (control plane) and Compositor (data plane).
+
+use std::io;
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::path::Path;
+
+use aether_wire::{
+    BrokerMsg, CapabilityId, CapabilityScope, ColorMeta, CompositorMsg, ErrorCode,
+    FRAME_HEADER_LEN, Handle, IdentityId, MAX_PAYLOAD_BYTES, ProtectionFlags, Rect, SemanticNode,
+    SeqPacketStream, ShmMemfd, Stratum, SyncFence, Token,
+};
+
+#[derive(Debug)]
+pub enum ClientError {
+    Io(io::Error),
+    Wire(aether_wire::WireError),
+    Denied { code: ErrorCode, reason: String },
+    UnexpectedReply(&'static str),
+}
+
+impl From<io::Error> for ClientError {
+    fn from(e: io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
+impl From<aether_wire::WireError> for ClientError {
+    fn from(e: aether_wire::WireError) -> Self {
+        Self::Wire(e)
+    }
+}
+
+pub struct BrokerClient {
+    stream: SeqPacketStream,
+    rx_buf: Vec<u8>,
+}
+
+impl BrokerClient {
+    pub fn connect(path: &Path) -> io::Result<Self> {
+        Ok(Self::from_stream(SeqPacketStream::connect(path)?))
+    }
+
+    pub fn from_stream(stream: SeqPacketStream) -> Self {
+        Self {
+            stream,
+            rx_buf: vec![0u8; MAX_PAYLOAD_BYTES + FRAME_HEADER_LEN],
+        }
+    }
+
+    pub fn send_request(&mut self, msg: &BrokerMsg) -> Result<(), ClientError> {
+        let bytes = msg.encode()?;
+        self.stream.send_packet(&bytes, &[])?;
+        Ok(())
+    }
+
+    pub fn recv_reply(&mut self) -> Result<BrokerMsg, ClientError> {
+        let mut fds = Vec::new();
+        let n = self.stream.recv_packet(&mut self.rx_buf, &mut fds)?;
+        if n == 0 {
+            return Err(ClientError::Io(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "broker closed connection",
+            )));
+        }
+        Ok(BrokerMsg::decode(&self.rx_buf[..n], fds.len())?)
+    }
+
+    pub fn roundtrip(&mut self, msg: &BrokerMsg) -> Result<BrokerMsg, ClientError> {
+        self.send_request(msg)?;
+        self.recv_reply()
+    }
+
+    pub fn authenticate(&mut self) -> Result<(IdentityId, Token), ClientError> {
+        match self.roundtrip(&BrokerMsg::Authenticate)? {
+            BrokerMsg::Authenticated {
+                identity,
+                session_token,
+            } => Ok((identity, session_token)),
+            BrokerMsg::Denied { code, reason } => Err(ClientError::Denied { code, reason }),
+            _ => Err(ClientError::UnexpectedReply("Authenticate")),
+        }
+    }
+
+    pub fn authenticate_sub_identity(
+        &mut self,
+        session_token: Token,
+    ) -> Result<(IdentityId, Token), ClientError> {
+        match self.roundtrip(&BrokerMsg::AuthenticateSubIdentity { session_token })? {
+            BrokerMsg::Authenticated {
+                identity,
+                session_token,
+            } => Ok((identity, session_token)),
+            BrokerMsg::Denied { code, reason } => Err(ClientError::Denied { code, reason }),
+            _ => Err(ClientError::UnexpectedReply("AuthenticateSubIdentity")),
+        }
+    }
+
+    pub fn delegate_sub_identity(
+        &mut self,
+        label: impl Into<String>,
+        allowed_scopes: Vec<CapabilityScope>,
+    ) -> Result<(IdentityId, Token), ClientError> {
+        match self.roundtrip(&BrokerMsg::DelegateSubIdentity {
+            label: label.into(),
+            allowed_scopes,
+        })? {
+            BrokerMsg::SubIdentityIssued {
+                identity,
+                session_token,
+            } => Ok((identity, session_token)),
+            BrokerMsg::Denied { code, reason } => Err(ClientError::Denied { code, reason }),
+            _ => Err(ClientError::UnexpectedReply("DelegateSubIdentity")),
+        }
+    }
+
+    pub fn request_capability(
+        &mut self,
+        scope: CapabilityScope,
+        ttl_frames: u64,
+    ) -> Result<(CapabilityId, u64, Token), ClientError> {
+        match self.roundtrip(&BrokerMsg::RequestCapability { scope, ttl_frames })? {
+            BrokerMsg::CapabilityGranted {
+                cap_id,
+                epoch,
+                activation_token,
+            } => Ok((cap_id, epoch, activation_token)),
+            BrokerMsg::Denied { code, reason } => Err(ClientError::Denied { code, reason }),
+            _ => Err(ClientError::UnexpectedReply("RequestCapability")),
+        }
+    }
+
+    pub fn revoke_capability(&mut self, cap_id: CapabilityId) -> Result<u64, ClientError> {
+        match self.roundtrip(&BrokerMsg::RevokeCapability { cap_id })? {
+            BrokerMsg::Revoked { epoch, .. } => Ok(epoch),
+            BrokerMsg::Denied { code, reason } => Err(ClientError::Denied { code, reason }),
+            _ => Err(ClientError::UnexpectedReply("RevokeCapability")),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct CapturedFrame {
+    pub frame_seq: u64,
+    pub width: u32,
+    pub height: u32,
+    pub stride: u32,
+    pub redacted: bool,
+    pub shm: ShmMemfd,
+}
+
+impl CapturedFrame {
+    pub fn pixel(&self, x: u32, y: u32) -> io::Result<u32> {
+        let map = self.shm.map_read_only()?;
+        let off = (y as usize) * (self.stride as usize) + (x as usize) * 4;
+        let s = map.as_slice();
+        Ok(u32::from_le_bytes([
+            s[off],
+            s[off + 1],
+            s[off + 2],
+            s[off + 3],
+        ]))
+    }
+}
+
+pub struct CommitParams<'a> {
+    pub surface_handle: Handle,
+    pub width: u32,
+    pub height: u32,
+    pub stride: u32,
+    pub pos_x: i32,
+    pub pos_y: i32,
+    pub damage: Rect,
+    pub color: ColorMeta,
+    pub protection: ProtectionFlags,
+    pub semantic: Option<SemanticNode>,
+    pub buffer: Option<&'a ShmMemfd>,
+    pub acquire_fence: Option<&'a SyncFence>,
+    pub release_fence: Option<&'a SyncFence>,
+}
+
+pub struct CompositorClient {
+    stream: SeqPacketStream,
+    rx_buf: Vec<u8>,
+}
+
+impl CompositorClient {
+    pub fn connect(path: &Path) -> io::Result<Self> {
+        Ok(Self::from_stream(SeqPacketStream::connect(path)?))
+    }
+
+    pub fn from_stream(stream: SeqPacketStream) -> Self {
+        Self {
+            stream,
+            rx_buf: vec![0u8; MAX_PAYLOAD_BYTES + FRAME_HEADER_LEN],
+        }
+    }
+
+    pub fn send_request(
+        &mut self,
+        msg: &CompositorMsg,
+        fds: &[BorrowedFd<'_>],
+    ) -> Result<(), ClientError> {
+        let bytes = msg.encode()?;
+        self.stream.send_packet(&bytes, fds)?;
+        Ok(())
+    }
+
+    pub fn recv_reply(&mut self) -> Result<(CompositorMsg, Vec<OwnedFd>), ClientError> {
+        let mut fds = Vec::new();
+        let n = self.stream.recv_packet(&mut self.rx_buf, &mut fds)?;
+        if n == 0 {
+            return Err(ClientError::Io(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "compositor closed connection",
+            )));
+        }
+        let msg = CompositorMsg::decode(&self.rx_buf[..n], fds.len())?;
+        Ok((msg, fds))
+    }
+
+    pub fn roundtrip(
+        &mut self,
+        msg: &CompositorMsg,
+        fds: &[BorrowedFd<'_>],
+    ) -> Result<(CompositorMsg, Vec<OwnedFd>), ClientError> {
+        self.send_request(msg, fds)?;
+        self.recv_reply()
+    }
+
+    pub fn hello(&mut self, session_token: Token) -> Result<(IdentityId, u32, u32), ClientError> {
+        match self.roundtrip(&CompositorMsg::Hello { session_token }, &[])?.0 {
+            CompositorMsg::Welcome {
+                identity,
+                output_width,
+                output_height,
+            } => Ok((identity, output_width, output_height)),
+            CompositorMsg::Error { code, message } => Err(ClientError::Denied {
+                code,
+                reason: message,
+            }),
+            _ => Err(ClientError::UnexpectedReply("Hello")),
+        }
+    }
+
+    pub fn activate_capability(&mut self, activation_token: Token) -> Result<Handle, ClientError> {
+        match self
+            .roundtrip(
+                &CompositorMsg::ActivateCapability { activation_token },
+                &[],
+            )?
+            .0
+        {
+            CompositorMsg::CapabilityActivated { handle } => Ok(handle),
+            CompositorMsg::Error { code, message } => Err(ClientError::Denied {
+                code,
+                reason: message,
+            }),
+            _ => Err(ClientError::UnexpectedReply("ActivateCapability")),
+        }
+    }
+
+    pub fn create_surface(
+        &mut self,
+        cap_handle: Handle,
+        stratum: Stratum,
+    ) -> Result<(Handle, u64), ClientError> {
+        match self
+            .roundtrip(
+                &CompositorMsg::CreateSurface {
+                    cap_handle,
+                    stratum,
+                },
+                &[],
+            )?
+            .0
+        {
+            CompositorMsg::SurfaceCreated {
+                surface_handle,
+                surface_id,
+            } => Ok((surface_handle, surface_id)),
+            CompositorMsg::Error { code, message } => Err(ClientError::Denied {
+                code,
+                reason: message,
+            }),
+            _ => Err(ClientError::UnexpectedReply("CreateSurface")),
+        }
+    }
+
+    pub fn commit_surface(&mut self, params: CommitParams<'_>) -> Result<u64, ClientError> {
+        let mut fds = Vec::new();
+        if let Some(b) = params.buffer {
+            fds.push(b.as_fd());
+        }
+        if let Some(a) = params.acquire_fence {
+            fds.push(a.as_fd());
+        }
+        if let Some(r) = params.release_fence {
+            fds.push(r.as_fd());
+        }
+        let msg = CompositorMsg::CommitSurface {
+            surface_handle: params.surface_handle,
+            width: params.width,
+            height: params.height,
+            stride: params.stride,
+            pos_x: params.pos_x,
+            pos_y: params.pos_y,
+            damage: params.damage,
+            color: params.color,
+            protection: params.protection,
+            semantic: params.semantic,
+            has_buffer: params.buffer.is_some(),
+            has_acquire_fence: params.acquire_fence.is_some(),
+            has_release_fence: params.release_fence.is_some(),
+        };
+        match self.roundtrip(&msg, &fds)?.0 {
+            CompositorMsg::CommitAccepted { commit_seq } => Ok(commit_seq),
+            CompositorMsg::Error { code, message } => Err(ClientError::Denied {
+                code,
+                reason: message,
+            }),
+            _ => Err(ClientError::UnexpectedReply("CommitSurface")),
+        }
+    }
+
+    pub fn set_layout(
+        &mut self,
+        cap_handle: Handle,
+        target_surface_id: u64,
+        rect: Rect,
+        dry_run: bool,
+    ) -> Result<(bool, bool, String), ClientError> {
+        match self
+            .roundtrip(
+                &CompositorMsg::SetLayout {
+                    cap_handle,
+                    target_surface_id,
+                    rect,
+                    dry_run,
+                },
+                &[],
+            )?
+            .0
+        {
+            CompositorMsg::LayoutResult {
+                applied,
+                valid,
+                reason,
+            } => Ok((applied, valid, reason)),
+            CompositorMsg::Error { code, message } => Err(ClientError::Denied {
+                code,
+                reason: message,
+            }),
+            _ => Err(ClientError::UnexpectedReply("SetLayout")),
+        }
+    }
+
+    pub fn poll_capture(&mut self, cap_handle: Handle) -> Result<Option<CapturedFrame>, ClientError> {
+        let (msg, mut fds) = self.roundtrip(&CompositorMsg::PollCapture { cap_handle }, &[])?;
+        match msg {
+            CompositorMsg::CaptureFrame {
+                frame_seq,
+                width,
+                height,
+                stride,
+                redacted,
+            } => {
+                let fd = fds
+                    .pop()
+                    .ok_or(ClientError::UnexpectedReply("missing capture fd"))?;
+                let shm = ShmMemfd::from_owned_fd(fd, (stride as usize) * (height as usize))?;
+                Ok(Some(CapturedFrame {
+                    frame_seq,
+                    width,
+                    height,
+                    stride,
+                    redacted,
+                    shm,
+                }))
+            }
+            CompositorMsg::NoFrame => Ok(None),
+            CompositorMsg::Error { code, message } => Err(ClientError::Denied {
+                code,
+                reason: message,
+            }),
+            _ => Err(ClientError::UnexpectedReply("PollCapture")),
+        }
+    }
+
+    pub fn query_semantics(
+        &mut self,
+        cap_handle: Handle,
+    ) -> Result<Vec<(u64, SemanticNode)>, ClientError> {
+        match self
+            .roundtrip(&CompositorMsg::QuerySemantics { cap_handle }, &[])?
+            .0
+        {
+            CompositorMsg::SemanticsSnapshot { nodes } => Ok(nodes),
+            CompositorMsg::Error { code, message } => Err(ClientError::Denied {
+                code,
+                reason: message,
+            }),
+            _ => Err(ClientError::UnexpectedReply("QuerySemantics")),
+        }
+    }
+
+    pub fn poll_feedback(
+        &mut self,
+        surface_handle: Handle,
+    ) -> Result<Option<(u64, u64, u64, bool)>, ClientError> {
+        match self
+            .roundtrip(&CompositorMsg::PollFeedback { surface_handle }, &[])?
+            .0
+        {
+            CompositorMsg::PresentationFeedback {
+                frame_seq,
+                timestamp_ns,
+                commit_seq,
+                dropped,
+            } => Ok(Some((frame_seq, timestamp_ns, commit_seq, dropped))),
+            CompositorMsg::NoFeedback => Ok(None),
+            CompositorMsg::Error { code, message } => Err(ClientError::Denied {
+                code,
+                reason: message,
+            }),
+            _ => Err(ClientError::UnexpectedReply("PollFeedback")),
+        }
+    }
+}
+
+/// Allocates a `ShmMemfd` filled with a solid ARGB8888 color.
+pub fn solid_shm_buffer(width: u32, height: u32, argb: u32) -> io::Result<ShmMemfd> {
+    let bytes = (width as usize) * (height as usize) * 4;
+    let shm = ShmMemfd::create(bytes)?;
+    {
+        let mut map = shm.map_mut()?;
+        let dst = map.as_mut_slice();
+        let px = argb.to_le_bytes();
+        for chunk in dst.chunks_exact_mut(4) {
+            chunk.copy_from_slice(&px);
+        }
+    }
+    Ok(shm)
+}

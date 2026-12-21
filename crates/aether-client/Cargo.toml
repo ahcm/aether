@@ -1,0 +1,11 @@
+[package]
+name = "aether-client"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+aether-wire = { path = "../aether-wire" }
+
+[dev-dependencies]
+aether-broker = { path = "../aether-broker" }
+aether-compositor = { path = "../aether-compositor" }

@@ -1,0 +1,19 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/aether-wire",
+    "crates/aether-broker",
+    "crates/aether-compositor",
+    "crates/aether-client",
+]
+
+[package]
+name = "aether"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+aether-wire = { path = "crates/aether-wire" }
+aether-broker = { path = "crates/aether-broker" }
+aether-compositor = { path = "crates/aether-compositor" }
+aether-client = { path = "crates/aether-client" }
