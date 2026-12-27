@@ -16,5 +16,5 @@
 ## Profiles
 - [x] Profile A: Hardware-encoded low-latency capture stream and damage-rect delta encoding.
 - [x] Profile B: Boundary Broker prototype for `virtio-gpu` / `vhost-user` non-transitive capability translation and hop metadata.
-- [ ] Profile C: Protected DMA-BUF heap routing and SEV/TDX attested bounce-buffer interface.
-- [ ] Profile D: Spatial/XR `drm-lease` and reprojection timing hooks.
+- [x] Profile C: Protected DMA-BUF heap routing and SEV/TDX attested bounce-buffer interface.
+- [x] Profile D: Spatial/XR `drm-lease` and reprojection timing hooks.

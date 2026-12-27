@@ -14,8 +14,9 @@ use aether_kms::{
     modifier,
 };
 use aether_profiles::{
-    BoundaryBroker, CaptureInput, DeltaStreamDecoder, DeltaStreamEncoder, HopMetadata,
-    VideoEncoder, VirtioSceneFragment, VmBoundaryPolicy, VmId,
+    BoundaryBroker, CaptureInput, ConfidentialBounceChannel, DeltaStreamDecoder,
+    DeltaStreamEncoder, HopMetadata, KeyedQuoteVerifier, PosePredictor, PoseSample,
+    ReprojectionScheduler, TeeKind, VideoEncoder, VirtioSceneFragment, VmBoundaryPolicy, VmId,
 };
 use aether_wire::{
     CapabilityScope, ColorMeta, ColorSpace, CompositorMsg, Handle, IdentityId, InputEvent,
@@ -373,10 +374,55 @@ fn bench_profile_b_boundary_broker() {
     println!("[bench] profile_b_virtio_boundary ({iters} iters): {ns_per_op:.1} ns/op");
 }
 
+fn bench_profile_c_and_d() {
+    let meas = [0x42u8; 32];
+    let att_key = [0x77u8; 32];
+    let sess_key = [0x99u8; 32];
+    let nonce = [0x11u8; 16];
+    let verifier = KeyedQuoteVerifier::new(TeeKind::AmdSevSnp, meas, att_key);
+    let quote = KeyedQuoteVerifier::sign_quote(TeeKind::AmdSevSnp, meas, nonce, &att_key);
+
+    let mut tx = ConfidentialBounceChannel::new(sess_key);
+    let mut rx = ConfidentialBounceChannel::new(sess_key);
+    tx.attest(&verifier, &quote, &nonce).unwrap();
+    rx.attest(&verifier, &quote, &nonce).unwrap();
+
+    let payload = vec![0x5Au8; 64 * 1024];
+    let c_iters = 500usize;
+    let t0 = Instant::now();
+    for _ in 0..c_iters {
+        let env = tx.seal(&payload).unwrap();
+        let _ = rx.open(&env).unwrap();
+    }
+    let c_us = t0.elapsed().as_micros() as f64 / c_iters as f64;
+    let mb_s = (payload.len() as f64 / (1024.0 * 1024.0)) / (c_us / 1e6);
+
+    let mut pred = PosePredictor::new(8, 50_000_000);
+    pred.push_sample(PoseSample {
+        timestamp_ns: 1_000_000_000,
+        position: [0.0, 1.6, 0.0],
+        orientation: [0.0, 0.0, 0.0, 1.0],
+        linear_velocity: [1.5, 0.0, -0.5],
+        angular_velocity: [0.1, 0.8, -0.2],
+    });
+    let sched = ReprojectionScheduler::new(90, 1_500_000, 3_000_000);
+    let d_iters = 100_000usize;
+    let t1 = Instant::now();
+    for i in 0..d_iters {
+        let timing = sched.plan_next_frame(1_000_000_000 + (i as u64) * 1_000);
+        let _ = pred.predict_pose(timing.predicted_display_ns).unwrap();
+    }
+    let d_ns = t1.elapsed().as_nanos() as f64 / d_iters as f64;
+    println!(
+        "[bench] profile_c_bounce_64KiB ({c_iters} iters): {c_us:.1} us/op ({mb_s:.1} MiB/s) | profile_d_xr_pose={d_ns:.1} ns/op"
+    );
+}
+
 fn main() {
     bench_shm_ring_vs_seqpacket(50_000);
     bench_compositor_frame_and_input(500);
     bench_kms_color_and_plane_promotion();
     bench_profile_a_delta_capture();
     bench_profile_b_boundary_broker();
+    bench_profile_c_and_d();
 }
