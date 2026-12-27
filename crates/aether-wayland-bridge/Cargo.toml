@@ -1,0 +1,8 @@
+[package]
+name = "aether-wayland-bridge"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+aether-wire = { path = "../aether-wire" }
+aether-client = { path = "../aether-client" }

@@ -12,6 +12,7 @@ use std::ptr;
 use std::slice;
 
 const AF_UNIX: i32 = 1;
+const SOCK_STREAM: i32 = 1;
 const SOCK_SEQPACKET: i32 = 5;
 const SOCK_CLOEXEC: i32 = 0o2000000;
 const SOL_SOCKET: i32 = 1;
@@ -756,6 +757,191 @@ pub fn send_sigterm(pid: u32) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+/// `AF_UNIX` `SOCK_STREAM` listener with `SCM_RIGHTS` support (used by the Wayland bridge).
+pub struct UnixStreamListener {
+    fd: OwnedFd,
+}
+
+impl UnixStreamListener {
+    pub fn bind(path: &Path) -> io::Result<Self> {
+        let _ = std::fs::remove_file(path);
+        let raw = unsafe { socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0) };
+        if raw < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+        let (addr, len) = make_sockaddr_un(path)?;
+        if unsafe { bind(fd.as_raw_fd(), &addr, len) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if unsafe { listen(fd.as_raw_fd(), 64) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self { fd })
+    }
+
+    pub fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
+        set_fd_nonblocking(self.fd.as_raw_fd(), nonblocking)
+    }
+
+    pub fn accept(&self) -> io::Result<UnixStreamFd> {
+        let raw = unsafe {
+            accept4(
+                self.fd.as_raw_fd(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                SOCK_CLOEXEC,
+            )
+        };
+        if raw < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(UnixStreamFd {
+            fd: unsafe { OwnedFd::from_raw_fd(raw) },
+        })
+    }
+}
+
+impl AsFd for UnixStreamListener {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.fd.as_fd()
+    }
+}
+
+/// `AF_UNIX` `SOCK_STREAM` socket supporting `sendmsg`/`recvmsg` `SCM_RIGHTS` fd passing.
+pub struct UnixStreamFd {
+    fd: OwnedFd,
+}
+
+impl UnixStreamFd {
+    pub fn connect(path: &Path) -> io::Result<Self> {
+        let raw = unsafe { socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0) };
+        if raw < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+        let (addr, len) = make_sockaddr_un(path)?;
+        if unsafe { connect(fd.as_raw_fd(), &addr, len) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self { fd })
+    }
+
+    pub fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
+        set_fd_nonblocking(self.fd.as_raw_fd(), nonblocking)
+    }
+
+    pub fn send_bytes(&self, payload: &[u8], fds: &[BorrowedFd<'_>]) -> io::Result<usize> {
+        if fds.len() > crate::MAX_FDS_PER_MSG {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "too many file descriptors",
+            ));
+        }
+        let mut iov = IoVec {
+            iov_base: payload.as_ptr() as *mut c_void,
+            iov_len: payload.len(),
+        };
+        const CMSG_WORDS: usize =
+            cmsg_space(crate::MAX_FDS_PER_MSG * size_of::<RawFd>()) / size_of::<usize>() + 1;
+        let mut cmsg_buf = [0usize; CMSG_WORDS];
+        let mut msg: MsgHdr = unsafe { zeroed() };
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        if !fds.is_empty() {
+            let fds_bytes = fds.len() * size_of::<RawFd>();
+            msg.msg_control = cmsg_buf.as_mut_ptr().cast::<c_void>();
+            msg.msg_controllen = cmsg_space(fds_bytes);
+            let hdr = msg.msg_control.cast::<CmsgHdr>();
+            unsafe {
+                (*hdr).cmsg_level = SOL_SOCKET;
+                (*hdr).cmsg_type = SCM_RIGHTS;
+                (*hdr).cmsg_len = cmsg_len(fds_bytes);
+                let data = (msg.msg_control.cast::<u8>())
+                    .add(cmsg_align(size_of::<CmsgHdr>()))
+                    .cast::<RawFd>();
+                for (i, fd) in fds.iter().enumerate() {
+                    ptr::write_unaligned(data.add(i), fd.as_raw_fd());
+                }
+            }
+        }
+        loop {
+            let n = unsafe { sendmsg(self.fd.as_raw_fd(), &msg, MSG_NOSIGNAL) };
+            if n < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            return Ok(n as usize);
+        }
+    }
+
+    pub fn recv_bytes(&self, buf: &mut [u8], fds_out: &mut Vec<OwnedFd>) -> io::Result<usize> {
+        let mut iov = IoVec {
+            iov_base: buf.as_mut_ptr().cast::<c_void>(),
+            iov_len: buf.len(),
+        };
+        const CMSG_WORDS: usize =
+            cmsg_space(crate::MAX_FDS_PER_MSG * size_of::<RawFd>()) / size_of::<usize>() + 1;
+        let mut cmsg_buf = [0usize; CMSG_WORDS];
+        let mut msg: MsgHdr = unsafe { zeroed() };
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = cmsg_buf.as_mut_ptr().cast::<c_void>();
+        msg.msg_controllen = size_of::<[usize; CMSG_WORDS]>();
+
+        let n = loop {
+            let n = unsafe { recvmsg(self.fd.as_raw_fd(), &mut msg, MSG_CMSG_CLOEXEC) };
+            if n < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            break n as usize;
+        };
+
+        if msg.msg_controllen >= size_of::<CmsgHdr>() {
+            let base = cmsg_buf.as_ptr().cast::<u8>();
+            let mut offset = 0usize;
+            while offset + size_of::<CmsgHdr>() <= msg.msg_controllen {
+                let hdr = unsafe { &*base.add(offset).cast::<CmsgHdr>() };
+                if hdr.cmsg_len < size_of::<CmsgHdr>() || offset + hdr.cmsg_len > msg.msg_controllen
+                {
+                    break;
+                }
+                if hdr.cmsg_level == SOL_SOCKET && hdr.cmsg_type == SCM_RIGHTS {
+                    let data_off = cmsg_align(size_of::<CmsgHdr>());
+                    let data_len = hdr.cmsg_len.saturating_sub(data_off);
+                    let fd_count = data_len / size_of::<RawFd>();
+                    let data_ptr = unsafe { base.add(offset + data_off).cast::<RawFd>() };
+                    for i in 0..fd_count {
+                        let raw = unsafe { ptr::read_unaligned(data_ptr.add(i)) };
+                        if raw >= 0 {
+                            fds_out.push(unsafe { OwnedFd::from_raw_fd(raw) });
+                        }
+                    }
+                }
+                let step = cmsg_align(hdr.cmsg_len);
+                if step == 0 {
+                    break;
+                }
+                offset += step;
+            }
+        }
+        Ok(n)
+    }
+}
+
+impl AsFd for UnixStreamFd {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.fd.as_fd()
+    }
 }
 
 #[cfg(test)]
