@@ -63,7 +63,7 @@ fn main() -> std::io::Result<()> {
             let watched = server.watched_fds();
             epoll.sync_fds(&watched)?;
         }
-        let _ = epoll.wait(10)?;
+        let _ = epoll.wait(4)?;
         let _ = server.poll_once()?;
     }
 

@@ -32,6 +32,7 @@ pub const BTN_RIGHT: u16 = 0x111;
 pub const BTN_MIDDLE: u16 = 0x112;
 pub const BTN_TOUCH: u16 = 0x14A;
 
+pub const KEY_BACKSPACE: u16 = 14;
 pub const KEY_LEFTSHIFT: u16 = 42;
 pub const KEY_RIGHTSHIFT: u16 = 54;
 pub const KEY_LEFTCTRL: u16 = 29;
@@ -83,6 +84,7 @@ impl RawEvdevEvent {
 pub enum InputAction {
     Compositor(InputEvent),
     SwitchVt(u8),
+    TerminateSession,
 }
 
 /// Stateful translator converting Linux `evdev` streams into clamped Aether `InputEvent`s
@@ -193,7 +195,10 @@ impl EvdevTranslator {
                 }
             }
             EV_KEY => {
-                // value: 0 = release, 1 = press, 2 = repeat (treat press & repeat as pressed=true).
+                // Ignore kernel autorepeat (value == 2); Wayland clients handle repeat via repeat_info.
+                if ev.value == 2 {
+                    return;
+                }
                 let pressed = ev.value != 0;
                 if ev.code == BTN_TOUCH {
                     self.touch_active = pressed;
@@ -212,8 +217,12 @@ impl EvdevTranslator {
                 }
                 self.update_modifiers(ev.code, pressed);
 
-                // Detect Ctrl+Alt+F1..F12 VT switching chord on key press.
+                // Detect Ctrl+Alt+Backspace (session kill) and Ctrl+Alt+F1..F12 (VT switch).
                 if pressed && (self.modifiers & (MOD_CTRL | MOD_ALT)) == (MOD_CTRL | MOD_ALT) {
+                    if ev.code == KEY_BACKSPACE {
+                        out.push(InputAction::TerminateSession);
+                        return;
+                    }
                     if let Some(vt) = fn_key_to_vt(ev.code) {
                         out.push(InputAction::SwitchVt(vt));
                         return;
@@ -608,5 +617,48 @@ mod tests {
                 y: 290
             })]
         );
+    }
+
+    #[test]
+    fn evdev_ctrl_alt_backspace_terminates_and_repeat_is_filtered() {
+        let mut tr = EvdevTranslator::new(800, 600);
+        let events = [
+            // Kernel autorepeat (value == 2) must be ignored.
+            RawEvdevEvent {
+                tv_sec: 1,
+                tv_usec: 0,
+                ev_type: EV_KEY,
+                code: 30,
+                value: 2,
+            },
+            RawEvdevEvent {
+                tv_sec: 1,
+                tv_usec: 1,
+                ev_type: EV_KEY,
+                code: KEY_LEFTCTRL,
+                value: 1,
+            },
+            RawEvdevEvent {
+                tv_sec: 1,
+                tv_usec: 2,
+                ev_type: EV_KEY,
+                code: KEY_LEFTALT,
+                value: 1,
+            },
+            RawEvdevEvent {
+                tv_sec: 1,
+                tv_usec: 3,
+                ev_type: EV_KEY,
+                code: KEY_BACKSPACE,
+                value: 1,
+            },
+        ];
+        let mut raw = Vec::new();
+        for ev in events {
+            raw.extend_from_slice(&ev.to_bytes());
+        }
+        let actions = tr.feed_bytes(&raw);
+        assert_eq!(actions.len(), 3);
+        assert_eq!(actions[2], InputAction::TerminateSession);
     }
 }

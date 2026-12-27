@@ -188,6 +188,7 @@ pub struct HeadlessCompositor {
     pointer_y: i32,
     clipboard: Option<(String, Vec<u8>)>,
     gpu_renderer: Option<HybridRenderer>,
+    dirty: bool,
 }
 
 impl HeadlessCompositor {
@@ -236,6 +237,7 @@ impl HeadlessCompositor {
             pointer_y: init_py,
             clipboard: None,
             gpu_renderer,
+            dirty: true,
         })
     }
 
@@ -289,6 +291,18 @@ impl HeadlessCompositor {
 
     pub fn has_registered_shm_rings(&self) -> bool {
         self.conns.iter().any(|c| c.req_ring.is_some())
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    pub fn has_pending_commits(&self) -> bool {
+        self.surfaces.values().any(|s| !s.pending.is_empty())
+    }
+
+    pub fn has_expiring_grants(&self) -> bool {
+        self.grants.values().any(|g| g.expires_at_frame != 0)
     }
 
     pub fn attach_control_link(&mut self, link: SeqPacketStream) -> io::Result<()> {
@@ -374,6 +388,9 @@ impl HeadlessCompositor {
     /// hit-tested focus transitions, and scoped hotkey leases.
     pub fn inject_hardware_input(&mut self, event: InputEvent) {
         if let InputEvent::PointerMove { x, y } = event {
+            if self.config.cursor_visible && (self.pointer_x != x || self.pointer_y != y) {
+                self.dirty = true;
+            }
             self.pointer_x = x;
             self.pointer_y = y;
         }
@@ -714,7 +731,17 @@ impl HeadlessCompositor {
         for idx in disconnected.into_iter().rev() {
             let conn = self.conns.swap_remove(idx);
             if let Some(id) = conn.identity {
+                let before = self.surfaces.len();
                 self.surfaces.retain(|_, s| s.owner != id);
+                if self.surfaces.len() != before {
+                    self.dirty = true;
+                    if self
+                        .focused_surface_id
+                        .is_some_and(|f| !self.surfaces.contains_key(&f))
+                    {
+                        self.focused_surface_id = None;
+                    }
+                }
             }
         }
 
@@ -797,6 +824,7 @@ impl HeadlessCompositor {
                 self.activation_tokens
                     .insert(grant.activation_token, grant.cap_id);
                 self.grants.insert(grant.cap_id, grant);
+                self.dirty = true;
             }
             ControlMsg::EpochRevoke { epoch, cap_id } => {
                 if epoch >= self.epoch {
@@ -806,6 +834,7 @@ impl HeadlessCompositor {
                     self.activation_tokens.remove(&old.activation_token);
                 }
                 self.revoked_caps.insert(cap_id);
+                self.dirty = true;
             }
             ControlMsg::EpochSync {
                 epoch,
@@ -826,6 +855,7 @@ impl HeadlessCompositor {
                         .insert(grant.activation_token, grant.cap_id);
                     self.grants.insert(grant.cap_id, grant);
                 }
+                self.dirty = true;
             }
             ControlMsg::Ack { .. } => {}
         }
@@ -867,6 +897,7 @@ impl HeadlessCompositor {
         let mut latched_parents: HashSet<u64> = HashSet::new();
 
         // Phase 2a: independent surfaces (root surfaces and desynchronized subsurfaces).
+        let mut newly_mapped_normal: Option<u64> = None;
         let indep_ids: Vec<u64> = self
             .surfaces
             .values()
@@ -874,17 +905,34 @@ impl HeadlessCompositor {
             .map(|s| s.id)
             .collect();
         for sid in indep_ids {
-            let (latched, dropped) = latch_surface_pending(
-                self.surfaces.get_mut(&sid).unwrap(),
-                frame_seq,
-                timestamp_ns,
-                max_wait,
-            );
+            let surf = self.surfaces.get_mut(&sid).unwrap();
+            let was_unmapped = surf.committed.is_none();
+            let is_normal_root = surf.parent.is_none() && surf.stratum == Stratum::Normal;
+            let (latched, dropped) = latch_surface_pending(surf, frame_seq, timestamp_ns, max_wait);
             if latched > 0 {
                 latched_parents.insert(sid);
+                if was_unmapped && is_normal_root && surf.committed.is_some() {
+                    newly_mapped_normal = Some(sid);
+                }
             }
             latched_commits += latched;
             dropped_hung_commits += dropped;
+        }
+
+        // Auto-focus newly mapped Normal windows (or restore focus if none active).
+        if let Some(sid) = newly_mapped_normal {
+            if self.exclusive_grab_surface().is_none() {
+                self.focused_surface_id = Some(sid);
+            }
+        } else if self.focused_surface_id.is_none() && self.exclusive_grab_surface().is_none() {
+            self.focused_surface_id = self
+                .surfaces
+                .values()
+                .filter(|s| {
+                    s.parent.is_none() && s.stratum == Stratum::Normal && s.committed.is_some()
+                })
+                .map(|s| s.id)
+                .max();
         }
 
         // Phase 2b: synchronized child subsurfaces latch atomically when their parent latches.
@@ -917,16 +965,18 @@ impl HeadlessCompositor {
             }
         }
 
-        // 3. Composite output and capture framebuffers in strict Stratum + subsurface z-order.
-        self.framebuffer.fill(self.config.clear_color);
-        self.capture_framebuffer.fill(self.config.clear_color);
-        self.capture_output_redacted = false;
-
+        // 3. Composite output (and redacted capture framebuffer only when capture is active).
         let capture_active = self
             .grants
             .values()
             .any(|g| g.scope.requires_capture_indicator());
         self.capture_indicator_active = capture_active;
+
+        self.framebuffer.fill(self.config.clear_color);
+        if capture_active {
+            self.capture_framebuffer.fill(self.config.clear_color);
+        }
+        self.capture_output_redacted = false;
 
         let order = self.sorted_render_order();
 
@@ -1014,23 +1064,26 @@ impl HeadlessCompositor {
                 );
             }
 
-            let redact = latched.protection.capture_excluded || latched.protection.secure_heap;
-            if redact {
-                self.capture_output_redacted = true;
+            if capture_active {
+                let redact =
+                    latched.protection.capture_excluded || latched.protection.secure_heap;
+                if redact {
+                    self.capture_output_redacted = true;
+                }
+                blit_surface_transformed(
+                    &mut self.capture_framebuffer,
+                    out_w,
+                    out_h,
+                    dst_x,
+                    dst_y,
+                    clip,
+                    latched.transform,
+                    latched.width,
+                    latched.height,
+                    &latched.pixels,
+                    redact,
+                );
             }
-            blit_surface_transformed(
-                &mut self.capture_framebuffer,
-                out_w,
-                out_h,
-                dst_x,
-                dst_y,
-                clip,
-                latched.transform,
-                latched.width,
-                latched.height,
-                &latched.pixels,
-                redact,
-            );
         }
 
         if capture_active && !indicator_drawn {
@@ -1053,6 +1106,8 @@ impl HeadlessCompositor {
         if self.config.cursor_visible {
             draw_cursor(&mut self.framebuffer, out_w, out_h, self.pointer_x, self.pointer_y);
         }
+
+        self.dirty = false;
 
         FrameStats {
             frame_seq,
@@ -1475,6 +1530,7 @@ impl HeadlessCompositor {
                 self.conns[conn_idx].surface_count = self.conns[conn_idx]
                     .surface_count
                     .saturating_sub(removed.len() as u32);
+                self.dirty = true;
                 (CompositorMsg::Ok, Vec::new())
             }
 
@@ -1671,6 +1727,7 @@ impl HeadlessCompositor {
                     acquire_fence,
                     release_fence,
                 });
+                self.dirty = true;
                 (CompositorMsg::CommitAccepted { commit_seq }, Vec::new())
             }
 
@@ -1737,6 +1794,7 @@ impl HeadlessCompositor {
                     );
                 }
                 surface.layout_override = Some(rect);
+                self.dirty = true;
                 (
                     CompositorMsg::LayoutResult {
                         applied: true,

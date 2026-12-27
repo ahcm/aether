@@ -162,26 +162,32 @@ impl DisplaySink for KmsScanoutSink {
         let back_idx = 1 - self.front_idx;
         let back = &mut self.buffers[back_idx];
         let pitch = back.pitch as usize;
-        let dst = back.map.as_mut_slice();
-        for y in 0..h {
-            let src_row = &pixels[y * w..(y + 1) * w];
-            let dst_row = &mut dst[y * pitch..y * pitch + w * 4];
-            for (x, &px) in src_row.iter().enumerate() {
-                dst_row[x * 4..x * 4 + 4].copy_from_slice(&px.to_le_bytes());
-            }
-        }
+        back.map.copy_argb8888_rows(pixels, w, h, pitch);
 
         let fb_id = back.fb_id;
         if !self.modeset_done {
             self.node
                 .set_crtc(self.crtc_id, fb_id, &[self.connector_id], Some(self.mode))?;
             self.modeset_done = true;
-        } else if self.node.page_flip(self.crtc_id, fb_id, 0).is_err() {
-            // Fallback to synchronous SETCRTC if previous flip is still in flight or unsupported.
-            self.node
-                .set_crtc(self.crtc_id, fb_id, &[self.connector_id], Some(self.mode))?;
+            self.front_idx = back_idx;
+        } else {
+            match self.node.page_flip(self.crtc_id, fb_id, 0) {
+                Ok(()) => {
+                    self.front_idx = back_idx;
+                }
+                // EBUSY (16): previous page flip still pending vblank; avoid blocking SETCRTC stutter.
+                Err(e) if e.raw_os_error() == Some(16) => {}
+                Err(_) => {
+                    self.node.set_crtc(
+                        self.crtc_id,
+                        fb_id,
+                        &[self.connector_id],
+                        Some(self.mode),
+                    )?;
+                    self.front_idx = back_idx;
+                }
+            }
         }
-        self.front_idx = back_idx;
         Ok(())
     }
 }

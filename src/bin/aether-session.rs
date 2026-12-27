@@ -174,6 +174,7 @@ fn main() -> std::io::Result<()> {
     println!("  XDG_RUNTIME_DIR={}", runtime_dir.display());
     println!("  WAYLAND_DISPLAY=wayland-0");
     println!("  Hotkeys: Alt+Enter or Super+Enter to launch terminal / aether-demo-app");
+    println!("  Session: Ctrl+Alt+Backspace to exit | Ctrl+Alt+F1..F12 to switch VT");
 
     // Launch any user-specified startup applications (--exec <cmd>).
     for cmd in &exec_cmds {
@@ -200,6 +201,10 @@ fn main() -> std::io::Result<()> {
     }
 
     while !terminate.load(Ordering::Acquire) {
+        // Exit cleanly if the compositor daemon terminates (e.g. via Ctrl+Alt+Backspace).
+        if let Ok(Some(_)) = children[0].try_wait() {
+            break;
+        }
         thread::sleep(Duration::from_millis(50));
     }
 

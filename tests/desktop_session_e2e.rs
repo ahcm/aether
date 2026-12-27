@@ -18,7 +18,7 @@ use aether_kms::{fourcc, modifier};
 use aether_shell::{STATUS_BAR_ACCENT, STATUS_BAR_BG};
 use aether_wayland_bridge::{
     GLOBAL_WL_COMPOSITOR, GLOBAL_WL_DATA_DEVICE_MANAGER, GLOBAL_WL_OUTPUT, GLOBAL_WL_SEAT,
-    GLOBAL_WL_SUBCOMPOSITOR, GLOBAL_XDG_WM_BASE, GLOBAL_ZWP_LINUX_DMABUF,
+    GLOBAL_WL_SHM, GLOBAL_WL_SUBCOMPOSITOR, GLOBAL_XDG_WM_BASE, GLOBAL_ZWP_LINUX_DMABUF,
     GLOBAL_ZXDG_DECORATION_MANAGER, WL_DISPLAY_ID, WL_SHM_FORMAT_ARGB8888,
     ZXDG_DECORATION_MODE_SERVER_SIDE, wl_encode_msg, wl_put_i32, wl_put_str, wl_put_u32,
 };
@@ -581,6 +581,253 @@ fn extended_wayland_protocols_dmabuf_xkb_output_decoration_clipboard() {
     drop(wl);
     drop(cc);
     drop(bc);
+    for child in [&bridge, &broker, &comp] {
+        send_sigterm(child.id()).unwrap();
+    }
+    assert!(bridge.wait().unwrap().success());
+    assert!(broker.wait().unwrap().success());
+    assert!(comp.wait().unwrap().success());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wayland_bridge_emits_pointer_and_keyboard_enter_before_input_and_delete_id() {
+    let pid = std::process::id();
+    let dir = std::env::temp_dir().join(format!("aether-wl-enter-e2e-{pid}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let comp_sock = dir.join("compositor.sock");
+    let ctrl_sock = dir.join("control.sock");
+    let broker_sock = dir.join("broker.sock");
+    let trusted_sock = dir.join("trusted.sock");
+    let wl_sock = dir.join("wayland-0");
+
+    let mut comp = Command::new(env!("CARGO_BIN_EXE_aether-compositord"))
+        .args([
+            "--compositor-socket",
+            comp_sock.to_str().unwrap(),
+            "--control-socket",
+            ctrl_sock.to_str().unwrap(),
+            "--width",
+            "320",
+            "--height",
+            "240",
+            "--tick-ms",
+            "5",
+        ])
+        .spawn()
+        .expect("spawn compositord");
+    wait_for_socket(&ctrl_sock, Duration::from_secs(2));
+    wait_for_socket(&comp_sock, Duration::from_secs(2));
+
+    let mut broker = Command::new(env!("CARGO_BIN_EXE_aether-brokerd"))
+        .args([
+            "--broker-socket",
+            broker_sock.to_str().unwrap(),
+            "--control-socket",
+            ctrl_sock.to_str().unwrap(),
+            "--trusted-socket",
+            trusted_sock.to_str().unwrap(),
+        ])
+        .spawn()
+        .expect("spawn brokerd");
+    wait_for_socket(&broker_sock, Duration::from_secs(2));
+    wait_for_socket(&trusted_sock, Duration::from_secs(2));
+
+    let mut bridge = Command::new(env!("CARGO_BIN_EXE_aether-wayland-bridge"))
+        .args([
+            "--wayland-socket",
+            wl_sock.to_str().unwrap(),
+            "--broker-socket",
+            broker_sock.to_str().unwrap(),
+            "--compositor-socket",
+            comp_sock.to_str().unwrap(),
+        ])
+        .spawn()
+        .expect("spawn wayland-bridge");
+    wait_for_socket(&wl_sock, Duration::from_secs(2));
+
+    let wl = UnixStreamFd::connect(&wl_sock).expect("connect wayland-0");
+    let mut b = Vec::new();
+    wl_put_u32(&mut b, 2);
+    wl.send_bytes(&wl_encode_msg(WL_DISPLAY_ID, 1, &b), &[])
+        .unwrap();
+
+    for (name, iface, ver, id) in [
+        (GLOBAL_WL_COMPOSITOR, "wl_compositor", 4u32, 3u32),
+        (GLOBAL_WL_SHM, "wl_shm", 1, 4),
+        (GLOBAL_XDG_WM_BASE, "xdg_wm_base", 2, 5),
+        (GLOBAL_WL_SEAT, "wl_seat", 5, 6),
+    ] {
+        let mut args = Vec::new();
+        wl_put_u32(&mut args, name);
+        wl_put_str(&mut args, iface);
+        wl_put_u32(&mut args, ver);
+        wl_put_u32(&mut args, id);
+        wl.send_bytes(&wl_encode_msg(2, 0, &args), &[]).unwrap();
+    }
+
+    // Bind pointer (7) and keyboard (8).
+    let mut b = Vec::new();
+    wl_put_u32(&mut b, 7);
+    wl.send_bytes(&wl_encode_msg(6, 0, &b), &[]).unwrap();
+    let mut b = Vec::new();
+    wl_put_u32(&mut b, 8);
+    wl.send_bytes(&wl_encode_msg(6, 1, &b), &[]).unwrap();
+
+    // Create wl_surface(9), xdg_surface(10), xdg_toplevel(11), commit 64x64 buffer(13) from pool(12).
+    let mut b = Vec::new();
+    wl_put_u32(&mut b, 9);
+    wl.send_bytes(&wl_encode_msg(3, 0, &b), &[]).unwrap();
+    let mut b = Vec::new();
+    wl_put_u32(&mut b, 10);
+    wl_put_u32(&mut b, 9);
+    wl.send_bytes(&wl_encode_msg(5, 2, &b), &[]).unwrap();
+    let mut b = Vec::new();
+    wl_put_u32(&mut b, 11);
+    wl.send_bytes(&wl_encode_msg(10, 1, &b), &[]).unwrap();
+
+    let shm = ShmMemfd::create(64 * 64 * 4).unwrap();
+    let mut b = Vec::new();
+    wl_put_u32(&mut b, 12);
+    wl_put_i32(&mut b, (64 * 64 * 4) as i32);
+    wl.send_bytes(&wl_encode_msg(4, 0, &b), &[shm.as_fd()])
+        .unwrap();
+    let mut b = Vec::new();
+    wl_put_u32(&mut b, 13);
+    wl_put_i32(&mut b, 0);
+    wl_put_i32(&mut b, 64);
+    wl_put_i32(&mut b, 64);
+    wl_put_i32(&mut b, 64 * 4);
+    wl_put_u32(&mut b, WL_SHM_FORMAT_ARGB8888);
+    wl.send_bytes(&wl_encode_msg(12, 0, &b), &[]).unwrap();
+
+    let mut b = Vec::new();
+    wl_put_u32(&mut b, 13);
+    wl_put_i32(&mut b, 0);
+    wl_put_i32(&mut b, 0);
+    wl.send_bytes(&wl_encode_msg(9, 1, &b), &[]).unwrap();
+    wl.send_bytes(&wl_encode_msg(9, 6, &[]), &[]).unwrap();
+
+    // Inject pointer motion + key via trusted broker InjectInput capability targeting the Wayland surface.
+    let mut tbc = BrokerClient::connect(&trusted_sock).unwrap();
+    let mut tcc = CompositorClient::connect(&comp_sock).unwrap();
+    let (_, ttok) = tbc.authenticate().unwrap();
+    let (_, _, lay_tok) = tbc
+        .request_capability(CapabilityScope::LayoutControl, 0)
+        .unwrap();
+    thread::sleep(Duration::from_millis(20));
+    tcc.hello(ttok).unwrap();
+    let lay_h = tcc.activate_capability(lay_tok).unwrap();
+
+    let mut wl_aether_sid = None;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if let Ok(list) = tcc.list_surfaces(lay_h) {
+            if let Some(info) = list.first() {
+                wl_aether_sid = Some(info.surface_id);
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let sid = wl_aether_sid.expect("Wayland surface registered in compositor");
+
+    let (_, _, inj_tok) = tbc
+        .request_capability(
+            CapabilityScope::InjectInput {
+                target_surface_id: sid,
+            },
+            200,
+        )
+        .unwrap();
+    thread::sleep(Duration::from_millis(20));
+    let inj_h = tcc.activate_capability(inj_tok).unwrap();
+    tcc.inject_input(inj_h, aether_wire::InputEvent::PointerMove { x: 10, y: 12 })
+        .unwrap();
+    tcc.inject_input(
+        inj_h,
+        aether_wire::InputEvent::Key {
+            keycode: 30,
+            modifiers: 0,
+            pressed: true,
+        },
+    )
+    .unwrap();
+
+    // Also destroy wl_buffer(13) and verify wl_display::delete_id(13).
+    wl.send_bytes(&wl_encode_msg(13, 0, &[]), &[]).unwrap();
+
+    // Collect Wayland wire messages and verify enter precedes motion and key, plus delete_id(13).
+    wl.set_nonblocking(true).unwrap();
+    let mut rx = Vec::new();
+    let mut tmp = [0u8; 4096];
+    let mut fds = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut events: Vec<(u32, u16, Vec<u8>)> = Vec::new();
+    while Instant::now() < deadline {
+        match wl.recv_bytes(&mut tmp, &mut fds) {
+            Ok(n) if n > 0 => rx.extend_from_slice(&tmp[..n]),
+            _ => thread::sleep(Duration::from_millis(5)),
+        }
+        while rx.len() >= 8 {
+            let oid = u32::from_le_bytes(rx[0..4].try_into().unwrap());
+            let w1 = u32::from_le_bytes(rx[4..8].try_into().unwrap());
+            let op = (w1 & 0xFFFF) as u16;
+            let sz = (w1 >> 16) as usize;
+            if rx.len() < sz {
+                break;
+            }
+            events.push((oid, op, rx[8..sz].to_vec()));
+            rx.drain(..sz);
+        }
+        let has_motion = events.iter().any(|(o, op, _)| *o == 7 && *op == 2);
+        let has_key = events.iter().any(|(o, op, _)| *o == 8 && *op == 3);
+        let has_del13 = events
+            .iter()
+            .any(|(o, op, p)| *o == WL_DISPLAY_ID && *op == 1 && p == &13u32.to_le_bytes());
+        if has_motion && has_key && has_del13 {
+            break;
+        }
+    }
+
+    let ptr_enter_idx = events
+        .iter()
+        .position(|(o, op, _)| *o == 7 && *op == 0)
+        .expect("missing wl_pointer::enter");
+    let ptr_motion_idx = events
+        .iter()
+        .position(|(o, op, _)| *o == 7 && *op == 2)
+        .expect("missing wl_pointer::motion");
+    assert!(
+        ptr_enter_idx < ptr_motion_idx,
+        "wl_pointer::enter must precede wl_pointer::motion"
+    );
+
+    let kbd_enter_idx = events
+        .iter()
+        .position(|(o, op, _)| *o == 8 && *op == 1)
+        .expect("missing wl_keyboard::enter");
+    let kbd_key_idx = events
+        .iter()
+        .position(|(o, op, _)| *o == 8 && *op == 3)
+        .expect("missing wl_keyboard::key");
+    assert!(
+        kbd_enter_idx < kbd_key_idx,
+        "wl_keyboard::enter must precede wl_keyboard::key"
+    );
+
+    assert!(
+        events
+            .iter()
+            .any(|(o, op, p)| *o == WL_DISPLAY_ID && *op == 1 && p == &13u32.to_le_bytes()),
+        "missing wl_display::delete_id(13) after wl_buffer::destroy"
+    );
+
+    drop(wl);
+    drop(tcc);
+    drop(tbc);
     for child in [&bridge, &broker, &comp] {
         send_sigterm(child.id()).unwrap();
     }

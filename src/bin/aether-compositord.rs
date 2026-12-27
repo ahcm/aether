@@ -146,17 +146,32 @@ fn main() -> std::io::Result<()> {
         };
         let _ = epoll.wait(wait_ms)?;
         for action in evdev.poll_actions() {
-            if let InputAction::Compositor(ev) = action {
-                compositor.inject_hardware_input(ev);
+            match action {
+                InputAction::Compositor(ev) => compositor.inject_hardware_input(ev),
+                InputAction::SwitchVt(vt) => {
+                    if let Err(e) = aether_wire::switch_vt(vt) {
+                        eprintln!("aether-compositord: switch_vt({vt}) failed: {e}");
+                    }
+                }
+                InputAction::TerminateSession => {
+                    terminate.store(true, Ordering::SeqCst);
+                    break;
+                }
             }
         }
         let _ = compositor.poll_once()?;
 
         let now = Instant::now();
         if now >= next_frame {
-            let _ = compositor.step_frame();
-            if let Some(ref mut sink) = kms_sink {
-                let _ = sink.present_argb8888(compositor.framebuffer());
+            if compositor.frame_seq() == 0
+                || compositor.is_dirty()
+                || compositor.has_pending_commits()
+                || compositor.has_expiring_grants()
+            {
+                let _ = compositor.step_frame();
+                if let Some(ref mut sink) = kms_sink {
+                    let _ = sink.present_argb8888(compositor.framebuffer());
+                }
             }
             next_frame = now + frame_period;
         }

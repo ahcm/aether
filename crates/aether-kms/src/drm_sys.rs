@@ -337,6 +337,33 @@ impl DumbBufferMap {
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
         unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
     }
+
+    /// Fast scanline memcpy of ARGB8888 pixels into mapped KMS scanout memory.
+    pub fn copy_argb8888_rows(&mut self, pixels: &[u32], width: usize, height: usize, pitch: usize) {
+        let row_bytes = width * 4;
+        if pitch == row_bytes && self.len >= row_bytes * height {
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    pixels.as_ptr().cast::<u8>(),
+                    self.ptr,
+                    row_bytes * height,
+                );
+            }
+            return;
+        }
+        for y in 0..height {
+            let dst_off = y * pitch;
+            if dst_off + row_bytes <= self.len {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        pixels[y * width..].as_ptr().cast::<u8>(),
+                        self.ptr.add(dst_off),
+                        row_bytes,
+                    );
+                }
+            }
+        }
+    }
 }
 
 impl Drop for DumbBufferMap {

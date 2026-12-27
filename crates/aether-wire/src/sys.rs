@@ -41,6 +41,9 @@ const EPOLL_CTL_DEL: i32 = 2;
 const EPOLLIN: u32 = 0x001;
 const SIGINT: i32 = 2;
 const SIGTERM: i32 = 15;
+const O_RDWR: i32 = 2;
+const O_CLOEXEC: i32 = 0o2000000;
+const VT_ACTIVATE: u64 = 0x5606;
 
 #[repr(C)]
 struct SockAddrUn {
@@ -132,6 +135,8 @@ unsafe extern "C" {
     fn epoll_wait(epfd: i32, events: *mut EpollEvent, maxevents: i32, timeout: i32) -> i32;
     fn signal(signum: i32, handler: extern "C" fn(i32)) -> usize;
     fn kill(pid: i32, sig: i32) -> i32;
+    fn open(path: *const i8, oflag: i32, ...) -> i32;
+    fn ioctl(fd: i32, request: u64, ...) -> i32;
 }
 
 const fn cmsg_align(len: usize) -> usize {
@@ -757,6 +762,32 @@ pub fn send_sigterm(pid: u32) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+/// Switches the active Linux virtual terminal (`VT_ACTIVATE`).
+pub fn switch_vt(vt: u8) -> io::Result<()> {
+    if vt == 0 || vt > 63 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "VT number out of range",
+        ));
+    }
+    for path in [b"/dev/tty0\0".as_slice(), b"/dev/tty\0".as_slice()] {
+        let raw = unsafe { open(path.as_ptr().cast::<i8>(), O_RDWR | O_CLOEXEC) };
+        if raw >= 0 {
+            let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+            let rc = unsafe { ioctl(fd.as_raw_fd(), VT_ACTIVATE, vt as i32) };
+            if rc == 0 {
+                return Ok(());
+            }
+        }
+    }
+    // Fallback to stdin fd 0 if running directly on a VT.
+    let rc = unsafe { ioctl(0, VT_ACTIVATE, vt as i32) };
+    if rc == 0 {
+        return Ok(());
+    }
+    Err(io::Error::last_os_error())
 }
 
 /// `AF_UNIX` `SOCK_STREAM` listener with `SCM_RIGHTS` support (used by the Wayland bridge).
