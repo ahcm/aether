@@ -20,7 +20,7 @@ use aether_wire::{
     ControlMsg, DeliveredInput, ErrorCode, FRAME_HEADER_LEN, Handle, HandleTable, IdentityId,
     InputEvent, MAX_PAYLOAD_BYTES, ProtectionFlags, Rect, RingError, SemanticNode,
     SeqPacketListener, SeqPacketStream, ShmMemfd, ShmRingConsumer, ShmRingProducer, Stratum,
-    SyncFence, Token, Transform2D,
+    SurfaceInfo, SyncFence, Token, Transform2D,
 };
 
 pub const DEFAULT_CLEAR_COLOR: u32 = 0xFF10_1418;
@@ -176,6 +176,7 @@ pub struct HeadlessCompositor {
     focused_surface_id: Option<u64>,
     pointer_x: i32,
     pointer_y: i32,
+    clipboard: Option<(String, Vec<u8>)>,
 }
 
 impl HeadlessCompositor {
@@ -215,6 +216,7 @@ impl HeadlessCompositor {
             focused_surface_id: None,
             pointer_x: 0,
             pointer_y: 0,
+            clipboard: None,
         })
     }
 
@@ -1799,6 +1801,115 @@ impl HeadlessCompositor {
                 }
                 self.deliver_input_to_surface(target_surface_id, event);
                 (CompositorMsg::Ok, Vec::new())
+            }
+
+            CompositorMsg::ListSurfaces { cap_handle } => {
+                let scope = match self.validate_capability(conn_idx, cap_handle) {
+                    Ok(s) => s,
+                    Err((code, message)) => {
+                        return (CompositorMsg::Error { code, message }, Vec::new());
+                    }
+                };
+                if scope != CapabilityScope::LayoutControl {
+                    return (
+                        CompositorMsg::Error {
+                            code: ErrorCode::Unauthorized,
+                            message: "capability does not permit listing surfaces".to_owned(),
+                        },
+                        Vec::new(),
+                    );
+                }
+                let mut surfaces: Vec<SurfaceInfo> = self
+                    .surfaces
+                    .values()
+                    .map(|s| {
+                        let (pos_x, pos_y) = self.effective_origin(s.id);
+                        let (width, height) = if let Some(r) = s.layout_override {
+                            (r.width, r.height)
+                        } else if let Some(ref c) = s.committed {
+                            (c.width, c.height)
+                        } else {
+                            (0, 0)
+                        };
+                        SurfaceInfo {
+                            surface_id: s.id,
+                            stratum: s.stratum,
+                            parent_id: s.parent,
+                            width,
+                            height,
+                            pos_x,
+                            pos_y,
+                        }
+                    })
+                    .collect();
+                surfaces.sort_by_key(|s| s.surface_id);
+                (CompositorMsg::SurfaceList { surfaces }, Vec::new())
+            }
+
+            CompositorMsg::SetClipboard {
+                cap_handle,
+                mime,
+                data,
+            } => {
+                let scope = match self.validate_capability(conn_idx, cap_handle) {
+                    Ok(s) => s,
+                    Err((code, message)) => {
+                        return (CompositorMsg::Error { code, message }, Vec::new());
+                    }
+                };
+                if scope != CapabilityScope::ClipboardWrite {
+                    return (
+                        CompositorMsg::Error {
+                            code: ErrorCode::Unauthorized,
+                            message: "capability does not permit clipboard write".to_owned(),
+                        },
+                        Vec::new(),
+                    );
+                }
+                if self.exclusive_grab_surface().is_some() {
+                    return (
+                        CompositorMsg::Error {
+                            code: ErrorCode::Unauthorized,
+                            message: "clipboard blocked while security stratum is active"
+                                .to_owned(),
+                        },
+                        Vec::new(),
+                    );
+                }
+                self.clipboard = Some((mime, data));
+                (CompositorMsg::Ok, Vec::new())
+            }
+
+            CompositorMsg::GetClipboard { cap_handle } => {
+                let scope = match self.validate_capability(conn_idx, cap_handle) {
+                    Ok(s) => s,
+                    Err((code, message)) => {
+                        return (CompositorMsg::Error { code, message }, Vec::new());
+                    }
+                };
+                if scope != CapabilityScope::ClipboardRead {
+                    return (
+                        CompositorMsg::Error {
+                            code: ErrorCode::Unauthorized,
+                            message: "capability does not permit clipboard read".to_owned(),
+                        },
+                        Vec::new(),
+                    );
+                }
+                if self.exclusive_grab_surface().is_some() {
+                    return (
+                        CompositorMsg::Error {
+                            code: ErrorCode::Unauthorized,
+                            message: "clipboard read blocked while security stratum is active"
+                                .to_owned(),
+                        },
+                        Vec::new(),
+                    );
+                }
+                match self.clipboard.clone() {
+                    Some((mime, data)) => (CompositorMsg::ClipboardData { mime, data }, Vec::new()),
+                    None => (CompositorMsg::NoClipboard, Vec::new()),
+                }
             }
 
             _ => (

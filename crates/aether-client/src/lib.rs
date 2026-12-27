@@ -10,7 +10,7 @@ use aether_wire::{
     BrokerMsg, CapabilityId, CapabilityScope, ColorMeta, CompositorMsg, DeliveredInput, ErrorCode,
     FRAME_HEADER_LEN, Handle, IdentityId, InputEvent, MAX_PAYLOAD_BYTES, ProtectionFlags, Rect,
     RingError, SemanticNode, SeqPacketStream, ShmMemfd, ShmRingConsumer, ShmRingProducer, Stratum,
-    SyncFence, Token, Transform2D,
+    SurfaceInfo, SyncFence, Token, Transform2D,
 };
 
 #[derive(Debug)]
@@ -564,6 +564,64 @@ impl CompositorClient {
                 reason: message,
             }),
             _ => Err(ClientError::UnexpectedReply("InjectInput")),
+        }
+    }
+
+    pub fn list_surfaces(&mut self, cap_handle: Handle) -> Result<Vec<SurfaceInfo>, ClientError> {
+        match self
+            .roundtrip(&CompositorMsg::ListSurfaces { cap_handle }, &[])?
+            .0
+        {
+            CompositorMsg::SurfaceList { surfaces } => Ok(surfaces),
+            CompositorMsg::Error { code, message } => Err(ClientError::Denied {
+                code,
+                reason: message,
+            }),
+            _ => Err(ClientError::UnexpectedReply("ListSurfaces")),
+        }
+    }
+
+    pub fn set_clipboard(
+        &mut self,
+        cap_handle: Handle,
+        mime: impl Into<String>,
+        data: Vec<u8>,
+    ) -> Result<(), ClientError> {
+        match self
+            .roundtrip(
+                &CompositorMsg::SetClipboard {
+                    cap_handle,
+                    mime: mime.into(),
+                    data,
+                },
+                &[],
+            )?
+            .0
+        {
+            CompositorMsg::Ok => Ok(()),
+            CompositorMsg::Error { code, message } => Err(ClientError::Denied {
+                code,
+                reason: message,
+            }),
+            _ => Err(ClientError::UnexpectedReply("SetClipboard")),
+        }
+    }
+
+    pub fn get_clipboard(
+        &mut self,
+        cap_handle: Handle,
+    ) -> Result<Option<(String, Vec<u8>)>, ClientError> {
+        match self
+            .roundtrip(&CompositorMsg::GetClipboard { cap_handle }, &[])?
+            .0
+        {
+            CompositorMsg::ClipboardData { mime, data } => Ok(Some((mime, data))),
+            CompositorMsg::NoClipboard => Ok(None),
+            CompositorMsg::Error { code, message } => Err(ClientError::Denied {
+                code,
+                reason: message,
+            }),
+            _ => Err(ClientError::UnexpectedReply("GetClipboard")),
         }
     }
 }

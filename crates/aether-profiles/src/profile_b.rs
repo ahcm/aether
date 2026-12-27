@@ -289,7 +289,9 @@ impl BoundaryBroker {
             CapabilityScope::LayoutControl
             | CapabilityScope::ReadSemantics
             | CapabilityScope::RegisterHotkey { .. }
-            | CapabilityScope::InjectInput { .. } => {
+            | CapabilityScope::InjectInput { .. }
+            | CapabilityScope::ClipboardRead
+            | CapabilityScope::ClipboardWrite => {
                 return Err(BoundaryError::NonTransitiveDenied(
                     "host session control scope is non-transitive across VM boundary",
                 ));

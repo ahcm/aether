@@ -14,7 +14,8 @@ pub use ocap::{
 };
 pub use protocol::{
     BrokerMsg, ColorMeta, ColorSpace, CompositorMsg, ControlMsg, DeliveredInput, ErrorCode,
-    InputEvent, ProtectionFlags, Rect, SemanticNode, SemanticRole, Stratum, Transform2D,
+    InputEvent, ProtectionFlags, Rect, SemanticNode, SemanticRole, Stratum, SurfaceInfo,
+    Transform2D,
 };
 pub use ring::{
     MAX_RING_CAPACITY, MAX_RING_RECORD, MIN_RING_CAPACITY, RING_HEADER_LEN, RING_MAGIC, RingError,

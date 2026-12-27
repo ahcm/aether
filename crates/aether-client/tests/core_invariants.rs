@@ -1421,3 +1421,104 @@ fn input_routing_focus_hotkeys_and_secure_prompt_exclusive_grab() {
         bb.revoke_capability(hk_cap_id).unwrap();
     });
 }
+
+#[test]
+fn brokered_clipboard_isolation_and_secure_prompt_block() {
+    let mut rig = TestRig::new(PolicyConfig::default(), CompositorConfig::headless(64, 64));
+    let mut ba = rig.connect_broker();
+    let mut ca = rig.connect_compositor();
+    let mut bs = rig.connect_broker();
+    let mut cs = rig.connect_compositor();
+
+    let (shell_id, mut bs, mut cs, mut ca, cw_h, cr_h) = rig.drive(move || {
+        let (shell_id, shell_tok) = bs.authenticate().unwrap();
+        cs.hello(shell_tok).unwrap();
+
+        let (_, tok_a) = ba.authenticate().unwrap();
+        let (_, _, cw_tok) = ba
+            .request_capability(CapabilityScope::ClipboardWrite, 0)
+            .unwrap();
+        let (_, _, cr_tok) = ba
+            .request_capability(CapabilityScope::ClipboardRead, 0)
+            .unwrap();
+        ca.hello(tok_a).unwrap();
+        let cw_h = ca.activate_capability(cw_tok).unwrap();
+        let cr_h = ca.activate_capability(cr_tok).unwrap();
+
+        // Reading empty clipboard returns None; writing & reading works when authorized.
+        assert_eq!(ca.get_clipboard(cr_h).unwrap(), None);
+        ca.set_clipboard(cw_h, "text/plain", b"hello-aether".to_vec())
+            .unwrap();
+        assert_eq!(
+            ca.get_clipboard(cr_h).unwrap(),
+            Some(("text/plain".to_owned(), b"hello-aether".to_vec()))
+        );
+        // Wrong capability handle cannot read clipboard.
+        assert!(matches!(
+            ca.get_clipboard(cw_h),
+            Err(ClientError::Denied {
+                code: ErrorCode::Unauthorized,
+                ..
+            })
+        ));
+        (shell_id, bs, cs, ca, cw_h, cr_h)
+    });
+
+    // Activate Trusted Shell SecurePrompt -> clipboard read & write MUST be blocked.
+    assert!(rig.broker.elevate_trusted_shell(shell_id));
+    let _cs = rig.drive(move || {
+        let (_, _, cap) = bs
+            .request_capability(
+                CapabilityScope::CreateSurface {
+                    max_stratum: Stratum::SecurePrompt,
+                },
+                0,
+            )
+            .unwrap();
+        let h = cs.activate_capability(cap).unwrap();
+        let (sh, _) = cs.create_surface(h, Stratum::SecurePrompt).unwrap();
+        let buf = solid_shm_buffer(16, 16, 0xFFFF_EE00).unwrap();
+        cs.commit_surface(CommitParams {
+            surface_handle: sh,
+            width: 16,
+            height: 16,
+            stride: 64,
+            pos_x: 0,
+            pos_y: 0,
+            damage: Rect {
+                x: 0,
+                y: 0,
+                width: 16,
+                height: 16,
+            },
+            clip: None,
+            transform: Transform2D::default(),
+            color: ColorMeta::default(),
+            protection: ProtectionFlags::default(),
+            semantics: Vec::new(),
+            buffer: Some(&buf),
+            acquire_fence: None,
+            release_fence: None,
+        })
+        .unwrap();
+        cs
+    });
+    rig.compositor.step_frame();
+
+    rig.drive(move || {
+        assert!(matches!(
+            ca.get_clipboard(cr_h),
+            Err(ClientError::Denied {
+                code: ErrorCode::Unauthorized,
+                ..
+            })
+        ));
+        assert!(matches!(
+            ca.set_clipboard(cw_h, "text/plain", b"overwrite".to_vec()),
+            Err(ClientError::Denied {
+                code: ErrorCode::Unauthorized,
+                ..
+            })
+        ));
+    });
+}

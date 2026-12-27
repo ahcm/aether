@@ -109,6 +109,17 @@ pub struct DeliveredInput {
     pub hotkey_cap_handle: Option<Handle>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SurfaceInfo {
+    pub surface_id: u64,
+    pub stratum: Stratum,
+    pub parent_id: Option<u64>,
+    pub width: u32,
+    pub height: u32,
+    pub pos_x: i32,
+    pub pos_y: i32,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ProtectionFlags {
     pub capture_excluded: bool,
@@ -203,6 +214,8 @@ fn encode_scope(enc: &mut Encoder, scope: &CapabilityScope) {
             enc.put_u8(7);
             enc.put_u64(*target_surface_id);
         }
+        CapabilityScope::ClipboardRead => enc.put_u8(8),
+        CapabilityScope::ClipboardWrite => enc.put_u8(9),
     }
 }
 
@@ -224,6 +237,8 @@ fn decode_scope(dec: &mut Decoder<'_>) -> Result<CapabilityScope, WireError> {
         7 => Ok(CapabilityScope::InjectInput {
             target_surface_id: dec.get_u64()?,
         }),
+        8 => Ok(CapabilityScope::ClipboardRead),
+        9 => Ok(CapabilityScope::ClipboardWrite),
         other => Err(WireError::InvalidDiscriminant(
             "CapabilityScope",
             u32::from(other),
@@ -783,6 +798,25 @@ pub enum CompositorMsg {
         cap_handle: Handle,
         event: InputEvent,
     },
+    ListSurfaces {
+        cap_handle: Handle,
+    },
+    SurfaceList {
+        surfaces: Vec<SurfaceInfo>,
+    },
+    SetClipboard {
+        cap_handle: Handle,
+        mime: String,
+        data: Vec<u8>,
+    },
+    GetClipboard {
+        cap_handle: Handle,
+    },
+    ClipboardData {
+        mime: String,
+        data: Vec<u8>,
+    },
+    NoClipboard,
     Error {
         code: ErrorCode,
         message: String,
@@ -1012,6 +1046,61 @@ impl CompositorMsg {
                 encode_input_event(&mut enc, event);
                 126u16
             }
+            Self::ListSurfaces { cap_handle } => {
+                enc.put_u32(cap_handle.0);
+                127u16
+            }
+            Self::SurfaceList { surfaces } => {
+                if surfaces.len() > MAX_VEC_ITEMS {
+                    return Err(WireError::VecTooLong(surfaces.len()));
+                }
+                enc.put_u32(surfaces.len() as u32);
+                for s in surfaces {
+                    enc.put_u64(s.surface_id);
+                    enc.put_u8(s.stratum as u8);
+                    enc.put_bool(s.parent_id.is_some());
+                    if let Some(p) = s.parent_id {
+                        enc.put_u64(p);
+                    }
+                    enc.put_u32(s.width);
+                    enc.put_u32(s.height);
+                    enc.put_i32(s.pos_x);
+                    enc.put_i32(s.pos_y);
+                }
+                128u16
+            }
+            Self::SetClipboard {
+                cap_handle,
+                mime,
+                data,
+            } => {
+                if data.len() > 32 * 1024 {
+                    return Err(WireError::PayloadTooLarge(data.len()));
+                }
+                enc.put_u32(cap_handle.0);
+                enc.put_str(mime)?;
+                enc.put_u32(data.len() as u32);
+                for &b in data {
+                    enc.put_u8(b);
+                }
+                129u16
+            }
+            Self::GetClipboard { cap_handle } => {
+                enc.put_u32(cap_handle.0);
+                130u16
+            }
+            Self::ClipboardData { mime, data } => {
+                if data.len() > 32 * 1024 {
+                    return Err(WireError::PayloadTooLarge(data.len()));
+                }
+                enc.put_str(mime)?;
+                enc.put_u32(data.len() as u32);
+                for &b in data {
+                    enc.put_u8(b);
+                }
+                131u16
+            }
+            Self::NoClipboard => 132u16,
             Self::Error { code, message } => {
                 enc.put_u16(*code as u16);
                 enc.put_str(message)?;
@@ -1192,6 +1281,69 @@ impl CompositorMsg {
                 cap_handle: Handle(dec.get_u32()?),
                 event: decode_input_event(&mut dec)?,
             },
+            127 => Self::ListSurfaces {
+                cap_handle: Handle(dec.get_u32()?),
+            },
+            128 => {
+                let count = dec.get_u32()? as usize;
+                if count > MAX_VEC_ITEMS {
+                    return Err(WireError::VecTooLong(count));
+                }
+                let mut surfaces = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let surface_id = dec.get_u64()?;
+                    let stratum = Stratum::from_u8(dec.get_u8()?)?;
+                    let has_p = dec.get_bool()?;
+                    let parent_id = if has_p { Some(dec.get_u64()?) } else { None };
+                    let width = dec.get_u32()?;
+                    let height = dec.get_u32()?;
+                    let pos_x = dec.get_i32()?;
+                    let pos_y = dec.get_i32()?;
+                    surfaces.push(SurfaceInfo {
+                        surface_id,
+                        stratum,
+                        parent_id,
+                        width,
+                        height,
+                        pos_x,
+                        pos_y,
+                    });
+                }
+                Self::SurfaceList { surfaces }
+            }
+            129 => {
+                let cap_handle = Handle(dec.get_u32()?);
+                let mime = dec.get_str()?;
+                let len = dec.get_u32()? as usize;
+                if len > 32 * 1024 {
+                    return Err(WireError::PayloadTooLarge(len));
+                }
+                let mut data = Vec::with_capacity(len);
+                for _ in 0..len {
+                    data.push(dec.get_u8()?);
+                }
+                Self::SetClipboard {
+                    cap_handle,
+                    mime,
+                    data,
+                }
+            }
+            130 => Self::GetClipboard {
+                cap_handle: Handle(dec.get_u32()?),
+            },
+            131 => {
+                let mime = dec.get_str()?;
+                let len = dec.get_u32()? as usize;
+                if len > 32 * 1024 {
+                    return Err(WireError::PayloadTooLarge(len));
+                }
+                let mut data = Vec::with_capacity(len);
+                for _ in 0..len {
+                    data.push(dec.get_u8()?);
+                }
+                Self::ClipboardData { mime, data }
+            }
+            132 => Self::NoClipboard,
             other => {
                 return Err(WireError::InvalidDiscriminant(
                     "CompositorMsg",

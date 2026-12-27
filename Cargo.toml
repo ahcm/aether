@@ -8,6 +8,7 @@ members = [
     "crates/aether-kms",
     "crates/aether-profiles",
     "crates/aether-input",
+    "crates/aether-shell",
 ]
 
 [package]
@@ -23,3 +24,4 @@ aether-client = { path = "crates/aether-client" }
 aether-kms = { path = "crates/aether-kms" }
 aether-profiles = { path = "crates/aether-profiles" }
 aether-input = { path = "crates/aether-input" }
+aether-shell = { path = "crates/aether-shell" }

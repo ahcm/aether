@@ -35,6 +35,10 @@ pub enum CapabilityScope {
     RegisterHotkey { keycode: u32, modifiers: u16 },
     /// Permits synthetic input injection into one specific surface.
     InjectInput { target_surface_id: u64 },
+    /// Permits reading brokered clipboard contents (blocked during SecurePrompt/SessionLock).
+    ClipboardRead,
+    /// Permits writing brokered clipboard contents (blocked during SecurePrompt/SessionLock).
+    ClipboardWrite,
 }
 
 impl CapabilityScope {

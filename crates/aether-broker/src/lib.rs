@@ -34,6 +34,8 @@ pub struct PolicyConfig {
     pub allow_hotkeys: bool,
     /// Policy toggle for scoped synthetic input injection leases.
     pub allow_input_injection: bool,
+    /// Policy toggle for brokered clipboard capabilities.
+    pub allow_clipboard: bool,
     /// Upper bound for capture/input-injection lease TTL (frames). Non-ephemeral (0) is denied.
     pub max_capture_ttl_frames: u64,
     /// Per-identity broker request limit within `rate_limit_window_ms` (0 disables limiting).
@@ -51,6 +53,7 @@ impl Default for PolicyConfig {
             allow_read_semantics: true,
             allow_hotkeys: true,
             allow_input_injection: true,
+            allow_clipboard: true,
             max_capture_ttl_frames: 600,
             max_requests_per_window: 128,
             rate_limit_window_ms: 1_000,
@@ -116,10 +119,12 @@ struct BrokerConn {
     peer_cred: PeerCred,
     identity: Option<IdentityId>,
     unauth_timestamps_ms: VecDeque<u64>,
+    is_trusted_socket: bool,
 }
 
 pub struct PolicyBroker {
     listener: Option<SeqPacketListener>,
+    trusted_listener: Option<SeqPacketListener>,
     control_link: Option<SeqPacketStream>,
     conns: Vec<BrokerConn>,
     policy: PolicyConfig,
@@ -151,6 +156,7 @@ impl PolicyBroker {
         }
         Ok(Self {
             listener,
+            trusted_listener: None,
             control_link,
             conns: Vec::new(),
             policy,
@@ -217,6 +223,22 @@ impl PolicyBroker {
         Self::new(Some(listener), Some(control_link), policy)
     }
 
+    /// Binds both the standard client socket and an optional restricted TrustedShell socket.
+    pub fn bind_with_trusted_socket(
+        socket_path: &Path,
+        trusted_socket_path: Option<&Path>,
+        control_link: SeqPacketStream,
+        policy: PolicyConfig,
+    ) -> io::Result<Self> {
+        let mut broker = Self::bind(socket_path, control_link, policy)?;
+        if let Some(tpath) = trusted_socket_path {
+            let tl = SeqPacketListener::bind(tpath)?;
+            tl.set_nonblocking(true)?;
+            broker.trusted_listener = Some(tl);
+        }
+        Ok(broker)
+    }
+
     pub fn policy_mut(&mut self) -> &mut PolicyConfig {
         &mut self.policy
     }
@@ -234,6 +256,9 @@ impl PolicyBroker {
         let mut fds = Vec::with_capacity(self.conns.len() + 2);
         if let Some(ref l) = self.listener {
             fds.push(l.as_fd());
+        }
+        if let Some(ref tl) = self.trusted_listener {
+            fds.push(tl.as_fd());
         }
         if let Some(ref c) = self.control_link {
             fds.push(c.as_fd());
@@ -316,6 +341,7 @@ impl PolicyBroker {
             peer_cred,
             identity: None,
             unauth_timestamps_ms: VecDeque::new(),
+            is_trusted_socket: false,
         });
         Ok(())
     }
@@ -335,6 +361,26 @@ impl PolicyBroker {
                             peer_cred,
                             identity: None,
                             unauth_timestamps_ms: VecDeque::new(),
+                            is_trusted_socket: false,
+                        });
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        if let Some(ref tl) = self.trusted_listener {
+            loop {
+                match tl.accept() {
+                    Ok(stream) => {
+                        stream.set_nonblocking(true)?;
+                        let peer_cred = stream.peer_cred()?;
+                        self.conns.push(BrokerConn {
+                            stream,
+                            peer_cred,
+                            identity: None,
+                            unauth_timestamps_ms: VecDeque::new(),
+                            is_trusted_socket: true,
                         });
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
@@ -406,6 +452,7 @@ impl PolicyBroker {
                         };
                     }
                 };
+                let trusted_shell = self.conns[conn_idx].is_trusted_socket;
                 let rec = IdentityRecord {
                     id,
                     pid: cred.pid.max(0) as u32,
@@ -415,7 +462,7 @@ impl PolicyBroker {
                     label: format!("pid:{}", cred.pid),
                     session_token: token,
                     allowed_scopes: None,
-                    trusted_shell: false,
+                    trusted_shell,
                 };
                 if let Err(e) = self.send_control(&ControlMsg::RegisterIdentity {
                     identity: rec.id,
@@ -430,6 +477,9 @@ impl PolicyBroker {
                     };
                 }
                 self.identities.insert(id, rec);
+                if trusted_shell {
+                    self.trusted_shell_identities.insert(id);
+                }
                 self.token_to_identity.insert(token, id);
                 self.conns[conn_idx].identity = Some(id);
                 self.audit_log.push(AuditEvent::IdentityAuthenticated {
@@ -725,6 +775,12 @@ impl PolicyBroker {
                         "input injection lease must be ephemeral (1..={} frames)",
                         self.policy.max_capture_ttl_frames
                     ));
+                }
+                Ok(())
+            }
+            CapabilityScope::ClipboardRead | CapabilityScope::ClipboardWrite => {
+                if !self.policy.allow_clipboard {
+                    return Err("clipboard access denied by policy".to_owned());
                 }
                 Ok(())
             }

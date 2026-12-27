@@ -15,9 +15,10 @@ use std::time::Duration;
 use aether_broker::{PolicyBroker, PolicyConfig};
 use aether_wire::{Epoll, SeqPacketStream, install_termination_handler};
 
-fn parse_args() -> (PathBuf, PathBuf) {
+fn parse_args() -> (PathBuf, PathBuf, Option<PathBuf>) {
     let mut broker_sock = PathBuf::from("/tmp/aether-broker.sock");
     let mut control_sock = PathBuf::from("/tmp/aether-control.sock");
+    let mut trusted_sock: Option<PathBuf> = None;
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -31,14 +32,19 @@ fn parse_args() -> (PathBuf, PathBuf) {
                     control_sock = PathBuf::from(v);
                 }
             }
+            "--trusted-socket" => {
+                if let Some(v) = args.next() {
+                    trusted_sock = Some(PathBuf::from(v));
+                }
+            }
             _ => {}
         }
     }
-    (broker_sock, control_sock)
+    (broker_sock, control_sock, trusted_sock)
 }
 
 fn main() -> std::io::Result<()> {
-    let (broker_sock, control_sock) = parse_args();
+    let (broker_sock, control_sock, trusted_sock) = parse_args();
     let terminate = install_termination_handler();
 
     // Retry connecting to compositor control socket during daemon startup.
@@ -52,7 +58,12 @@ fn main() -> std::io::Result<()> {
         }
     };
 
-    let mut broker = PolicyBroker::bind(&broker_sock, control_link, PolicyConfig::default())?;
+    let mut broker = PolicyBroker::bind_with_trusted_socket(
+        &broker_sock,
+        trusted_sock.as_deref(),
+        control_link,
+        PolicyConfig::default(),
+    )?;
     let mut epoll = Epoll::create()?;
 
     while !terminate.load(Ordering::Acquire) {
@@ -65,5 +76,8 @@ fn main() -> std::io::Result<()> {
     }
 
     let _ = fs::remove_file(&broker_sock);
+    if let Some(ref ts) = trusted_sock {
+        let _ = fs::remove_file(ts);
+    }
     Ok(())
 }
