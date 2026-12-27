@@ -69,6 +69,7 @@ pub struct ClientQuotas {
     pub max_handles: u32,
     pub max_surfaces: u32,
     pub max_pending_commits: u32,
+    pub max_semantic_nodes: u32,
 }
 
 impl Default for ClientQuotas {
@@ -77,6 +78,7 @@ impl Default for ClientQuotas {
             max_handles: 256,
             max_surfaces: 64,
             max_pending_commits: 16,
+            max_semantic_nodes: 128,
         }
     }
 }

@@ -24,3 +24,12 @@
 - Handle IDs are strictly monotonic non-zero `u32` values and are never reused within a connection, preventing stale-handle aliasing after revocation.
 - Broker mints single-use 128-bit `getrandom` activation tokens; `ActivateCapability` consumes the token once and binds the grant to the verified caller `IdentityId`.
 - Revocation invalidates the grant in the Compositor table immediately; capture consumers stop receiving newly exported `memfd` buffers without relying on kernel `dma_buf` fd revocation.
+
+## Shared-Memory SPSC Ring (`crates/aether-wire/src/ring.rs`)
+- Layout: 64-byte header (`magic="RING"`, power-of-two `capacity`, `AtomicU32` `write_pos`/`read_pos`) + data ring of 4-byte-aligned `[len: u32 LE][payload]` records.
+- Single-fetch TOCTOU defense: consumer snapshots `write_pos` (Acquire), reads `len` once into a local register, validates `4 + align4(len) <= avail`, copies into private buffer, then updates `read_pos` (Release).
+- Benchmark (50k iters, release): `shm_ring = 31.4 ns/op` (31.85 Mops/s) vs `SOCK_SEQPACKET = 1510.8 ns/op` (0.66 Mops/s), 48.1x speedup.
+
+## Rate Limiting & Semantic Quotas
+- `PolicyBroker` enforces per-identity (and per-unauthenticated-connection) sliding-window request limits returning `ErrorCode::RateLimited` and appending `AuditEvent::RateLimitExceeded`.
+- `HeadlessCompositor` enforces `ClientQuotas::max_semantic_nodes` across all surfaces owned by an identity.

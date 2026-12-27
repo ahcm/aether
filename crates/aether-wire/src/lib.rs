@@ -1,6 +1,7 @@
 pub mod codec;
 pub mod ocap;
 pub mod protocol;
+pub mod ring;
 pub mod sys;
 
 pub use codec::{
@@ -14,6 +15,10 @@ pub use ocap::{
 pub use protocol::{
     BrokerMsg, ColorMeta, ColorSpace, CompositorMsg, ControlMsg, ErrorCode, ProtectionFlags, Rect,
     SemanticNode, SemanticRole, Stratum,
+};
+pub use ring::{
+    MAX_RING_CAPACITY, MAX_RING_RECORD, MIN_RING_CAPACITY, RING_HEADER_LEN, RING_MAGIC, RingError,
+    ShmRingConsumer, ShmRingProducer,
 };
 pub use sys::{
     MmapMut, MmapReadOnly, PeerCred, SeqPacketListener, SeqPacketStream, ShmMemfd, SyncFence,

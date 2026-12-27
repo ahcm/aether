@@ -129,7 +129,7 @@ fn explicit_sync_commit_latch_release_and_hang_recovery() {
             },
             color: ColorMeta::default(),
             protection: ProtectionFlags::default(),
-            semantic: None,
+            semantics: Vec::new(),
             buffer: Some(&buf1),
             acquire_fence: Some(&acq1),
             release_fence: Some(&rel1),
@@ -151,7 +151,7 @@ fn explicit_sync_commit_latch_release_and_hang_recovery() {
             },
             color: ColorMeta::default(),
             protection: ProtectionFlags::default(),
-            semantic: None,
+            semantics: Vec::new(),
             buffer: Some(&buf2),
             acquire_fence: None,
             release_fence: Some(&rel2),
@@ -204,7 +204,7 @@ fn explicit_sync_commit_latch_release_and_hang_recovery() {
             },
             color: ColorMeta::default(),
             protection: ProtectionFlags::default(),
-            semantic: None,
+            semantics: Vec::new(),
             buffer: Some(&hung_buf),
             acquire_fence: Some(&hung_acq),
             release_fence: Some(&hung_rel),
@@ -268,7 +268,7 @@ fn ocap_isolation_revocation_and_forced_capture_indicator() {
             },
             color: ColorMeta::default(),
             protection: ProtectionFlags::default(),
-            semantic: None,
+            semantics: Vec::new(),
             buffer: Some(&buf),
             acquire_fence: None,
             release_fence: None,
@@ -420,7 +420,7 @@ fn stratum_redressing_protection_and_layout_invariants() {
                 },
                 color: ColorMeta::default(),
                 protection: ProtectionFlags::default(),
-                semantic: None,
+                semantics: Vec::new(),
                 buffer: Some(&yellow),
                 acquire_fence: None,
                 release_fence: None,
@@ -464,7 +464,7 @@ fn stratum_redressing_protection_and_layout_invariants() {
                 },
                 color: ColorMeta::default(),
                 protection: ProtectionFlags::default(),
-                semantic: None,
+                semantics: Vec::new(),
                 buffer: Some(&blue),
                 acquire_fence: None,
                 release_fence: None,
@@ -579,7 +579,7 @@ fn protected_surface_capture_blackout() {
                 capture_excluded: true,
                 secure_heap: false,
             },
-            semantic: None,
+            semantics: Vec::new(),
             buffer: Some(&magenta),
             acquire_fence: None,
             release_fence: None,
@@ -708,7 +708,7 @@ fn control_plane_disconnect_resilience_and_ttl_expiry() {
             },
             color: ColorMeta::default(),
             protection: ProtectionFlags::default(),
-            semantic: None,
+            semantics: Vec::new(),
             buffer: Some(&buf),
             acquire_fence: None,
             release_fence: None,
@@ -766,6 +766,7 @@ fn quota_enforcement_and_native_semantics() {
         max_handles: 16,
         max_surfaces: 2,
         max_pending_commits: 4,
+        max_semantic_nodes: 2,
     };
     let mut rig = TestRig::new(PolicyConfig::default(), cfg);
 
@@ -816,7 +817,7 @@ fn quota_enforcement_and_native_semantics() {
             },
             color: ColorMeta::default(),
             protection: ProtectionFlags::default(),
-            semantic: Some(SemanticNode {
+            semantics: vec![SemanticNode {
                 id: 7,
                 role: SemanticRole::Button,
                 bounds: Rect {
@@ -827,7 +828,7 @@ fn quota_enforcement_and_native_semantics() {
                 },
                 focusable: true,
                 label: "Confirm".to_owned(),
-            }),
+            }],
             buffer: Some(&buf),
             acquire_fence: None,
             release_fence: None,
@@ -843,4 +844,151 @@ fn quota_enforcement_and_native_semantics() {
     assert_eq!(snapshot[0].0, s1_id);
     assert_eq!(snapshot[0].1.label, "Confirm");
     assert_eq!(snapshot[0].1.role, SemanticRole::Button);
+}
+
+#[test]
+fn shm_ring_transport_roundtrips() {
+    let mut rig = TestRig::new(PolicyConfig::default(), CompositorConfig::headless(64, 64));
+    let mut b = rig.connect_broker();
+    let mut c = rig.connect_compositor();
+
+    rig.drive(move || {
+        let (_, tok) = b.authenticate().unwrap();
+        let (_, _, surf_cap) = b
+            .request_capability(
+                CapabilityScope::CreateSurface {
+                    max_stratum: Stratum::Normal,
+                },
+                0,
+            )
+            .unwrap();
+        let (_, _, lay_cap) = b
+            .request_capability(CapabilityScope::LayoutControl, 0)
+            .unwrap();
+
+        c.hello(tok).unwrap();
+        c.enable_shm_rings(16 * 1024).unwrap();
+        let surf_cap_h = c.activate_capability(surf_cap).unwrap();
+        let lay_cap_h = c.activate_capability(lay_cap).unwrap();
+        let (_sh, sid) = c.create_surface(surf_cap_h, Stratum::Normal).unwrap();
+
+        // Execute 200 zero-syscall shared-memory ring roundtrips across wraparounds.
+        for i in 0..200i32 {
+            let (applied, valid, _) = c
+                .set_layout(
+                    lay_cap_h,
+                    sid,
+                    Rect {
+                        x: i % 32,
+                        y: (i * 2) % 32,
+                        width: 16,
+                        height: 16,
+                    },
+                    true,
+                )
+                .unwrap();
+            assert!(!applied && valid);
+        }
+    });
+}
+
+#[test]
+fn broker_rate_limiting_and_semantic_node_quotas() {
+    let mut policy = PolicyConfig::default();
+    policy.max_requests_per_window = 3;
+    policy.rate_limit_window_ms = 500;
+    let mut cfg = CompositorConfig::headless(64, 64);
+    cfg.quotas.max_semantic_nodes = 2;
+
+    let mut rig = TestRig::new(policy, cfg);
+    let mut b = rig.connect_broker();
+    let mut c = rig.connect_compositor();
+
+    let (mut b, c) = rig.drive(move || {
+        // Unauthenticated Authenticate consumes unauth bucket; authenticated requests use identity bucket.
+        let (_, tok) = b.authenticate().unwrap();
+        c.hello(tok).unwrap();
+        // 3 requests in window succeed:
+        let (_, _, s_tok) = b
+            .request_capability(
+                CapabilityScope::CreateSurface {
+                    max_stratum: Stratum::Normal,
+                },
+                0,
+            )
+            .unwrap();
+        let _ = b
+            .request_capability(CapabilityScope::LayoutControl, 0)
+            .unwrap();
+        let _ = b
+            .request_capability(CapabilityScope::ReadSemantics, 0)
+            .unwrap();
+        // 4th request within window hits RateLimited.
+        assert!(matches!(
+            b.request_capability(CapabilityScope::LayoutControl, 0),
+            Err(ClientError::Denied {
+                code: ErrorCode::RateLimited,
+                ..
+            })
+        ));
+
+        // Activate surface cap and attempt committing 3 semantic nodes (> max_semantic_nodes=2).
+        let cap_h = c.activate_capability(s_tok).unwrap();
+        let (surf_h, _) = c.create_surface(cap_h, Stratum::Normal).unwrap();
+        let buf = solid_shm_buffer(8, 8, 0xFF11_2233).unwrap();
+        let make_node = |id| SemanticNode {
+            id,
+            role: SemanticRole::Button,
+            bounds: Rect {
+                x: 0,
+                y: 0,
+                width: 8,
+                height: 8,
+            },
+            focusable: true,
+            label: format!("btn-{id}"),
+        };
+        assert!(matches!(
+            c.commit_surface(CommitParams {
+                surface_handle: surf_h,
+                width: 8,
+                height: 8,
+                stride: 32,
+                pos_x: 0,
+                pos_y: 0,
+                damage: Rect {
+                    x: 0,
+                    y: 0,
+                    width: 8,
+                    height: 8
+                },
+                color: ColorMeta::default(),
+                protection: ProtectionFlags::default(),
+                semantics: vec![make_node(1), make_node(2), make_node(3)],
+                buffer: Some(&buf),
+                acquire_fence: None,
+                release_fence: None,
+            }),
+            Err(ClientError::Denied {
+                code: ErrorCode::QuotaExceeded,
+                ..
+            })
+        ));
+        (b, c)
+    });
+
+    // Audit log recorded the rate-limit event.
+    assert!(rig
+        .broker
+        .audit_log()
+        .iter()
+        .any(|e| matches!(e, aether_broker::AuditEvent::RateLimitExceeded { .. })));
+
+    // Advance broker clock past rate-limit window -> requests succeed again.
+    rig.broker.advance_clock_ms(600);
+    rig.drive(move || {
+        b.request_capability(CapabilityScope::LayoutControl, 0)
+            .unwrap();
+        let _ = c;
+    });
 }

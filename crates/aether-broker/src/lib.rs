@@ -9,9 +9,10 @@
 //! - Push identity registrations and epoch deltas to the Compositor out-of-band.
 //! - Record an append-only audit log of identity and capability lifecycle events.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::path::Path;
+use std::time::Instant;
 
 use aether_wire::{
     BrokerMsg, CapabilityGrant, CapabilityId, CapabilityScope, ControlMsg, ErrorCode, IdentityId,
@@ -30,6 +31,10 @@ pub struct PolicyConfig {
     pub allow_read_semantics: bool,
     /// Upper bound for capture lease TTL (frames). Non-ephemeral capture (0) is denied.
     pub max_capture_ttl_frames: u64,
+    /// Per-identity broker request limit within `rate_limit_window_ms` (0 disables limiting).
+    pub max_requests_per_window: u32,
+    /// Sliding rate-limit window duration in milliseconds.
+    pub rate_limit_window_ms: u64,
 }
 
 impl Default for PolicyConfig {
@@ -40,6 +45,8 @@ impl Default for PolicyConfig {
             allow_layout_control: true,
             allow_read_semantics: true,
             max_capture_ttl_frames: 600,
+            max_requests_per_window: 128,
+            rate_limit_window_ms: 1_000,
         }
     }
 }
@@ -91,12 +98,17 @@ pub enum AuditEvent {
         epoch: u64,
         active_count: usize,
     },
+    RateLimitExceeded {
+        identity: Option<IdentityId>,
+        pid: u32,
+    },
 }
 
 struct BrokerConn {
     stream: SeqPacketStream,
     peer_cred: PeerCred,
     identity: Option<IdentityId>,
+    unauth_timestamps_ms: VecDeque<u64>,
 }
 
 pub struct PolicyBroker {
@@ -112,6 +124,9 @@ pub struct PolicyBroker {
     token_to_identity: HashMap<Token, IdentityId>,
     trusted_shell_identities: HashSet<IdentityId>,
     active_grants: HashMap<CapabilityId, CapabilityGrant>,
+    rate_windows: HashMap<IdentityId, VecDeque<u64>>,
+    started_at: Instant,
+    clock_offset_ms: u64,
     audit_log: Vec<AuditEvent>,
 }
 
@@ -140,8 +155,51 @@ impl PolicyBroker {
             token_to_identity: HashMap::new(),
             trusted_shell_identities: HashSet::new(),
             active_grants: HashMap::new(),
+            rate_windows: HashMap::new(),
+            started_at: Instant::now(),
+            clock_offset_ms: 0,
             audit_log: Vec::new(),
         })
+    }
+
+    /// Advances the broker's monotonic clock for deterministic rate-limit tests.
+    pub fn advance_clock_ms(&mut self, delta_ms: u64) {
+        self.clock_offset_ms = self.clock_offset_ms.saturating_add(delta_ms);
+    }
+
+    fn now_ms(&self) -> u64 {
+        (self.started_at.elapsed().as_millis() as u64).saturating_add(self.clock_offset_ms)
+    }
+
+    fn check_rate_limit(&mut self, conn_idx: usize) -> bool {
+        let limit = self.policy.max_requests_per_window as usize;
+        if limit == 0 {
+            return true;
+        }
+        let now = self.now_ms();
+        let window = self.policy.rate_limit_window_ms.max(1);
+        let cutoff = now.saturating_sub(window);
+        let identity = self.conns[conn_idx].identity;
+        let pid = self.conns[conn_idx].peer_cred.pid.max(0) as u32;
+
+        let queue = match identity {
+            Some(id) => self.rate_windows.entry(id).or_default(),
+            None => &mut self.conns[conn_idx].unauth_timestamps_ms,
+        };
+        while let Some(&ts) = queue.front() {
+            if ts <= cutoff {
+                queue.pop_front();
+            } else {
+                break;
+            }
+        }
+        if queue.len() >= limit {
+            self.audit_log
+                .push(AuditEvent::RateLimitExceeded { identity, pid });
+            return false;
+        }
+        queue.push_back(now);
+        true
     }
 
     pub fn bind(
@@ -236,6 +294,7 @@ impl PolicyBroker {
             stream,
             peer_cred,
             identity: None,
+            unauth_timestamps_ms: VecDeque::new(),
         });
         Ok(())
     }
@@ -254,6 +313,7 @@ impl PolicyBroker {
                             stream,
                             peer_cred,
                             identity: None,
+                            unauth_timestamps_ms: VecDeque::new(),
                         });
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
@@ -276,12 +336,19 @@ impl PolicyBroker {
                     }
                     Ok(n) => {
                         processed += 1;
-                        let reply = match BrokerMsg::decode(&buf[..n], fds.len()) {
-                            Ok(msg) => self.handle_client_msg(idx, msg),
-                            Err(e) => BrokerMsg::Denied {
-                                code: ErrorCode::ProtocolError,
-                                reason: format!("decode error: {e}"),
-                            },
+                        let reply = if !self.check_rate_limit(idx) {
+                            BrokerMsg::Denied {
+                                code: ErrorCode::RateLimited,
+                                reason: "broker request rate limit exceeded".to_owned(),
+                            }
+                        } else {
+                            match BrokerMsg::decode(&buf[..n], fds.len()) {
+                                Ok(msg) => self.handle_client_msg(idx, msg),
+                                Err(e) => BrokerMsg::Denied {
+                                    code: ErrorCode::ProtocolError,
+                                    reason: format!("decode error: {e}"),
+                                },
+                            }
                         };
                         if let Ok(encoded) = reply.encode() {
                             let _ = self.conns[idx].stream.send_packet(&encoded, &[]);

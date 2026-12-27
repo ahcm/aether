@@ -18,8 +18,8 @@ use std::path::Path;
 use aether_wire::{
     CapabilityGrant, CapabilityId, CapabilityScope, ClientQuotas, ColorMeta, CompositorMsg,
     ControlMsg, ErrorCode, FRAME_HEADER_LEN, Handle, HandleTable, IdentityId, MAX_PAYLOAD_BYTES,
-    ProtectionFlags, Rect, SemanticNode, SeqPacketListener, SeqPacketStream, ShmMemfd, Stratum,
-    SyncFence, Token,
+    ProtectionFlags, Rect, RingError, SemanticNode, SeqPacketListener, SeqPacketStream, ShmMemfd,
+    ShmRingConsumer, ShmRingProducer, Stratum, SyncFence, Token,
 };
 
 pub const DEFAULT_CLEAR_COLOR: u32 = 0xFF10_1418;
@@ -77,6 +77,8 @@ struct ClientConn {
     identity: Option<IdentityId>,
     handles: HandleTable<ClientObject>,
     surface_count: u32,
+    req_ring: Option<ShmRingConsumer>,
+    rep_ring: Option<ShmRingProducer>,
 }
 
 struct PendingCommit {
@@ -89,7 +91,7 @@ struct PendingCommit {
     pos_y: i32,
     color: ColorMeta,
     protection: ProtectionFlags,
-    semantic: Option<SemanticNode>,
+    semantics: Vec<SemanticNode>,
     buffer: Option<ShmMemfd>,
     acquire_fence: Option<SyncFence>,
     release_fence: Option<SyncFence>,
@@ -103,7 +105,7 @@ struct LatchedSurface {
     pos_y: i32,
     color: ColorMeta,
     protection: ProtectionFlags,
-    semantic: Option<SemanticNode>,
+    semantics: Vec<SemanticNode>,
     /// ARGB8888 pixels copied from client ShmMemfd upon latch before signaling release_fence.
     pixels: Vec<u32>,
 }
@@ -216,6 +218,8 @@ impl HeadlessCompositor {
             identity: None,
             handles: HandleTable::new(self.config.quotas.max_handles),
             surface_count: 0,
+            req_ring: None,
+            rep_ring: None,
         });
         Ok(())
     }
@@ -267,6 +271,8 @@ impl HeadlessCompositor {
                             identity: None,
                             handles: HandleTable::new(self.config.quotas.max_handles),
                             surface_count: 0,
+                            req_ring: None,
+                            rep_ring: None,
                         });
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
@@ -277,10 +283,53 @@ impl HeadlessCompositor {
 
         let mut processed = 0usize;
         let mut buf = vec![0u8; MAX_PAYLOAD_BYTES + FRAME_HEADER_LEN];
+        let mut ring_buf = Vec::new();
         let mut fds = Vec::new();
         let mut disconnected = Vec::new();
 
         for idx in 0..self.conns.len() {
+            // Drain bounded batch from registered shared-memory request ring (zero syscalls).
+            for _ in 0..64 {
+                let pop_res = match self.conns[idx].req_ring.as_mut() {
+                    Some(ring) => ring.try_pop(&mut ring_buf),
+                    None => break,
+                };
+                match pop_res {
+                    Ok(()) => {
+                        processed += 1;
+                        let (reply, reply_fds) = match CompositorMsg::decode(&ring_buf, 0) {
+                            Ok(msg) => self.handle_client_msg(idx, msg, Vec::new()),
+                            Err(e) => (
+                                CompositorMsg::Error {
+                                    code: ErrorCode::ProtocolError,
+                                    message: format!("ring decode error: {e}"),
+                                },
+                                Vec::new(),
+                            ),
+                        };
+                        if let Ok(encoded) = reply.encode() {
+                            if reply_fds.is_empty() {
+                                if let Some(ref mut rep) = self.conns[idx].rep_ring {
+                                    if rep.try_push(&encoded).is_ok() {
+                                        continue;
+                                    }
+                                }
+                            }
+                            let borrowed: Vec<_> = reply_fds.iter().map(|f| f.as_fd()).collect();
+                            let _ = self.conns[idx].stream.send_packet(&encoded, &borrowed);
+                        }
+                    }
+                    Err(RingError::Empty) => break,
+                    Err(_) => {
+                        disconnected.push(idx);
+                        break;
+                    }
+                }
+            }
+            if disconnected.last() == Some(&idx) {
+                continue;
+            }
+
             loop {
                 match self.conns[idx].stream.recv_packet(&mut buf, &mut fds) {
                     Ok(0) => {
@@ -479,7 +528,7 @@ impl HeadlessCompositor {
                         pos_y: commit.pos_y,
                         color: commit.color,
                         protection: commit.protection,
-                        semantic: commit.semantic,
+                        semantics: commit.semantics,
                         pixels,
                     });
                     if let Some(ref rel) = commit.release_fence {
@@ -675,6 +724,60 @@ impl HeadlessCompositor {
                 )
             }
 
+            CompositorMsg::RegisterShmRings {
+                req_capacity,
+                rep_capacity,
+            } => {
+                if self.conns[conn_idx].identity.is_none() {
+                    return (
+                        CompositorMsg::Error {
+                            code: ErrorCode::Unauthorized,
+                            message: "must complete Hello first".to_owned(),
+                        },
+                        Vec::new(),
+                    );
+                }
+                if fds.len() != 2 {
+                    return (
+                        CompositorMsg::Error {
+                            code: ErrorCode::ProtocolError,
+                            message: "RegisterShmRings requires 2 memfd fds".to_owned(),
+                        },
+                        Vec::new(),
+                    );
+                }
+                let mut iter = fds.drain(..);
+                let req_fd = iter.next().unwrap();
+                let rep_fd = iter.next().unwrap();
+                let req = match ShmRingConsumer::attach(req_fd, req_capacity as usize) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        return (
+                            CompositorMsg::Error {
+                                code: ErrorCode::InvalidArgument,
+                                message: format!("invalid req ring: {e}"),
+                            },
+                            Vec::new(),
+                        );
+                    }
+                };
+                let rep = match ShmRingProducer::attach(rep_fd, rep_capacity as usize) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        return (
+                            CompositorMsg::Error {
+                                code: ErrorCode::InvalidArgument,
+                                message: format!("invalid rep ring: {e}"),
+                            },
+                            Vec::new(),
+                        );
+                    }
+                };
+                self.conns[conn_idx].req_ring = Some(req);
+                self.conns[conn_idx].rep_ring = Some(rep);
+                (CompositorMsg::Ok, Vec::new())
+            }
+
             CompositorMsg::ActivateCapability { activation_token } => {
                 let Some(identity) = self.conns[conn_idx].identity else {
                     return (
@@ -844,7 +947,7 @@ impl HeadlessCompositor {
                 damage: _,
                 color,
                 protection,
-                semantic,
+                semantics,
                 has_buffer,
                 has_acquire_fence,
                 has_release_fence,
@@ -860,6 +963,29 @@ impl HeadlessCompositor {
                         Vec::new(),
                     );
                 };
+                let owner_id = self.conns[conn_idx].identity;
+                if let Some(owner) = owner_id {
+                    let other_nodes: usize = self
+                        .surfaces
+                        .values()
+                        .filter(|s| s.owner == owner && s.id != surface_id)
+                        .map(|s| {
+                            let committed = s.committed.as_ref().map_or(0, |c| c.semantics.len());
+                            let pending = s.pending.back().map_or(0, |p| p.semantics.len());
+                            committed.max(pending)
+                        })
+                        .sum();
+                    if other_nodes + semantics.len() > self.config.quotas.max_semantic_nodes as usize
+                    {
+                        return (
+                            CompositorMsg::Error {
+                                code: ErrorCode::QuotaExceeded,
+                                message: "semantic node quota exceeded".to_owned(),
+                            },
+                            Vec::new(),
+                        );
+                    }
+                }
                 if width == 0
                     || height == 0
                     || stride < width.saturating_mul(4)
@@ -942,7 +1068,7 @@ impl HeadlessCompositor {
                     pos_y,
                     color,
                     protection,
-                    semantic,
+                    semantics,
                     buffer,
                     acquire_fence,
                     release_fence,
@@ -1122,12 +1248,12 @@ impl HeadlessCompositor {
                 let mut nodes = Vec::new();
                 for s in self.surfaces.values() {
                     if let Some(ref latched) = s.committed {
-                        if let Some(ref sem) = latched.semantic {
+                        for sem in &latched.semantics {
                             nodes.push((s.id, sem.clone()));
                         }
                     }
                 }
-                nodes.sort_by_key(|(sid, _)| *sid);
+                nodes.sort_by_key(|(sid, node)| (*sid, node.id));
                 (CompositorMsg::SemanticsSnapshot { nodes }, Vec::new())
             }
 

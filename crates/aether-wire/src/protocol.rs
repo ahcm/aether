@@ -128,6 +128,7 @@ pub enum ErrorCode {
     InvalidArgument = 5,
     NotFound = 6,
     ProtocolError = 7,
+    RateLimited = 8,
 }
 
 impl ErrorCode {
@@ -140,6 +141,7 @@ impl ErrorCode {
             5 => Ok(Self::InvalidArgument),
             6 => Ok(Self::NotFound),
             7 => Ok(Self::ProtocolError),
+            8 => Ok(Self::RateLimited),
             other => Err(WireError::InvalidDiscriminant("ErrorCode", u32::from(other))),
         }
     }
@@ -567,6 +569,11 @@ pub enum CompositorMsg {
         output_width: u32,
         output_height: u32,
     },
+    /// Registers client-to-compositor request ring and compositor-to-client reply ring (2 memfds).
+    RegisterShmRings {
+        req_capacity: u32,
+        rep_capacity: u32,
+    },
     ActivateCapability {
         activation_token: Token,
     },
@@ -595,7 +602,7 @@ pub enum CompositorMsg {
         damage: Rect,
         color: ColorMeta,
         protection: ProtectionFlags,
-        semantic: Option<SemanticNode>,
+        semantics: Vec<SemanticNode>,
         has_buffer: bool,
         has_acquire_fence: bool,
         has_release_fence: bool,
@@ -650,6 +657,7 @@ pub enum CompositorMsg {
 impl CompositorMsg {
     pub fn expected_fd_count(&self) -> usize {
         match self {
+            Self::RegisterShmRings { .. } => 2,
             Self::CommitSurface {
                 has_buffer,
                 has_acquire_fence,
@@ -680,6 +688,14 @@ impl CompositorMsg {
                 enc.put_u32(*output_width);
                 enc.put_u32(*output_height);
                 101u16
+            }
+            Self::RegisterShmRings {
+                req_capacity,
+                rep_capacity,
+            } => {
+                enc.put_u32(*req_capacity);
+                enc.put_u32(*rep_capacity);
+                121u16
             }
             Self::ActivateCapability { activation_token } => {
                 enc.put_fixed(activation_token);
@@ -720,11 +736,14 @@ impl CompositorMsg {
                 damage,
                 color,
                 protection,
-                semantic,
+                semantics,
                 has_buffer,
                 has_acquire_fence,
                 has_release_fence,
             } => {
+                if semantics.len() > MAX_VEC_ITEMS {
+                    return Err(WireError::VecTooLong(semantics.len()));
+                }
                 enc.put_u32(surface_handle.0);
                 enc.put_u32(*width);
                 enc.put_u32(*height);
@@ -737,8 +756,8 @@ impl CompositorMsg {
                 enc.put_u32(color.sdr_white_nits);
                 enc.put_bool(protection.capture_excluded);
                 enc.put_bool(protection.secure_heap);
-                enc.put_bool(semantic.is_some());
-                if let Some(node) = semantic {
+                enc.put_u32(semantics.len() as u32);
+                for node in semantics {
                     encode_semantic(&mut enc, node)?;
                 }
                 enc.put_bool(*has_buffer);
@@ -879,12 +898,14 @@ impl CompositorMsg {
                     capture_excluded: dec.get_bool()?,
                     secure_heap: dec.get_bool()?,
                 };
-                let has_semantic = dec.get_bool()?;
-                let semantic = if has_semantic {
-                    Some(decode_semantic(&mut dec)?)
-                } else {
-                    None
-                };
+                let sem_count = dec.get_u32()? as usize;
+                if sem_count > MAX_VEC_ITEMS {
+                    return Err(WireError::VecTooLong(sem_count));
+                }
+                let mut semantics = Vec::with_capacity(sem_count);
+                for _ in 0..sem_count {
+                    semantics.push(decode_semantic(&mut dec)?);
+                }
                 let has_buffer = dec.get_bool()?;
                 let has_acquire_fence = dec.get_bool()?;
                 let has_release_fence = dec.get_bool()?;
@@ -898,7 +919,7 @@ impl CompositorMsg {
                     damage,
                     color,
                     protection,
-                    semantic,
+                    semantics,
                     has_buffer,
                     has_acquire_fence,
                     has_release_fence,
@@ -959,6 +980,10 @@ impl CompositorMsg {
                 code: ErrorCode::from_u16(dec.get_u16()?)?,
                 message: dec.get_str()?,
             },
+            121 => Self::RegisterShmRings {
+                req_capacity: dec.get_u32()?,
+                rep_capacity: dec.get_u32()?,
+            },
             other => {
                 return Err(WireError::InvalidDiscriminant(
                     "CompositorMsg",
@@ -1001,7 +1026,7 @@ mod tests {
                 capture_excluded: true,
                 secure_heap: false,
             },
-            semantic: Some(SemanticNode {
+            semantics: vec![SemanticNode {
                 id: 1,
                 role: SemanticRole::Button,
                 bounds: Rect {
@@ -1012,7 +1037,7 @@ mod tests {
                 },
                 focusable: true,
                 label: "Submit".to_owned(),
-            }),
+            }],
             has_buffer: true,
             has_acquire_fence: true,
             has_release_fence: true,

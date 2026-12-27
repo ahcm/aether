@@ -8,8 +8,9 @@ use std::path::Path;
 
 use aether_wire::{
     BrokerMsg, CapabilityId, CapabilityScope, ColorMeta, CompositorMsg, ErrorCode,
-    FRAME_HEADER_LEN, Handle, IdentityId, MAX_PAYLOAD_BYTES, ProtectionFlags, Rect, SemanticNode,
-    SeqPacketStream, ShmMemfd, Stratum, SyncFence, Token,
+    FRAME_HEADER_LEN, Handle, IdentityId, MAX_PAYLOAD_BYTES, ProtectionFlags, Rect, RingError,
+    SemanticNode, SeqPacketStream, ShmMemfd, ShmRingConsumer, ShmRingProducer, Stratum, SyncFence,
+    Token,
 };
 
 #[derive(Debug)]
@@ -174,7 +175,7 @@ pub struct CommitParams<'a> {
     pub damage: Rect,
     pub color: ColorMeta,
     pub protection: ProtectionFlags,
-    pub semantic: Option<SemanticNode>,
+    pub semantics: Vec<SemanticNode>,
     pub buffer: Option<&'a ShmMemfd>,
     pub acquire_fence: Option<&'a SyncFence>,
     pub release_fence: Option<&'a SyncFence>,
@@ -183,6 +184,8 @@ pub struct CommitParams<'a> {
 pub struct CompositorClient {
     stream: SeqPacketStream,
     rx_buf: Vec<u8>,
+    req_ring: Option<ShmRingProducer>,
+    rep_ring: Option<ShmRingConsumer>,
 }
 
 impl CompositorClient {
@@ -194,6 +197,32 @@ impl CompositorClient {
         Self {
             stream,
             rx_buf: vec![0u8; MAX_PAYLOAD_BYTES + FRAME_HEADER_LEN],
+            req_ring: None,
+            rep_ring: None,
+        }
+    }
+
+    /// Allocates and registers paired SPSC shared-memory rings with the Compositor
+    /// for zero-syscall fd-less control/layout/feedback roundtrips.
+    pub fn enable_shm_rings(&mut self, capacity: usize) -> Result<(), ClientError> {
+        let req = ShmRingProducer::create(capacity)?;
+        let rep = ShmRingConsumer::create(capacity)?;
+        let msg = CompositorMsg::RegisterShmRings {
+            req_capacity: capacity as u32,
+            rep_capacity: capacity as u32,
+        };
+        let fds = [req.as_fd(), rep.as_fd()];
+        match self.roundtrip_seqpacket(&msg, &fds)?.0 {
+            CompositorMsg::Ok => {
+                self.req_ring = Some(req);
+                self.rep_ring = Some(rep);
+                Ok(())
+            }
+            CompositorMsg::Error { code, message } => Err(ClientError::Denied {
+                code,
+                reason: message,
+            }),
+            _ => Err(ClientError::UnexpectedReply("RegisterShmRings")),
         }
     }
 
@@ -220,13 +249,58 @@ impl CompositorClient {
         Ok((msg, fds))
     }
 
-    pub fn roundtrip(
+    pub fn roundtrip_seqpacket(
         &mut self,
         msg: &CompositorMsg,
         fds: &[BorrowedFd<'_>],
     ) -> Result<(CompositorMsg, Vec<OwnedFd>), ClientError> {
         self.send_request(msg, fds)?;
         self.recv_reply()
+    }
+
+    pub fn roundtrip(
+        &mut self,
+        msg: &CompositorMsg,
+        fds: &[BorrowedFd<'_>],
+    ) -> Result<(CompositorMsg, Vec<OwnedFd>), ClientError> {
+        let can_use_ring = fds.is_empty()
+            && !matches!(msg, CompositorMsg::PollCapture { .. })
+            && self.req_ring.is_some()
+            && self.rep_ring.is_some();
+        if can_use_ring {
+            let bytes = msg.encode()?;
+            let req = self.req_ring.as_mut().unwrap();
+            loop {
+                match req.try_push(&bytes) {
+                    Ok(()) => break,
+                    Err(RingError::Full) => std::thread::yield_now(),
+                    Err(e) => {
+                        return Err(ClientError::Io(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            format!("shm req ring error: {e:?}"),
+                        )));
+                    }
+                }
+            }
+            let rep = self.rep_ring.as_mut().unwrap();
+            let mut out = Vec::new();
+            loop {
+                match rep.try_pop(&mut out) {
+                    Ok(()) => {
+                        let decoded = CompositorMsg::decode(&out, 0)?;
+                        return Ok((decoded, Vec::new()));
+                    }
+                    Err(RingError::Empty) => std::thread::yield_now(),
+                    Err(e) => {
+                        return Err(ClientError::Io(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            format!("shm rep ring error: {e:?}"),
+                        )));
+                    }
+                }
+            }
+        }
+        self.roundtrip_seqpacket(msg, fds)
     }
 
     pub fn hello(&mut self, session_token: Token) -> Result<(IdentityId, u32, u32), ClientError> {
@@ -309,7 +383,7 @@ impl CompositorClient {
             damage: params.damage,
             color: params.color,
             protection: params.protection,
-            semantic: params.semantic,
+            semantics: params.semantics,
             has_buffer: params.buffer.is_some(),
             has_acquire_fence: params.acquire_fence.is_some(),
             has_release_fence: params.release_fence.is_some(),

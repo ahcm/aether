@@ -61,7 +61,7 @@ fn main() -> std::io::Result<()> {
             },
             color: ColorMeta::default(),
             protection: ProtectionFlags::default(),
-            semantic: None,
+            semantics: Vec::new(),
             buffer: Some(&buf),
             acquire_fence: Some(&acq),
             release_fence: Some(&rel),
