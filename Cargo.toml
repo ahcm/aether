@@ -10,6 +10,7 @@ members = [
     "crates/aether-input",
     "crates/aether-shell",
     "crates/aether-wayland-bridge",
+    "crates/aether-gpu",
 ]
 
 [package]
@@ -27,3 +28,4 @@ aether-profiles = { path = "crates/aether-profiles" }
 aether-input = { path = "crates/aether-input" }
 aether-shell = { path = "crates/aether-shell" }
 aether-wayland-bridge = { path = "crates/aether-wayland-bridge" }
+aether-gpu = { path = "crates/aether-gpu" }

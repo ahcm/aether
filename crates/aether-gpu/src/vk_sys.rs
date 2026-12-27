@@ -1,0 +1,1416 @@
+//! Dynamic Vulkan 1.2+ loader (`dlopen("libvulkan.so.1")`) and hardware GPU
+//! composition + DMA-BUF external-memory import bindings.
+//!
+//! Verified against `/usr/include/vulkan/vulkan_core.h` (Vulkan 1.4 x86_64 ABI).
+
+use std::ffi::{CStr, CString, c_char, c_void};
+use std::io;
+use std::mem::{transmute, zeroed};
+use std::os::fd::{IntoRawFd, OwnedFd};
+use std::ptr;
+
+use aether_kms::{DmaBufDesc, fourcc};
+
+const RTLD_NOW: i32 = 2;
+const RTLD_LOCAL: i32 = 0;
+
+type VkResult = i32;
+type VkFlags = u32;
+type VkDeviceSize = u64;
+type VkInstance = *mut c_void;
+type VkPhysicalDevice = *mut c_void;
+type VkDevice = *mut c_void;
+type VkQueue = *mut c_void;
+type VkCommandBuffer = *mut c_void;
+type VkCommandPool = u64;
+type VkBuffer = u64;
+type VkImage = u64;
+type VkDeviceMemory = u64;
+type VkFence = u64;
+
+const VK_SUCCESS: VkResult = 0;
+const VK_API_VERSION_1_2: u32 = (1 << 22) | (2 << 12);
+
+const VK_STRUCTURE_TYPE_APPLICATION_INFO: u32 = 0;
+const VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO: u32 = 1;
+const VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO: u32 = 2;
+const VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO: u32 = 3;
+const VK_STRUCTURE_TYPE_SUBMIT_INFO: u32 = 4;
+const VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO: u32 = 5;
+const VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO: u32 = 12;
+const VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO: u32 = 14;
+const VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO: u32 = 39;
+const VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO: u32 = 40;
+const VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO: u32 = 42;
+const VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER: u32 = 45;
+const VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO: u32 = 1_000_072_001;
+const VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR: u32 = 1_000_074_000;
+const VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT: u32 = 1_000_158_004;
+
+const VK_QUEUE_GRAPHICS_BIT: u32 = 0x1;
+const VK_QUEUE_TRANSFER_BIT: u32 = 0x4;
+const VK_FORMAT_B8G8R8A8_UNORM: i32 = 44;
+const VK_IMAGE_TYPE_2D: i32 = 1;
+const VK_IMAGE_TILING_OPTIMAL: i32 = 0;
+const VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT: i32 = 1_000_158_000;
+const VK_IMAGE_USAGE_TRANSFER_SRC_BIT: u32 = 0x1;
+const VK_IMAGE_USAGE_TRANSFER_DST_BIT: u32 = 0x2;
+const VK_IMAGE_USAGE_SAMPLED_BIT: u32 = 0x4;
+const VK_BUFFER_USAGE_TRANSFER_SRC_BIT: u32 = 0x1;
+const VK_BUFFER_USAGE_TRANSFER_DST_BIT: u32 = 0x2;
+const VK_SHARING_MODE_EXCLUSIVE: i32 = 0;
+const VK_SAMPLE_COUNT_1_BIT: u32 = 1;
+const VK_IMAGE_LAYOUT_UNDEFINED: i32 = 0;
+const VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL: i32 = 6;
+const VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL: i32 = 7;
+const VK_IMAGE_ASPECT_COLOR_BIT: u32 = 1;
+const VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT: u32 = 0x1;
+const VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT: u32 = 0x2;
+const VK_MEMORY_PROPERTY_HOST_COHERENT_BIT: u32 = 0x4;
+const VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT: u32 = 0x2;
+const VK_COMMAND_BUFFER_LEVEL_PRIMARY: i32 = 0;
+const VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT: u32 = 0x1;
+const VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT: u32 = 0x1;
+const VK_PIPELINE_STAGE_TRANSFER_BIT: u32 = 0x1000;
+const VK_ACCESS_TRANSFER_READ_BIT: u32 = 0x0800;
+const VK_ACCESS_TRANSFER_WRITE_BIT: u32 = 0x1000;
+const VK_FILTER_NEAREST: i32 = 0;
+const VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT: u32 = 0x0000_0200;
+const VK_QUEUE_FAMILY_IGNORED: u32 = !0u32;
+
+#[repr(C)]
+struct VkApplicationInfo {
+    s_type: u32,
+    p_next: *const c_void,
+    p_application_name: *const c_char,
+    application_version: u32,
+    p_engine_name: *const c_char,
+    engine_version: u32,
+    api_version: u32,
+}
+
+#[repr(C)]
+struct VkInstanceCreateInfo {
+    s_type: u32,
+    p_next: *const c_void,
+    flags: VkFlags,
+    p_application_info: *const VkApplicationInfo,
+    enabled_layer_count: u32,
+    pp_enabled_layer_names: *const *const c_char,
+    enabled_extension_count: u32,
+    pp_enabled_extension_names: *const *const c_char,
+}
+
+#[repr(C)]
+struct VkExtensionProperties {
+    extension_name: [c_char; 256],
+    spec_version: u32,
+}
+
+#[repr(C)]
+struct VkPhysicalDeviceProperties {
+    api_version: u32,
+    driver_version: u32,
+    vendor_id: u32,
+    device_id: u32,
+    device_type: u32,
+    device_name: [c_char; 256],
+    pipeline_cache_uuid: [u8; 16],
+    // Padding for VkPhysicalDeviceLimits + VkPhysicalDeviceSparseProperties (~1024 bytes total).
+    _rest: [u8; 1024],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VkQueueFamilyProperties {
+    queue_flags: u32,
+    queue_count: u32,
+    timestamp_valid_bits: u32,
+    min_image_transfer_granularity: [u32; 3],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VkMemoryType {
+    property_flags: u32,
+    heap_index: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VkMemoryHeap {
+    size: VkDeviceSize,
+    flags: u32,
+}
+
+#[repr(C)]
+struct VkPhysicalDeviceMemoryProperties {
+    memory_type_count: u32,
+    memory_types: [VkMemoryType; 32],
+    memory_heap_count: u32,
+    memory_heaps: [VkMemoryHeap; 16],
+}
+
+#[repr(C)]
+struct VkDeviceQueueCreateInfo {
+    s_type: u32,
+    p_next: *const c_void,
+    flags: VkFlags,
+    queue_family_index: u32,
+    queue_count: u32,
+    p_queue_priorities: *const f32,
+}
+
+#[repr(C)]
+struct VkDeviceCreateInfo {
+    s_type: u32,
+    p_next: *const c_void,
+    flags: VkFlags,
+    queue_create_info_count: u32,
+    p_queue_create_infos: *const VkDeviceQueueCreateInfo,
+    enabled_layer_count: u32,
+    pp_enabled_layer_names: *const *const c_char,
+    enabled_extension_count: u32,
+    pp_enabled_extension_names: *const *const c_char,
+    p_enabled_features: *const c_void,
+}
+
+#[repr(C)]
+struct VkCommandPoolCreateInfo {
+    s_type: u32,
+    p_next: *const c_void,
+    flags: VkFlags,
+    queue_family_index: u32,
+}
+
+#[repr(C)]
+struct VkCommandBufferAllocateInfo {
+    s_type: u32,
+    p_next: *const c_void,
+    command_pool: VkCommandPool,
+    level: i32,
+    command_buffer_count: u32,
+}
+
+#[repr(C)]
+struct VkCommandBufferBeginInfo {
+    s_type: u32,
+    p_next: *const c_void,
+    flags: VkFlags,
+    p_inheritance_info: *const c_void,
+}
+
+#[repr(C)]
+struct VkSubmitInfo {
+    s_type: u32,
+    p_next: *const c_void,
+    wait_semaphore_count: u32,
+    p_wait_semaphores: *const u64,
+    p_wait_dst_stage_mask: *const u32,
+    command_buffer_count: u32,
+    p_command_buffers: *const VkCommandBuffer,
+    signal_semaphore_count: u32,
+    p_signal_semaphores: *const u64,
+}
+
+#[repr(C)]
+struct VkBufferCreateInfo {
+    s_type: u32,
+    p_next: *const c_void,
+    flags: VkFlags,
+    size: VkDeviceSize,
+    usage: u32,
+    sharing_mode: i32,
+    queue_family_index_count: u32,
+    p_queue_family_indices: *const u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VkExtent3D {
+    width: u32,
+    height: u32,
+    depth: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VkOffset3D {
+    x: i32,
+    y: i32,
+    z: i32,
+}
+
+#[repr(C)]
+struct VkImageCreateInfo {
+    s_type: u32,
+    p_next: *const c_void,
+    flags: VkFlags,
+    image_type: i32,
+    format: i32,
+    extent: VkExtent3D,
+    mip_levels: u32,
+    array_layers: u32,
+    samples: u32,
+    tiling: i32,
+    usage: u32,
+    sharing_mode: i32,
+    queue_family_index_count: u32,
+    p_queue_family_indices: *const u32,
+    initial_layout: i32,
+}
+
+#[repr(C)]
+struct VkExternalMemoryImageCreateInfo {
+    s_type: u32,
+    p_next: *const c_void,
+    handle_types: u32,
+}
+
+#[repr(C)]
+struct VkSubresourceLayout {
+    offset: VkDeviceSize,
+    size: VkDeviceSize,
+    row_pitch: VkDeviceSize,
+    array_pitch: VkDeviceSize,
+    depth_pitch: VkDeviceSize,
+}
+
+#[repr(C)]
+struct VkImageDrmFormatModifierExplicitCreateInfoEXT {
+    s_type: u32,
+    p_next: *const c_void,
+    drm_format_modifier: u64,
+    drm_format_modifier_plane_count: u32,
+    p_plane_layouts: *const VkSubresourceLayout,
+}
+
+#[repr(C)]
+struct VkImportMemoryFdInfoKHR {
+    s_type: u32,
+    p_next: *const c_void,
+    handle_type: u32,
+    fd: i32,
+}
+
+#[repr(C)]
+struct VkMemoryRequirements {
+    size: VkDeviceSize,
+    alignment: VkDeviceSize,
+    memory_type_bits: u32,
+}
+
+#[repr(C)]
+struct VkMemoryAllocateInfo {
+    s_type: u32,
+    p_next: *const c_void,
+    allocation_size: VkDeviceSize,
+    memory_type_index: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VkImageSubresourceRange {
+    aspect_mask: u32,
+    base_mip_level: u32,
+    level_count: u32,
+    base_array_layer: u32,
+    layer_count: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VkImageSubresourceLayers {
+    aspect_mask: u32,
+    mip_level: u32,
+    base_array_layer: u32,
+    layer_count: u32,
+}
+
+#[repr(C)]
+struct VkImageMemoryBarrier {
+    s_type: u32,
+    p_next: *const c_void,
+    src_access_mask: u32,
+    dst_access_mask: u32,
+    old_layout: i32,
+    new_layout: i32,
+    src_queue_family_index: u32,
+    dst_queue_family_index: u32,
+    image: VkImage,
+    subresource_range: VkImageSubresourceRange,
+}
+
+#[repr(C)]
+struct VkBufferImageCopy {
+    buffer_offset: VkDeviceSize,
+    buffer_row_length: u32,
+    buffer_image_height: u32,
+    image_subresource: VkImageSubresourceLayers,
+    image_offset: VkOffset3D,
+    image_extent: VkExtent3D,
+}
+
+#[repr(C)]
+struct VkImageBlit {
+    src_subresource: VkImageSubresourceLayers,
+    src_offsets: [VkOffset3D; 2],
+    dst_subresource: VkImageSubresourceLayers,
+    dst_offsets: [VkOffset3D; 2],
+}
+
+#[repr(C)]
+union VkClearColorValue {
+    float32: [f32; 4],
+    uint32: [u32; 4],
+}
+
+type PfnVoid = unsafe extern "C" fn();
+type PfnGetInstanceProcAddr =
+    unsafe extern "C" fn(VkInstance, *const c_char) -> Option<PfnVoid>;
+type PfnCreateInstance =
+    unsafe extern "C" fn(*const VkInstanceCreateInfo, *const c_void, *mut VkInstance) -> VkResult;
+type PfnDestroyInstance = unsafe extern "C" fn(VkInstance, *const c_void);
+type PfnEnumeratePhysicalDevices =
+    unsafe extern "C" fn(VkInstance, *mut u32, *mut VkPhysicalDevice) -> VkResult;
+type PfnGetPhysicalDeviceProperties =
+    unsafe extern "C" fn(VkPhysicalDevice, *mut VkPhysicalDeviceProperties);
+type PfnGetPhysicalDeviceMemoryProperties =
+    unsafe extern "C" fn(VkPhysicalDevice, *mut VkPhysicalDeviceMemoryProperties);
+type PfnGetPhysicalDeviceQueueFamilyProperties =
+    unsafe extern "C" fn(VkPhysicalDevice, *mut u32, *mut VkQueueFamilyProperties);
+type PfnEnumerateDeviceExtensionProperties = unsafe extern "C" fn(
+    VkPhysicalDevice,
+    *const c_char,
+    *mut u32,
+    *mut VkExtensionProperties,
+) -> VkResult;
+type PfnCreateDevice = unsafe extern "C" fn(
+    VkPhysicalDevice,
+    *const VkDeviceCreateInfo,
+    *const c_void,
+    *mut VkDevice,
+) -> VkResult;
+type PfnDestroyDevice = unsafe extern "C" fn(VkDevice, *const c_void);
+type PfnGetDeviceQueue = unsafe extern "C" fn(VkDevice, u32, u32, *mut VkQueue);
+type PfnCreateCommandPool = unsafe extern "C" fn(
+    VkDevice,
+    *const VkCommandPoolCreateInfo,
+    *const c_void,
+    *mut VkCommandPool,
+) -> VkResult;
+type PfnDestroyCommandPool = unsafe extern "C" fn(VkDevice, VkCommandPool, *const c_void);
+type PfnAllocateCommandBuffers = unsafe extern "C" fn(
+    VkDevice,
+    *const VkCommandBufferAllocateInfo,
+    *mut VkCommandBuffer,
+) -> VkResult;
+type PfnFreeCommandBuffers =
+    unsafe extern "C" fn(VkDevice, VkCommandPool, u32, *const VkCommandBuffer);
+type PfnBeginCommandBuffer =
+    unsafe extern "C" fn(VkCommandBuffer, *const VkCommandBufferBeginInfo) -> VkResult;
+type PfnEndCommandBuffer = unsafe extern "C" fn(VkCommandBuffer) -> VkResult;
+type PfnQueueSubmit =
+    unsafe extern "C" fn(VkQueue, u32, *const VkSubmitInfo, VkFence) -> VkResult;
+type PfnQueueWaitIdle = unsafe extern "C" fn(VkQueue) -> VkResult;
+type PfnCreateBuffer = unsafe extern "C" fn(
+    VkDevice,
+    *const VkBufferCreateInfo,
+    *const c_void,
+    *mut VkBuffer,
+) -> VkResult;
+type PfnDestroyBuffer = unsafe extern "C" fn(VkDevice, VkBuffer, *const c_void);
+type PfnGetBufferMemoryRequirements =
+    unsafe extern "C" fn(VkDevice, VkBuffer, *mut VkMemoryRequirements);
+type PfnBindBufferMemory =
+    unsafe extern "C" fn(VkDevice, VkBuffer, VkDeviceMemory, VkDeviceSize) -> VkResult;
+type PfnCreateImage = unsafe extern "C" fn(
+    VkDevice,
+    *const VkImageCreateInfo,
+    *const c_void,
+    *mut VkImage,
+) -> VkResult;
+type PfnDestroyImage = unsafe extern "C" fn(VkDevice, VkImage, *const c_void);
+type PfnGetImageMemoryRequirements =
+    unsafe extern "C" fn(VkDevice, VkImage, *mut VkMemoryRequirements);
+type PfnBindImageMemory =
+    unsafe extern "C" fn(VkDevice, VkImage, VkDeviceMemory, VkDeviceSize) -> VkResult;
+type PfnAllocateMemory = unsafe extern "C" fn(
+    VkDevice,
+    *const VkMemoryAllocateInfo,
+    *const c_void,
+    *mut VkDeviceMemory,
+) -> VkResult;
+type PfnFreeMemory = unsafe extern "C" fn(VkDevice, VkDeviceMemory, *const c_void);
+type PfnMapMemory = unsafe extern "C" fn(
+    VkDevice,
+    VkDeviceMemory,
+    VkDeviceSize,
+    VkDeviceSize,
+    VkFlags,
+    *mut *mut c_void,
+) -> VkResult;
+type PfnUnmapMemory = unsafe extern "C" fn(VkDevice, VkDeviceMemory);
+type PfnCmdPipelineBarrier = unsafe extern "C" fn(
+    VkCommandBuffer,
+    u32,
+    u32,
+    u32,
+    u32,
+    *const c_void,
+    u32,
+    *const c_void,
+    u32,
+    *const VkImageMemoryBarrier,
+);
+type PfnCmdClearColorImage = unsafe extern "C" fn(
+    VkCommandBuffer,
+    VkImage,
+    i32,
+    *const VkClearColorValue,
+    u32,
+    *const VkImageSubresourceRange,
+);
+type PfnCmdCopyBufferToImage =
+    unsafe extern "C" fn(VkCommandBuffer, VkBuffer, VkImage, i32, u32, *const VkBufferImageCopy);
+type PfnCmdCopyImageToBuffer =
+    unsafe extern "C" fn(VkCommandBuffer, VkImage, i32, VkBuffer, u32, *const VkBufferImageCopy);
+type PfnCmdBlitImage = unsafe extern "C" fn(
+    VkCommandBuffer,
+    VkImage,
+    i32,
+    VkImage,
+    i32,
+    u32,
+    *const VkImageBlit,
+    i32,
+);
+
+unsafe extern "C" {
+    fn dlopen(filename: *const c_char, flags: i32) -> *mut c_void;
+    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    fn dlclose(handle: *mut c_void) -> i32;
+}
+
+struct VkFns {
+    destroy_instance: PfnDestroyInstance,
+    destroy_device: PfnDestroyDevice,
+    create_cmd_pool: PfnCreateCommandPool,
+    destroy_cmd_pool: PfnDestroyCommandPool,
+    alloc_cmd_bufs: PfnAllocateCommandBuffers,
+    free_cmd_bufs: PfnFreeCommandBuffers,
+    begin_cmd: PfnBeginCommandBuffer,
+    end_cmd: PfnEndCommandBuffer,
+    queue_submit: PfnQueueSubmit,
+    queue_wait_idle: PfnQueueWaitIdle,
+    create_buffer: PfnCreateBuffer,
+    destroy_buffer: PfnDestroyBuffer,
+    get_buf_mem_req: PfnGetBufferMemoryRequirements,
+    bind_buf_mem: PfnBindBufferMemory,
+    create_image: PfnCreateImage,
+    destroy_image: PfnDestroyImage,
+    get_img_mem_req: PfnGetImageMemoryRequirements,
+    bind_img_mem: PfnBindImageMemory,
+    alloc_mem: PfnAllocateMemory,
+    free_mem: PfnFreeMemory,
+    map_mem: PfnMapMemory,
+    unmap_mem: PfnUnmapMemory,
+    cmd_barrier: PfnCmdPipelineBarrier,
+    cmd_clear_color: PfnCmdClearColorImage,
+    cmd_copy_buf_to_img: PfnCmdCopyBufferToImage,
+    cmd_copy_img_to_buf: PfnCmdCopyImageToBuffer,
+    cmd_blit_img: PfnCmdBlitImage,
+}
+
+#[derive(Debug, Clone)]
+pub struct VulkanDeviceInfo {
+    pub device_name: String,
+    pub vendor_id: u32,
+    pub device_id: u32,
+    pub supports_dmabuf_import: bool,
+    pub supports_drm_modifiers: bool,
+    pub supports_timeline_semaphores: bool,
+}
+
+pub struct VulkanLayer<'a> {
+    pub dst_x: i32,
+    pub dst_y: i32,
+    pub dst_w: u32,
+    pub dst_h: u32,
+    pub src_w: u32,
+    pub src_h: u32,
+    pub pixels: &'a [u32],
+}
+
+/// Live Vulkan 1.2+ hardware device supporting GPU blit composition and DMA-BUF image import.
+pub struct VulkanDevice {
+    lib_handle: *mut c_void,
+    instance: VkInstance,
+    device: VkDevice,
+    queue: VkQueue,
+    cmd_pool: VkCommandPool,
+    mem_props: VkPhysicalDeviceMemoryProperties,
+    fns: VkFns,
+    pub info: VulkanDeviceInfo,
+}
+
+// Safety: VulkanDevice owns its instance, device, queue, and command pool uniquely and
+// synchronizes submissions with vkQueueWaitIdle before returning.
+unsafe impl Send for VulkanDevice {}
+
+impl VulkanDevice {
+    pub fn try_create() -> io::Result<Self> {
+        let lib_name = CString::new("libvulkan.so.1").unwrap();
+        let lib_handle = unsafe { dlopen(lib_name.as_ptr(), RTLD_NOW | RTLD_LOCAL) };
+        if lib_handle.is_null() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "libvulkan.so.1 not available",
+            ));
+        }
+
+        let gipa_sym = CString::new("vkGetInstanceProcAddr").unwrap();
+        let raw_gipa = unsafe { dlsym(lib_handle, gipa_sym.as_ptr()) };
+        if raw_gipa.is_null() {
+            unsafe { dlclose(lib_handle) };
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "vkGetInstanceProcAddr missing",
+            ));
+        }
+        let get_proc: PfnGetInstanceProcAddr = unsafe { transmute(raw_gipa) };
+
+        let load_global = |name: &str| -> io::Result<PfnVoid> {
+            let cs = CString::new(name).unwrap();
+            unsafe { get_proc(ptr::null_mut(), cs.as_ptr()) }.ok_or_else(|| {
+                io::Error::new(io::ErrorKind::Unsupported, format!("missing {name}"))
+            })
+        };
+
+        let create_instance: PfnCreateInstance =
+            unsafe { transmute(load_global("vkCreateInstance")?) };
+
+        let app_name = CString::new("aether-compositor").unwrap();
+        let app_info = VkApplicationInfo {
+            s_type: VK_STRUCTURE_TYPE_APPLICATION_INFO,
+            p_next: ptr::null(),
+            p_application_name: app_name.as_ptr(),
+            application_version: 1,
+            p_engine_name: app_name.as_ptr(),
+            engine_version: 1,
+            api_version: VK_API_VERSION_1_2,
+        };
+        let inst_ci = VkInstanceCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            p_application_info: &app_info,
+            enabled_layer_count: 0,
+            pp_enabled_layer_names: ptr::null(),
+            enabled_extension_count: 0,
+            pp_enabled_extension_names: ptr::null(),
+        };
+
+        let mut instance: VkInstance = ptr::null_mut();
+        let rc = unsafe { create_instance(&inst_ci, ptr::null(), &mut instance) };
+        if rc != VK_SUCCESS || instance.is_null() {
+            unsafe { dlclose(lib_handle) };
+            return Err(io::Error::other(format!("vkCreateInstance failed ({rc})")));
+        }
+
+        let load_inst = |name: &str| -> io::Result<PfnVoid> {
+            let cs = CString::new(name).unwrap();
+            unsafe { get_proc(instance, cs.as_ptr()) }.ok_or_else(|| {
+                io::Error::new(io::ErrorKind::Unsupported, format!("missing {name}"))
+            })
+        };
+
+        let destroy_instance: PfnDestroyInstance =
+            unsafe { transmute(load_inst("vkDestroyInstance")?) };
+        let enum_phys: PfnEnumeratePhysicalDevices =
+            unsafe { transmute(load_inst("vkEnumeratePhysicalDevices")?) };
+        let get_phys_props: PfnGetPhysicalDeviceProperties =
+            unsafe { transmute(load_inst("vkGetPhysicalDeviceProperties")?) };
+        let get_mem_props: PfnGetPhysicalDeviceMemoryProperties =
+            unsafe { transmute(load_inst("vkGetPhysicalDeviceMemoryProperties")?) };
+        let get_qf_props: PfnGetPhysicalDeviceQueueFamilyProperties =
+            unsafe { transmute(load_inst("vkGetPhysicalDeviceQueueFamilyProperties")?) };
+        let enum_dev_ext: PfnEnumerateDeviceExtensionProperties =
+            unsafe { transmute(load_inst("vkEnumerateDeviceExtensionProperties")?) };
+        let create_device: PfnCreateDevice = unsafe { transmute(load_inst("vkCreateDevice")?) };
+        let get_queue: PfnGetDeviceQueue = unsafe { transmute(load_inst("vkGetDeviceQueue")?) };
+
+        let mut phys_count = 0u32;
+        let rc = unsafe { enum_phys(instance, &mut phys_count, ptr::null_mut()) };
+        if rc != VK_SUCCESS || phys_count == 0 {
+            unsafe {
+                destroy_instance(instance, ptr::null());
+                dlclose(lib_handle);
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "no Vulkan physical devices available",
+            ));
+        }
+        let mut phys_devs = vec![ptr::null_mut(); phys_count as usize];
+        let rc = unsafe { enum_phys(instance, &mut phys_count, phys_devs.as_mut_ptr()) };
+        if rc != VK_SUCCESS {
+            unsafe {
+                destroy_instance(instance, ptr::null());
+                dlclose(lib_handle);
+            }
+            return Err(io::Error::other(format!(
+                "vkEnumeratePhysicalDevices failed ({rc})"
+            )));
+        }
+        let phys = phys_devs[0];
+
+        let mut props: VkPhysicalDeviceProperties = unsafe { zeroed() };
+        unsafe { get_phys_props(phys, &mut props) };
+        let device_name = unsafe { CStr::from_ptr(props.device_name.as_ptr()) }
+            .to_string_lossy()
+            .into_owned();
+
+        let mut mem_props: VkPhysicalDeviceMemoryProperties = unsafe { zeroed() };
+        unsafe { get_mem_props(phys, &mut mem_props) };
+
+        let mut qf_count = 0u32;
+        unsafe { get_qf_props(phys, &mut qf_count, ptr::null_mut()) };
+        let mut qfs = vec![
+            VkQueueFamilyProperties {
+                queue_flags: 0,
+                queue_count: 0,
+                timestamp_valid_bits: 0,
+                min_image_transfer_granularity: [0; 3],
+            };
+            qf_count as usize
+        ];
+        unsafe { get_qf_props(phys, &mut qf_count, qfs.as_mut_ptr()) };
+        let queue_family_index = qfs
+            .iter()
+            .position(|q| (q.queue_flags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_TRANSFER_BIT)) != 0)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no graphics/transfer queue"))?
+            as u32;
+
+        // Probe available device extensions for DMA-BUF import, modifiers, and timeline semaphores.
+        let mut ext_count = 0u32;
+        let _ = unsafe { enum_dev_ext(phys, ptr::null(), &mut ext_count, ptr::null_mut()) };
+        let mut exts: Vec<VkExtensionProperties> = (0..ext_count)
+            .map(|_| unsafe { zeroed() })
+            .collect();
+        if ext_count > 0 {
+            let _ = unsafe { enum_dev_ext(phys, ptr::null(), &mut ext_count, exts.as_mut_ptr()) };
+        }
+        let has_ext = |target: &str| -> bool {
+            exts.iter().any(|e| {
+                let s = unsafe { CStr::from_ptr(e.extension_name.as_ptr()) };
+                s.to_str().is_ok_and(|n| n == target)
+            })
+        };
+
+        let supports_dmabuf_import =
+            has_ext("VK_KHR_external_memory_fd") && has_ext("VK_EXT_external_memory_dma_buf");
+        let supports_drm_modifiers =
+            supports_dmabuf_import && has_ext("VK_EXT_image_drm_format_modifier");
+        let supports_timeline_semaphores =
+            props.api_version >= VK_API_VERSION_1_2 || has_ext("VK_KHR_timeline_semaphore");
+
+        let mut enabled_ext_cstrs: Vec<CString> = Vec::new();
+        if supports_dmabuf_import {
+            enabled_ext_cstrs.push(CString::new("VK_KHR_external_memory_fd").unwrap());
+            enabled_ext_cstrs.push(CString::new("VK_EXT_external_memory_dma_buf").unwrap());
+        }
+        if supports_drm_modifiers {
+            enabled_ext_cstrs.push(CString::new("VK_EXT_image_drm_format_modifier").unwrap());
+        }
+        let enabled_ext_ptrs: Vec<*const c_char> =
+            enabled_ext_cstrs.iter().map(|c| c.as_ptr()).collect();
+
+        let prio = 1.0f32;
+        let q_ci = VkDeviceQueueCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            queue_family_index,
+            queue_count: 1,
+            p_queue_priorities: &prio,
+        };
+        let dev_ci = VkDeviceCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            queue_create_info_count: 1,
+            p_queue_create_infos: &q_ci,
+            enabled_layer_count: 0,
+            pp_enabled_layer_names: ptr::null(),
+            enabled_extension_count: enabled_ext_ptrs.len() as u32,
+            pp_enabled_extension_names: enabled_ext_ptrs.as_ptr(),
+            p_enabled_features: ptr::null(),
+        };
+
+        let mut device: VkDevice = ptr::null_mut();
+        let rc = unsafe { create_device(phys, &dev_ci, ptr::null(), &mut device) };
+        if rc != VK_SUCCESS || device.is_null() {
+            unsafe {
+                destroy_instance(instance, ptr::null());
+                dlclose(lib_handle);
+            }
+            return Err(io::Error::other(format!("vkCreateDevice failed ({rc})")));
+        }
+
+        let mut queue: VkQueue = ptr::null_mut();
+        unsafe { get_queue(device, queue_family_index, 0, &mut queue) };
+
+        let fns = VkFns {
+            destroy_instance,
+            destroy_device: unsafe { transmute(load_inst("vkDestroyDevice")?) },
+            create_cmd_pool: unsafe { transmute(load_inst("vkCreateCommandPool")?) },
+            destroy_cmd_pool: unsafe { transmute(load_inst("vkDestroyCommandPool")?) },
+            alloc_cmd_bufs: unsafe { transmute(load_inst("vkAllocateCommandBuffers")?) },
+            free_cmd_bufs: unsafe { transmute(load_inst("vkFreeCommandBuffers")?) },
+            begin_cmd: unsafe { transmute(load_inst("vkBeginCommandBuffer")?) },
+            end_cmd: unsafe { transmute(load_inst("vkEndCommandBuffer")?) },
+            queue_submit: unsafe { transmute(load_inst("vkQueueSubmit")?) },
+            queue_wait_idle: unsafe { transmute(load_inst("vkQueueWaitIdle")?) },
+            create_buffer: unsafe { transmute(load_inst("vkCreateBuffer")?) },
+            destroy_buffer: unsafe { transmute(load_inst("vkDestroyBuffer")?) },
+            get_buf_mem_req: unsafe { transmute(load_inst("vkGetBufferMemoryRequirements")?) },
+            bind_buf_mem: unsafe { transmute(load_inst("vkBindBufferMemory")?) },
+            create_image: unsafe { transmute(load_inst("vkCreateImage")?) },
+            destroy_image: unsafe { transmute(load_inst("vkDestroyImage")?) },
+            get_img_mem_req: unsafe { transmute(load_inst("vkGetImageMemoryRequirements")?) },
+            bind_img_mem: unsafe { transmute(load_inst("vkBindImageMemory")?) },
+            alloc_mem: unsafe { transmute(load_inst("vkAllocateMemory")?) },
+            free_mem: unsafe { transmute(load_inst("vkFreeMemory")?) },
+            map_mem: unsafe { transmute(load_inst("vkMapMemory")?) },
+            unmap_mem: unsafe { transmute(load_inst("vkUnmapMemory")?) },
+            cmd_barrier: unsafe { transmute(load_inst("vkCmdPipelineBarrier")?) },
+            cmd_clear_color: unsafe { transmute(load_inst("vkCmdClearColorImage")?) },
+            cmd_copy_buf_to_img: unsafe { transmute(load_inst("vkCmdCopyBufferToImage")?) },
+            cmd_copy_img_to_buf: unsafe { transmute(load_inst("vkCmdCopyImageToBuffer")?) },
+            cmd_blit_img: unsafe { transmute(load_inst("vkCmdBlitImage")?) },
+        };
+
+        let pool_ci = VkCommandPoolCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+            queue_family_index,
+        };
+        let mut cmd_pool: VkCommandPool = 0;
+        let rc = unsafe { (fns.create_cmd_pool)(device, &pool_ci, ptr::null(), &mut cmd_pool) };
+        if rc != VK_SUCCESS {
+            unsafe {
+                (fns.destroy_device)(device, ptr::null());
+                (fns.destroy_instance)(instance, ptr::null());
+                dlclose(lib_handle);
+            }
+            return Err(io::Error::other(format!(
+                "vkCreateCommandPool failed ({rc})"
+            )));
+        }
+
+        Ok(Self {
+            lib_handle,
+            instance,
+            device,
+            queue,
+            cmd_pool,
+            mem_props,
+            fns,
+            info: VulkanDeviceInfo {
+                device_name,
+                vendor_id: props.vendor_id,
+                device_id: props.device_id,
+                supports_dmabuf_import,
+                supports_drm_modifiers,
+                supports_timeline_semaphores,
+            },
+        })
+    }
+
+    fn find_memory_type(&self, type_bits: u32, req_flags: u32) -> io::Result<u32> {
+        for i in 0..self.mem_props.memory_type_count {
+            if (type_bits & (1u32 << i)) != 0
+                && (self.mem_props.memory_types[i as usize].property_flags & req_flags)
+                    == req_flags
+            {
+                return Ok(i);
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "no matching Vulkan memory type",
+        ))
+    }
+
+    /// Imports an external DMA-BUF fd into a Vulkan `VkImage` using explicit DRM format modifiers.
+    pub fn import_dmabuf_image(
+        &self,
+        desc: &DmaBufDesc,
+        dmabuf_fd: OwnedFd,
+    ) -> io::Result<(VkImage, VkDeviceMemory)> {
+        if !self.info.supports_drm_modifiers {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "device lacks VK_EXT_image_drm_format_modifier",
+            ));
+        }
+        let vk_fmt = match desc.fourcc {
+            fourcc::ARGB8888 | fourcc::XRGB8888 => VK_FORMAT_B8G8R8A8_UNORM,
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "unsupported DMA-BUF fourcc for Vulkan import",
+                ));
+            }
+        };
+        let layouts: Vec<VkSubresourceLayout> = desc
+            .planes
+            .iter()
+            .map(|p| VkSubresourceLayout {
+                offset: p.offset,
+                size: p.size_bytes,
+                row_pitch: u64::from(p.stride),
+                array_pitch: 0,
+                depth_pitch: 0,
+            })
+            .collect();
+        let mod_info = VkImageDrmFormatModifierExplicitCreateInfoEXT {
+            s_type: VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT,
+            p_next: ptr::null(),
+            drm_format_modifier: desc.modifier,
+            drm_format_modifier_plane_count: layouts.len() as u32,
+            p_plane_layouts: layouts.as_ptr(),
+        };
+        let ext_info = VkExternalMemoryImageCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
+            p_next: (&mod_info as *const VkImageDrmFormatModifierExplicitCreateInfoEXT)
+                .cast::<c_void>(),
+            handle_types: VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+        };
+        let img_ci = VkImageCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+            p_next: (&ext_info as *const VkExternalMemoryImageCreateInfo).cast::<c_void>(),
+            flags: 0,
+            image_type: VK_IMAGE_TYPE_2D,
+            format: vk_fmt,
+            extent: VkExtent3D {
+                width: desc.width,
+                height: desc.height,
+                depth: 1,
+            },
+            mip_levels: 1,
+            array_layers: 1,
+            samples: VK_SAMPLE_COUNT_1_BIT,
+            tiling: VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT,
+            usage: VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+            sharing_mode: VK_SHARING_MODE_EXCLUSIVE,
+            queue_family_index_count: 0,
+            p_queue_family_indices: ptr::null(),
+            initial_layout: VK_IMAGE_LAYOUT_UNDEFINED,
+        };
+        let mut image: VkImage = 0;
+        let rc = unsafe { (self.fns.create_image)(self.device, &img_ci, ptr::null(), &mut image) };
+        if rc != VK_SUCCESS {
+            return Err(io::Error::other(format!("vkCreateImage(dmabuf) failed ({rc})")));
+        }
+
+        let mut req: VkMemoryRequirements = unsafe { zeroed() };
+        unsafe { (self.fns.get_img_mem_req)(self.device, image, &mut req) };
+        let mem_idx = self.find_memory_type(req.memory_type_bits, 0)?;
+
+        // Vulkan takes ownership of the fd upon successful vkAllocateMemory.
+        let raw_fd = dmabuf_fd.into_raw_fd();
+        let import_info = VkImportMemoryFdInfoKHR {
+            s_type: VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR,
+            p_next: ptr::null(),
+            handle_type: VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+            fd: raw_fd,
+        };
+        let alloc_info = VkMemoryAllocateInfo {
+            s_type: VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            p_next: (&import_info as *const VkImportMemoryFdInfoKHR).cast::<c_void>(),
+            allocation_size: req.size,
+            memory_type_index: mem_idx,
+        };
+        let mut mem: VkDeviceMemory = 0;
+        let rc = unsafe { (self.fns.alloc_mem)(self.device, &alloc_info, ptr::null(), &mut mem) };
+        if rc != VK_SUCCESS {
+            unsafe { (self.fns.destroy_image)(self.device, image, ptr::null()) };
+            return Err(io::Error::other(format!(
+                "vkAllocateMemory(dmabuf) failed ({rc})"
+            )));
+        }
+        let rc = unsafe { (self.fns.bind_img_mem)(self.device, image, mem, 0) };
+        if rc != VK_SUCCESS {
+            unsafe {
+                (self.fns.free_mem)(self.device, mem, ptr::null());
+                (self.fns.destroy_image)(self.device, image, ptr::null());
+            }
+            return Err(io::Error::other(format!("vkBindImageMemory failed ({rc})")));
+        }
+        Ok((image, mem))
+    }
+
+    pub fn destroy_imported_image(&self, image: VkImage, mem: VkDeviceMemory) {
+        unsafe {
+            (self.fns.destroy_image)(self.device, image, ptr::null());
+            (self.fns.free_mem)(self.device, mem, ptr::null());
+        }
+    }
+
+    /// Executes real GPU clear + hardware `vkCmdBlitImage` composition across layers on Vulkan.
+    pub fn composite_layers_gpu(
+        &self,
+        width: u32,
+        height: u32,
+        clear_argb: u32,
+        layers: &[VulkanLayer<'_>],
+        dst_argb: &mut [u32],
+    ) -> io::Result<()> {
+        let out_bytes = (width as usize) * (height as usize) * 4;
+        if dst_argb.len() != (width as usize) * (height as usize) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "output buffer length mismatch",
+            ));
+        }
+
+        let (dst_img, dst_mem) = self.create_2d_image(
+            width,
+            height,
+            VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+        )?;
+        let (readback_buf, readback_mem) =
+            self.create_host_buffer(out_bytes as u64, VK_BUFFER_USAGE_TRANSFER_DST_BIT)?;
+
+        let mut layer_resources: Vec<(VkBuffer, VkDeviceMemory, VkImage, VkDeviceMemory)> =
+            Vec::with_capacity(layers.len());
+        for l in layers {
+            let lbytes = (l.src_w as usize) * (l.src_h as usize) * 4;
+            let (sbuf, smem) =
+                self.create_host_buffer(lbytes as u64, VK_BUFFER_USAGE_TRANSFER_SRC_BIT)?;
+            self.upload_u32(smem, l.pixels)?;
+            let (simg, simg_mem) = self.create_2d_image(
+                l.src_w,
+                l.src_h,
+                VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+            )?;
+            layer_resources.push((sbuf, smem, simg, simg_mem));
+        }
+
+        let alloc_ci = VkCommandBufferAllocateInfo {
+            s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+            p_next: ptr::null(),
+            command_pool: self.cmd_pool,
+            level: VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+            command_buffer_count: 1,
+        };
+        let mut cmd: VkCommandBuffer = ptr::null_mut();
+        let rc = unsafe { (self.fns.alloc_cmd_bufs)(self.device, &alloc_ci, &mut cmd) };
+        if rc != VK_SUCCESS {
+            self.cleanup_composite(dst_img, dst_mem, readback_buf, readback_mem, &layer_resources);
+            return Err(io::Error::other(format!(
+                "vkAllocateCommandBuffers failed ({rc})"
+            )));
+        }
+
+        let begin_ci = VkCommandBufferBeginInfo {
+            s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+            p_next: ptr::null(),
+            flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+            p_inheritance_info: ptr::null(),
+        };
+        let range = VkImageSubresourceRange {
+            aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        };
+        let sub_layers = VkImageSubresourceLayers {
+            aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
+            mip_level: 0,
+            base_array_layer: 0,
+            layer_count: 1,
+        };
+
+        unsafe {
+            (self.fns.begin_cmd)(cmd, &begin_ci);
+            // Transition target image -> TRANSFER_DST and clear.
+            self.transition_image(
+                cmd,
+                dst_img,
+                VK_IMAGE_LAYOUT_UNDEFINED,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                0,
+                VK_ACCESS_TRANSFER_WRITE_BIT,
+                VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                VK_PIPELINE_STAGE_TRANSFER_BIT,
+                range,
+            );
+            let clear = VkClearColorValue {
+                float32: [
+                    ((clear_argb >> 16) & 0xFF) as f32 / 255.0,
+                    ((clear_argb >> 8) & 0xFF) as f32 / 255.0,
+                    (clear_argb & 0xFF) as f32 / 255.0,
+                    ((clear_argb >> 24) & 0xFF) as f32 / 255.0,
+                ],
+            };
+            (self.fns.cmd_clear_color)(
+                cmd,
+                dst_img,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                &clear,
+                1,
+                &range,
+            );
+
+            // Upload & hardware-blit each layer into dst_img.
+            for (l, &(sbuf, _, simg, _)) in layers.iter().zip(layer_resources.iter()) {
+                self.transition_image(
+                    cmd,
+                    simg,
+                    VK_IMAGE_LAYOUT_UNDEFINED,
+                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    0,
+                    VK_ACCESS_TRANSFER_WRITE_BIT,
+                    VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    range,
+                );
+                let copy = VkBufferImageCopy {
+                    buffer_offset: 0,
+                    buffer_row_length: 0,
+                    buffer_image_height: 0,
+                    image_subresource: sub_layers,
+                    image_offset: VkOffset3D { x: 0, y: 0, z: 0 },
+                    image_extent: VkExtent3D {
+                        width: l.src_w,
+                        height: l.src_h,
+                        depth: 1,
+                    },
+                };
+                (self.fns.cmd_copy_buf_to_img)(
+                    cmd,
+                    sbuf,
+                    simg,
+                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    1,
+                    &copy,
+                );
+                self.transition_image(
+                    cmd,
+                    simg,
+                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                    VK_ACCESS_TRANSFER_WRITE_BIT,
+                    VK_ACCESS_TRANSFER_READ_BIT,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    range,
+                );
+                let x0 = l.dst_x.clamp(0, width as i32);
+                let y0 = l.dst_y.clamp(0, height as i32);
+                let x1 = l.dst_x.saturating_add(l.dst_w as i32).clamp(0, width as i32);
+                let y1 = l.dst_y.saturating_add(l.dst_h as i32).clamp(0, height as i32);
+                if x1 > x0 && y1 > y0 {
+                    let blit = VkImageBlit {
+                        src_subresource: sub_layers,
+                        src_offsets: [
+                            VkOffset3D { x: 0, y: 0, z: 0 },
+                            VkOffset3D {
+                                x: l.src_w as i32,
+                                y: l.src_h as i32,
+                                z: 1,
+                            },
+                        ],
+                        dst_subresource: sub_layers,
+                        dst_offsets: [
+                            VkOffset3D { x: x0, y: y0, z: 0 },
+                            VkOffset3D { x: x1, y: y1, z: 1 },
+                        ],
+                    };
+                    (self.fns.cmd_blit_img)(
+                        cmd,
+                        simg,
+                        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                        dst_img,
+                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                        1,
+                        &blit,
+                        VK_FILTER_NEAREST,
+                    );
+                }
+            }
+
+            // Readback composited target image into host-visible staging buffer.
+            self.transition_image(
+                cmd,
+                dst_img,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                VK_ACCESS_TRANSFER_WRITE_BIT,
+                VK_ACCESS_TRANSFER_READ_BIT,
+                VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_PIPELINE_STAGE_TRANSFER_BIT,
+                range,
+            );
+            let rb_copy = VkBufferImageCopy {
+                buffer_offset: 0,
+                buffer_row_length: 0,
+                buffer_image_height: 0,
+                image_subresource: sub_layers,
+                image_offset: VkOffset3D { x: 0, y: 0, z: 0 },
+                image_extent: VkExtent3D {
+                    width,
+                    height,
+                    depth: 1,
+                },
+            };
+            (self.fns.cmd_copy_img_to_buf)(
+                cmd,
+                dst_img,
+                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                readback_buf,
+                1,
+                &rb_copy,
+            );
+            (self.fns.end_cmd)(cmd);
+
+            let submit = VkSubmitInfo {
+                s_type: VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                p_next: ptr::null(),
+                wait_semaphore_count: 0,
+                p_wait_semaphores: ptr::null(),
+                p_wait_dst_stage_mask: ptr::null(),
+                command_buffer_count: 1,
+                p_command_buffers: &cmd,
+                signal_semaphore_count: 0,
+                p_signal_semaphores: ptr::null(),
+            };
+            let rc = (self.fns.queue_submit)(self.queue, 1, &submit, 0);
+            if rc != VK_SUCCESS {
+                (self.fns.free_cmd_bufs)(self.device, self.cmd_pool, 1, &cmd);
+                self.cleanup_composite(
+                    dst_img,
+                    dst_mem,
+                    readback_buf,
+                    readback_mem,
+                    &layer_resources,
+                );
+                return Err(io::Error::other(format!("vkQueueSubmit failed ({rc})")));
+            }
+            let _ = (self.fns.queue_wait_idle)(self.queue);
+            (self.fns.free_cmd_bufs)(self.device, self.cmd_pool, 1, &cmd);
+        }
+
+        let res = self.download_u32(readback_mem, dst_argb);
+        self.cleanup_composite(dst_img, dst_mem, readback_buf, readback_mem, &layer_resources);
+        res
+    }
+
+    fn cleanup_composite(
+        &self,
+        dst_img: VkImage,
+        dst_mem: VkDeviceMemory,
+        rb_buf: VkBuffer,
+        rb_mem: VkDeviceMemory,
+        layers: &[(VkBuffer, VkDeviceMemory, VkImage, VkDeviceMemory)],
+    ) {
+        unsafe {
+            for &(b, bm, i, im) in layers {
+                (self.fns.destroy_image)(self.device, i, ptr::null());
+                (self.fns.free_mem)(self.device, im, ptr::null());
+                (self.fns.destroy_buffer)(self.device, b, ptr::null());
+                (self.fns.free_mem)(self.device, bm, ptr::null());
+            }
+            (self.fns.destroy_buffer)(self.device, rb_buf, ptr::null());
+            (self.fns.free_mem)(self.device, rb_mem, ptr::null());
+            (self.fns.destroy_image)(self.device, dst_img, ptr::null());
+            (self.fns.free_mem)(self.device, dst_mem, ptr::null());
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn transition_image(
+        &self,
+        cmd: VkCommandBuffer,
+        image: VkImage,
+        old_layout: i32,
+        new_layout: i32,
+        src_access: u32,
+        dst_access: u32,
+        src_stage: u32,
+        dst_stage: u32,
+        range: VkImageSubresourceRange,
+    ) {
+        let barrier = VkImageMemoryBarrier {
+            s_type: VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            p_next: ptr::null(),
+            src_access_mask: src_access,
+            dst_access_mask: dst_access,
+            old_layout,
+            new_layout,
+            src_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+            dst_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+            image,
+            subresource_range: range,
+        };
+        unsafe {
+            (self.fns.cmd_barrier)(
+                cmd,
+                src_stage,
+                dst_stage,
+                0,
+                0,
+                ptr::null(),
+                0,
+                ptr::null(),
+                1,
+                &barrier,
+            );
+        }
+    }
+
+    fn create_host_buffer(&self, size: u64, usage: u32) -> io::Result<(VkBuffer, VkDeviceMemory)> {
+        let ci = VkBufferCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            size,
+            usage,
+            sharing_mode: VK_SHARING_MODE_EXCLUSIVE,
+            queue_family_index_count: 0,
+            p_queue_family_indices: ptr::null(),
+        };
+        let mut buf: VkBuffer = 0;
+        let rc = unsafe { (self.fns.create_buffer)(self.device, &ci, ptr::null(), &mut buf) };
+        if rc != VK_SUCCESS {
+            return Err(io::Error::other(format!("vkCreateBuffer failed ({rc})")));
+        }
+        let mut req: VkMemoryRequirements = unsafe { zeroed() };
+        unsafe { (self.fns.get_buf_mem_req)(self.device, buf, &mut req) };
+        let mem_idx = self.find_memory_type(
+            req.memory_type_bits,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+        )?;
+        let alloc = VkMemoryAllocateInfo {
+            s_type: VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            p_next: ptr::null(),
+            allocation_size: req.size,
+            memory_type_index: mem_idx,
+        };
+        let mut mem: VkDeviceMemory = 0;
+        let rc = unsafe { (self.fns.alloc_mem)(self.device, &alloc, ptr::null(), &mut mem) };
+        if rc != VK_SUCCESS {
+            unsafe { (self.fns.destroy_buffer)(self.device, buf, ptr::null()) };
+            return Err(io::Error::other(format!("vkAllocateMemory failed ({rc})")));
+        }
+        let rc = unsafe { (self.fns.bind_buf_mem)(self.device, buf, mem, 0) };
+        if rc != VK_SUCCESS {
+            unsafe {
+                (self.fns.free_mem)(self.device, mem, ptr::null());
+                (self.fns.destroy_buffer)(self.device, buf, ptr::null());
+            }
+            return Err(io::Error::other(format!("vkBindBufferMemory failed ({rc})")));
+        }
+        Ok((buf, mem))
+    }
+
+    fn create_2d_image(&self, width: u32, height: u32, usage: u32) -> io::Result<(VkImage, VkDeviceMemory)> {
+        let ci = VkImageCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            image_type: VK_IMAGE_TYPE_2D,
+            format: VK_FORMAT_B8G8R8A8_UNORM,
+            extent: VkExtent3D {
+                width,
+                height,
+                depth: 1,
+            },
+            mip_levels: 1,
+            array_layers: 1,
+            samples: VK_SAMPLE_COUNT_1_BIT,
+            tiling: VK_IMAGE_TILING_OPTIMAL,
+            usage,
+            sharing_mode: VK_SHARING_MODE_EXCLUSIVE,
+            queue_family_index_count: 0,
+            p_queue_family_indices: ptr::null(),
+            initial_layout: VK_IMAGE_LAYOUT_UNDEFINED,
+        };
+        let mut img: VkImage = 0;
+        let rc = unsafe { (self.fns.create_image)(self.device, &ci, ptr::null(), &mut img) };
+        if rc != VK_SUCCESS {
+            return Err(io::Error::other(format!("vkCreateImage failed ({rc})")));
+        }
+        let mut req: VkMemoryRequirements = unsafe { zeroed() };
+        unsafe { (self.fns.get_img_mem_req)(self.device, img, &mut req) };
+        let mem_idx = self
+            .find_memory_type(req.memory_type_bits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
+            .or_else(|_| self.find_memory_type(req.memory_type_bits, 0))?;
+        let alloc = VkMemoryAllocateInfo {
+            s_type: VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            p_next: ptr::null(),
+            allocation_size: req.size,
+            memory_type_index: mem_idx,
+        };
+        let mut mem: VkDeviceMemory = 0;
+        let rc = unsafe { (self.fns.alloc_mem)(self.device, &alloc, ptr::null(), &mut mem) };
+        if rc != VK_SUCCESS {
+            unsafe { (self.fns.destroy_image)(self.device, img, ptr::null()) };
+            return Err(io::Error::other(format!("vkAllocateMemory failed ({rc})")));
+        }
+        let rc = unsafe { (self.fns.bind_img_mem)(self.device, img, mem, 0) };
+        if rc != VK_SUCCESS {
+            unsafe {
+                (self.fns.free_mem)(self.device, mem, ptr::null());
+                (self.fns.destroy_image)(self.device, img, ptr::null());
+            }
+            return Err(io::Error::other(format!("vkBindImageMemory failed ({rc})")));
+        }
+        Ok((img, mem))
+    }
+
+    fn upload_u32(&self, mem: VkDeviceMemory, src: &[u32]) -> io::Result<()> {
+        let byte_len = src.len() * 4;
+        let mut mapped: *mut c_void = ptr::null_mut();
+        let rc = unsafe { (self.fns.map_mem)(self.device, mem, 0, byte_len as u64, 0, &mut mapped) };
+        if rc != VK_SUCCESS {
+            return Err(io::Error::other(format!("vkMapMemory failed ({rc})")));
+        }
+        unsafe {
+            ptr::copy_nonoverlapping(src.as_ptr().cast::<u8>(), mapped.cast::<u8>(), byte_len);
+            (self.fns.unmap_mem)(self.device, mem);
+        }
+        Ok(())
+    }
+
+    fn download_u32(&self, mem: VkDeviceMemory, dst: &mut [u32]) -> io::Result<()> {
+        let byte_len = dst.len() * 4;
+        let mut mapped: *mut c_void = ptr::null_mut();
+        let rc = unsafe { (self.fns.map_mem)(self.device, mem, 0, byte_len as u64, 0, &mut mapped) };
+        if rc != VK_SUCCESS {
+            return Err(io::Error::other(format!("vkMapMemory failed ({rc})")));
+        }
+        unsafe {
+            ptr::copy_nonoverlapping(mapped.cast::<u8>(), dst.as_mut_ptr().cast::<u8>(), byte_len);
+            (self.fns.unmap_mem)(self.device, mem);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for VulkanDevice {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = (self.fns.queue_wait_idle)(self.queue);
+            (self.fns.destroy_cmd_pool)(self.device, self.cmd_pool, ptr::null());
+            (self.fns.destroy_device)(self.device, ptr::null());
+            (self.fns.destroy_instance)(self.instance, ptr::null());
+            let _ = dlclose(self.lib_handle);
+        }
+    }
+}
