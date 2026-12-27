@@ -4,7 +4,7 @@
 - [x] Add bounded shared-memory ring buffer transport alongside `SOCK_SEQPACKET` control channel.
 - [x] Add subsurface hierarchy (`parent_surface`, relative z-order, synchronized child commits) and clip/transform composition.
 - [x] Add dedicated input routing, focus transitions, scoped hotkey leases, and `SecurePrompt` exclusive input grab invariants.
-- [ ] Add `epoll`-driven daemon binaries (`aether-brokerd`, `aether-compositord`) with Unix socket path configuration and graceful shutdown.
+- [x] Add `epoll`-driven daemon binaries (`aether-brokerd`, `aether-compositord`) with Unix socket path configuration and graceful shutdown.
 - [x] Enforce per-client broker request rate limiting and semantic-node quotas.
 
 ## Kernel & Graphics Backend (GBM-Free Core)

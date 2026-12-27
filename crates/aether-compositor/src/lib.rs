@@ -12,7 +12,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::Path;
 
 use aether_wire::{
@@ -151,6 +151,7 @@ pub struct FrameStats {
 pub struct HeadlessCompositor {
     config: CompositorConfig,
     listener: Option<SeqPacketListener>,
+    control_listener: Option<SeqPacketListener>,
     control_link: Option<SeqPacketStream>,
     conns: Vec<ClientConn>,
     epoch: u64,
@@ -191,6 +192,7 @@ impl HeadlessCompositor {
         Ok(Self {
             config,
             listener,
+            control_listener: None,
             control_link,
             conns: Vec::new(),
             epoch: 0,
@@ -220,6 +222,42 @@ impl HeadlessCompositor {
     ) -> io::Result<Self> {
         let listener = SeqPacketListener::bind(socket_path)?;
         Self::new(config, Some(listener), Some(control_link))
+    }
+
+    /// Binds both the client-facing Unix socket and the Broker control-plane Unix socket.
+    pub fn bind_daemons(
+        config: CompositorConfig,
+        client_socket_path: &Path,
+        control_socket_path: &Path,
+    ) -> io::Result<Self> {
+        let listener = SeqPacketListener::bind(client_socket_path)?;
+        let control_listener = SeqPacketListener::bind(control_socket_path)?;
+        control_listener.set_nonblocking(true)?;
+        let mut comp = Self::new(config, Some(listener), None)?;
+        comp.control_listener = Some(control_listener);
+        Ok(comp)
+    }
+
+    /// Returns all active socket descriptors for `Epoll::sync_fds`.
+    pub fn watched_fds(&self) -> Vec<BorrowedFd<'_>> {
+        let mut fds = Vec::with_capacity(self.conns.len() + 3);
+        if let Some(ref l) = self.listener {
+            fds.push(l.as_fd());
+        }
+        if let Some(ref cl) = self.control_listener {
+            fds.push(cl.as_fd());
+        }
+        if let Some(ref c) = self.control_link {
+            fds.push(c.as_fd());
+        }
+        for conn in &self.conns {
+            fds.push(conn.stream.as_fd());
+        }
+        fds
+    }
+
+    pub fn has_registered_shm_rings(&self) -> bool {
+        self.conns.iter().any(|c| c.req_ring.is_some())
     }
 
     pub fn attach_control_link(&mut self, link: SeqPacketStream) -> io::Result<()> {
@@ -647,6 +685,19 @@ impl HeadlessCompositor {
     }
 
     fn poll_control(&mut self) -> io::Result<()> {
+        if let Some(ref cl) = self.control_listener {
+            loop {
+                match cl.accept() {
+                    Ok(link) => {
+                        link.set_nonblocking(true)?;
+                        self.control_link = Some(link);
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+
         let mut buf = vec![0u8; MAX_PAYLOAD_BYTES + FRAME_HEADER_LEN];
         let mut fds = Vec::new();
         let mut disconnected = false;

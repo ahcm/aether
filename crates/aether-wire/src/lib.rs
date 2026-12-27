@@ -21,6 +21,6 @@ pub use ring::{
     ShmRingConsumer, ShmRingProducer,
 };
 pub use sys::{
-    MmapMut, MmapReadOnly, PeerCred, SeqPacketListener, SeqPacketStream, ShmMemfd, SyncFence,
-    random_token,
+    Epoll, MmapMut, MmapReadOnly, PeerCred, SeqPacketListener, SeqPacketStream, ShmMemfd,
+    SyncFence, install_termination_handler, random_token, send_sigterm,
 };

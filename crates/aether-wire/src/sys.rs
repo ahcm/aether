@@ -34,6 +34,12 @@ const F_SETFL: i32 = 4;
 const O_NONBLOCK: i32 = 0o4000;
 const SEEK_SET: i32 = 0;
 const SEEK_END: i32 = 2;
+const EPOLL_CLOEXEC: i32 = 0o2000000;
+const EPOLL_CTL_ADD: i32 = 1;
+const EPOLL_CTL_DEL: i32 = 2;
+const EPOLLIN: u32 = 0x001;
+const SIGINT: i32 = 2;
+const SIGTERM: i32 = 15;
 
 #[repr(C)]
 struct SockAddrUn {
@@ -80,6 +86,13 @@ struct PollFd {
     revents: i16,
 }
 
+#[repr(C, packed)]
+#[derive(Clone, Copy)]
+struct EpollEvent {
+    events: u32,
+    data: u64,
+}
+
 unsafe extern "C" {
     fn socket(domain: i32, ty: i32, protocol: i32) -> i32;
     fn socketpair(domain: i32, ty: i32, protocol: i32, sv: *mut i32) -> i32;
@@ -113,6 +126,11 @@ unsafe extern "C" {
     fn poll(fds: *mut PollFd, nfds: usize, timeout: i32) -> i32;
     fn write(fd: i32, buf: *const c_void, count: usize) -> isize;
     fn getrandom(buf: *mut c_void, buflen: usize, flags: u32) -> isize;
+    fn epoll_create1(flags: i32) -> i32;
+    fn epoll_ctl(epfd: i32, op: i32, fd: i32, event: *mut EpollEvent) -> i32;
+    fn epoll_wait(epfd: i32, events: *mut EpollEvent, maxevents: i32, timeout: i32) -> i32;
+    fn signal(signum: i32, handler: extern "C" fn(i32)) -> usize;
+    fn kill(pid: i32, sig: i32) -> i32;
 }
 
 const fn cmsg_align(len: usize) -> usize {
@@ -638,6 +656,108 @@ impl AsFd for SyncFence {
     }
 }
 
+/// Linux `epoll` instance for event-driven daemon loops (`EPOLL_CLOEXEC`).
+pub struct Epoll {
+    fd: OwnedFd,
+    registered: Vec<RawFd>,
+}
+
+impl Epoll {
+    pub fn create() -> io::Result<Self> {
+        let raw = unsafe { epoll_create1(EPOLL_CLOEXEC) };
+        if raw < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self {
+            fd: unsafe { OwnedFd::from_raw_fd(raw) },
+            registered: Vec::new(),
+        })
+    }
+
+    /// Synchronizes the watched fd set (`EPOLLIN`) against the current active fds.
+    pub fn sync_fds(&mut self, fds: &[BorrowedFd<'_>]) -> io::Result<()> {
+        let desired: Vec<RawFd> = fds.iter().map(|f| f.as_raw_fd()).collect();
+
+        // Remove stale fds (ignore EBADF/ENOENT if kernel already auto-removed closed fd).
+        self.registered.retain(|&raw| {
+            if desired.contains(&raw) {
+                true
+            } else {
+                unsafe {
+                    let _ = epoll_ctl(self.fd.as_raw_fd(), EPOLL_CTL_DEL, raw, ptr::null_mut());
+                }
+                false
+            }
+        });
+
+        for &raw in &desired {
+            if !self.registered.contains(&raw) {
+                let mut ev = EpollEvent {
+                    events: EPOLLIN,
+                    data: raw as u64,
+                };
+                let rc = unsafe { epoll_ctl(self.fd.as_raw_fd(), EPOLL_CTL_ADD, raw, &mut ev) };
+                if rc < 0 {
+                    let err = io::Error::last_os_error();
+                    if err.raw_os_error() != Some(17) {
+                        // EEXIST
+                        return Err(err);
+                    }
+                }
+                self.registered.push(raw);
+            }
+        }
+        Ok(())
+    }
+
+    /// Blocks until at least one fd is readable, timeout expires, or EINTR occurs.
+    /// Returns the number of ready events (0 on timeout or EINTR).
+    pub fn wait(&self, timeout_ms: i32) -> io::Result<usize> {
+        let mut events = [EpollEvent { events: 0, data: 0 }; 32];
+        let rc = unsafe {
+            epoll_wait(
+                self.fd.as_raw_fd(),
+                events.as_mut_ptr(),
+                events.len() as i32,
+                timeout_ms,
+            )
+        };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                return Ok(0);
+            }
+            return Err(err);
+        }
+        Ok(rc as usize)
+    }
+}
+
+static TERMINATE_FLAG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+extern "C" fn handle_termination_signal(_sig: i32) {
+    TERMINATE_FLAG.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Installs async-signal-safe SIGINT/SIGTERM handlers setting a process-wide shutdown flag.
+pub fn install_termination_handler() -> &'static std::sync::atomic::AtomicBool {
+    TERMINATE_FLAG.store(false, std::sync::atomic::Ordering::SeqCst);
+    unsafe {
+        let _ = signal(SIGINT, handle_termination_signal);
+        let _ = signal(SIGTERM, handle_termination_signal);
+    }
+    &TERMINATE_FLAG
+}
+
+/// Sends SIGTERM to a child daemon process for graceful shutdown testing.
+pub fn send_sigterm(pid: u32) -> io::Result<()> {
+    let rc = unsafe { kill(pid as i32, SIGTERM) };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -675,5 +795,15 @@ mod tests {
         assert!(rx_fence.is_signaled().unwrap());
         // Idempotent readiness check.
         assert!(rx_fence.is_signaled().unwrap());
+    }
+
+    #[test]
+    fn epoll_wakes_on_seqpacket_readable() {
+        let (a, b) = SeqPacketStream::pair().unwrap();
+        let mut ep = Epoll::create().unwrap();
+        ep.sync_fds(&[b.as_fd()]).unwrap();
+        assert_eq!(ep.wait(0).unwrap(), 0);
+        a.send_packet(b"wake", &[]).unwrap();
+        assert_eq!(ep.wait(50).unwrap(), 1);
     }
 }

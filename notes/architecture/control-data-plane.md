@@ -26,3 +26,8 @@
 - Hardware input enforces exclusive grabs: active `SessionLock` or `SecurePrompt` surfaces capture all hardware input, suppress global hotkeys, and block synthetic `InjectInput`.
 - Global hotkeys require scoped `CapabilityScope::RegisterHotkey { keycode, modifiers }` handles; non-matching keys never leak to non-focused clients.
 - Benchmark (release, 640x480 dual-buffer + alpha subsurface): `249.9 us/frame` (4002 fps), `input_route = 130.3 ns/ev`.
+
+## Epoll Daemons (`aether-brokerd`, `aether-compositord`)
+- `aether-wire::sys::Epoll` wraps `epoll_create1(EPOLL_CLOEXEC)`, `epoll_ctl`, and `epoll_wait` using x86_64 `#[repr(C, packed)]` `epoll_event` ABI (12 bytes).
+- `aether-compositord` binds both client and broker-control Unix sockets, runs an `epoll`-paced frame loop, and unlinks both sockets on `SIGINT`/`SIGTERM`.
+- `aether-brokerd` connects to the compositor control socket, binds its client socket, runs an `epoll` loop, and unlinks its socket on `SIGINT`/`SIGTERM`.

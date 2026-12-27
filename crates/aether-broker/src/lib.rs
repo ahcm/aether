@@ -11,6 +11,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
+use std::os::fd::{AsFd, BorrowedFd};
 use std::path::Path;
 use std::time::Instant;
 
@@ -227,6 +228,21 @@ impl PolicyBroker {
 
     pub fn audit_log(&self) -> &[AuditEvent] {
         &self.audit_log
+    }
+
+    /// Returns all active socket descriptors for `Epoll::sync_fds`.
+    pub fn watched_fds(&self) -> Vec<BorrowedFd<'_>> {
+        let mut fds = Vec::with_capacity(self.conns.len() + 2);
+        if let Some(ref l) = self.listener {
+            fds.push(l.as_fd());
+        }
+        if let Some(ref c) = self.control_link {
+            fds.push(c.as_fd());
+        }
+        for conn in &self.conns {
+            fds.push(conn.stream.as_fd());
+        }
+        fds
     }
 
     /// Marks an authenticated identity as TrustedShell (permits SecurePrompt/Indicator/SessionLock).
