@@ -1,0 +1,891 @@
+#![forbid(unsafe_code)]
+
+//! VT100/ANSI/xterm terminal grid, escape parser, ARGB8888 HiDPI renderer,
+//! and Linux evdev key-to-ANSI encoder.
+
+use aether_input::{MOD_ALT, MOD_CTRL, MOD_SHIFT};
+
+use crate::font::{GLYPH_H, GLYPH_W, glyph_8x12};
+
+pub const DEFAULT_BG: u32 = 0xFF0F_172A;
+pub const DEFAULT_FG: u32 = 0xFFE2_E8F0;
+pub const CURSOR_COLOR: u32 = 0xFF38_BDF8;
+
+const ANSI_16: [u32; 16] = [
+    0xFF1E_293B, // 0 black
+    0xFFF8_7171, // 1 red
+    0xFF4A_DE80, // 2 green
+    0xFFFA_CC15, // 3 yellow
+    0xFF60_A5FA, // 4 blue
+    0xFFC0_84FC, // 5 magenta
+    0xFF22_D3EE, // 6 cyan
+    0xFFE2_E8F0, // 7 white
+    0xFF64_748B, // 8 bright black
+    0xFFFC_A5A5, // 9 bright red
+    0xFF86_EFAC, // 10 bright green
+    0xFFFD_E047, // 11 bright yellow
+    0xFF93_C5FD, // 12 bright blue
+    0xFFD8_B4FE, // 13 bright magenta
+    0xFF67_E8F9, // 14 bright cyan
+    0xFFFF_FFFF, // 15 bright white
+];
+
+fn xterm_256_color(idx: u8) -> u32 {
+    if idx < 16 {
+        return ANSI_16[idx as usize];
+    }
+    if idx < 232 {
+        let v = idx - 16;
+        let r = v / 36;
+        let g = (v % 36) / 6;
+        let b = v % 6;
+        let ch = |c: u8| if c == 0 { 0u32 } else { 55 + u32::from(c) * 40 };
+        return 0xFF00_0000 | (ch(r) << 16) | (ch(g) << 8) | ch(b);
+    }
+    let gray = 8 + u32::from(idx - 232) * 10;
+    0xFF00_0000 | (gray << 16) | (gray << 8) | gray
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cell {
+    pub ch: char,
+    pub fg: u32,
+    pub bg: u32,
+    pub bold: bool,
+    pub reverse: bool,
+}
+
+impl Default for Cell {
+    fn default() -> Self {
+        Self {
+            ch: ' ',
+            fg: DEFAULT_FG,
+            bg: DEFAULT_BG,
+            bold: false,
+            reverse: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ParserState {
+    Ground,
+    Esc,
+    EscIgnoreOne,
+    Csi,
+    Osc,
+    OscEsc,
+}
+
+pub struct TerminalGrid {
+    pub cols: usize,
+    pub rows: usize,
+    cells: Vec<Cell>,
+    alt_cells: Option<(Vec<Cell>, usize, usize)>,
+    pub cur_col: usize,
+    pub cur_row: usize,
+    saved_cursor: (usize, usize),
+    scroll_top: usize,
+    scroll_bottom: usize,
+    wrap_next: bool,
+    pub cursor_visible: bool,
+    pub app_cursor_keys: bool,
+    fg: u32,
+    bg: u32,
+    bold: bool,
+    reverse: bool,
+    state: ParserState,
+    csi_buf: Vec<u8>,
+    utf8_buf: [u8; 4],
+    utf8_len: usize,
+    utf8_need: usize,
+    replies: Vec<u8>,
+}
+
+impl TerminalGrid {
+    pub fn new(cols: usize, rows: usize) -> Self {
+        let cols = cols.max(1);
+        let rows = rows.max(1);
+        Self {
+            cols,
+            rows,
+            cells: vec![Cell::default(); cols * rows],
+            alt_cells: None,
+            cur_col: 0,
+            cur_row: 0,
+            saved_cursor: (0, 0),
+            scroll_top: 0,
+            scroll_bottom: rows - 1,
+            wrap_next: false,
+            cursor_visible: true,
+            app_cursor_keys: false,
+            fg: DEFAULT_FG,
+            bg: DEFAULT_BG,
+            bold: false,
+            reverse: false,
+            state: ParserState::Ground,
+            csi_buf: Vec::with_capacity(32),
+            utf8_buf: [0; 4],
+            utf8_len: 0,
+            utf8_need: 0,
+            replies: Vec::new(),
+        }
+    }
+
+    pub fn resize(&mut self, new_cols: usize, new_rows: usize) {
+        let new_cols = new_cols.max(1);
+        let new_rows = new_rows.max(1);
+        if new_cols == self.cols && new_rows == self.rows {
+            return;
+        }
+        let mut next = vec![Cell::default(); new_cols * new_rows];
+        let copy_rows = self.rows.min(new_rows);
+        let copy_cols = self.cols.min(new_cols);
+        for r in 0..copy_rows {
+            for c in 0..copy_cols {
+                next[r * new_cols + c] = self.cells[r * self.cols + c];
+            }
+        }
+        self.cells = next;
+        self.cols = new_cols;
+        self.rows = new_rows;
+        self.cur_col = self.cur_col.min(new_cols - 1);
+        self.cur_row = self.cur_row.min(new_rows - 1);
+        self.scroll_top = 0;
+        self.scroll_bottom = new_rows - 1;
+        self.wrap_next = false;
+    }
+
+    pub fn take_replies(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.replies)
+    }
+
+    pub fn cell(&self, col: usize, row: usize) -> Cell {
+        self.cells[row * self.cols + col]
+    }
+
+    pub fn row_text(&self, row: usize) -> String {
+        let start = row * self.cols;
+        self.cells[start..start + self.cols]
+            .iter()
+            .map(|c| c.ch)
+            .collect::<String>()
+            .trim_end()
+            .to_owned()
+    }
+
+    pub fn feed(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.feed_byte(b);
+        }
+    }
+
+    fn blank_cell(&self) -> Cell {
+        Cell {
+            ch: ' ',
+            fg: self.fg,
+            bg: self.bg,
+            bold: false,
+            reverse: false,
+        }
+    }
+
+    fn feed_byte(&mut self, b: u8) {
+        match self.state {
+            ParserState::Ground => {
+                if self.utf8_need > 0 {
+                    if (b & 0xC0) == 0x80 {
+                        self.utf8_buf[self.utf8_len] = b;
+                        self.utf8_len += 1;
+                        if self.utf8_len == self.utf8_need {
+                            let s = std::str::from_utf8(&self.utf8_buf[..self.utf8_len])
+                                .ok()
+                                .and_then(|s| s.chars().next())
+                                .unwrap_or('?');
+                            self.utf8_len = 0;
+                            self.utf8_need = 0;
+                            self.put_char(s);
+                        }
+                        return;
+                    } else {
+                        self.utf8_len = 0;
+                        self.utf8_need = 0;
+                    }
+                }
+                match b {
+                    0x1B => self.state = ParserState::Esc,
+                    b'\r' => {
+                        self.cur_col = 0;
+                        self.wrap_next = false;
+                    }
+                    b'\n' | 0x0B | 0x0C => self.line_feed(),
+                    0x08 => {
+                        self.wrap_next = false;
+                        self.cur_col = self.cur_col.saturating_sub(1);
+                    }
+                    b'\t' => {
+                        self.wrap_next = false;
+                        self.cur_col = ((self.cur_col / 8) + 1) * 8;
+                        if self.cur_col >= self.cols {
+                            self.cur_col = self.cols - 1;
+                        }
+                    }
+                    0x07 | 0x00 | 0x0E | 0x0F => {}
+                    0x20..=0x7E => self.put_char(b as char),
+                    0xC0..=0xDF => {
+                        self.utf8_buf[0] = b;
+                        self.utf8_len = 1;
+                        self.utf8_need = 2;
+                    }
+                    0xE0..=0xEF => {
+                        self.utf8_buf[0] = b;
+                        self.utf8_len = 1;
+                        self.utf8_need = 3;
+                    }
+                    0xF0..=0xF7 => {
+                        self.utf8_buf[0] = b;
+                        self.utf8_len = 1;
+                        self.utf8_need = 4;
+                    }
+                    _ => {}
+                }
+            }
+            ParserState::Esc => match b {
+                b'[' => {
+                    self.csi_buf.clear();
+                    self.state = ParserState::Csi;
+                }
+                b']' => self.state = ParserState::Osc,
+                b'(' | b')' | b'*' | b'+' | b'#' => self.state = ParserState::EscIgnoreOne,
+                b'7' => {
+                    self.saved_cursor = (self.cur_col, self.cur_row);
+                    self.state = ParserState::Ground;
+                }
+                b'8' => {
+                    self.cur_col = self.saved_cursor.0.min(self.cols - 1);
+                    self.cur_row = self.saved_cursor.1.min(self.rows - 1);
+                    self.wrap_next = false;
+                    self.state = ParserState::Ground;
+                }
+                b'D' => {
+                    self.line_feed();
+                    self.state = ParserState::Ground;
+                }
+                b'E' => {
+                    self.cur_col = 0;
+                    self.line_feed();
+                    self.state = ParserState::Ground;
+                }
+                b'M' => {
+                    self.reverse_index();
+                    self.state = ParserState::Ground;
+                }
+                b'c' => {
+                    let cols = self.cols;
+                    let rows = self.rows;
+                    *self = Self::new(cols, rows);
+                }
+                _ => self.state = ParserState::Ground,
+            },
+            ParserState::EscIgnoreOne => {
+                self.state = ParserState::Ground;
+            }
+            ParserState::Csi => {
+                if (0x40..=0x7E).contains(&b) {
+                    let seq = std::mem::take(&mut self.csi_buf);
+                    self.state = ParserState::Ground;
+                    self.dispatch_csi(&seq, b);
+                } else if self.csi_buf.len() < 64 {
+                    self.csi_buf.push(b);
+                }
+            }
+            ParserState::Osc => {
+                if b == 0x07 {
+                    self.state = ParserState::Ground;
+                } else if b == 0x1B {
+                    self.state = ParserState::OscEsc;
+                }
+            }
+            ParserState::OscEsc => {
+                self.state = ParserState::Ground;
+            }
+        }
+    }
+
+    fn put_char(&mut self, ch: char) {
+        if self.wrap_next {
+            self.cur_col = 0;
+            self.line_feed();
+            self.wrap_next = false;
+        }
+        let idx = self.cur_row * self.cols + self.cur_col;
+        self.cells[idx] = Cell {
+            ch,
+            fg: self.fg,
+            bg: self.bg,
+            bold: self.bold,
+            reverse: self.reverse,
+        };
+        if self.cur_col + 1 >= self.cols {
+            self.wrap_next = true;
+        } else {
+            self.cur_col += 1;
+        }
+    }
+
+    fn line_feed(&mut self) {
+        self.wrap_next = false;
+        if self.cur_row == self.scroll_bottom {
+            self.scroll_up(1);
+        } else if self.cur_row + 1 < self.rows {
+            self.cur_row += 1;
+        }
+    }
+
+    fn reverse_index(&mut self) {
+        self.wrap_next = false;
+        if self.cur_row == self.scroll_top {
+            self.scroll_down(1);
+        } else {
+            self.cur_row = self.cur_row.saturating_sub(1);
+        }
+    }
+
+    fn scroll_up(&mut self, n: usize) {
+        let top = self.scroll_top;
+        let bot = self.scroll_bottom;
+        if top > bot || bot >= self.rows {
+            return;
+        }
+        let n = n.min(bot - top + 1);
+        let blank = self.blank_cell();
+        for r in top..=bot.saturating_sub(n) {
+            let dst = r * self.cols;
+            let src = (r + n) * self.cols;
+            self.cells.copy_within(src..src + self.cols, dst);
+        }
+        for r in (bot + 1 - n)..=bot {
+            let off = r * self.cols;
+            self.cells[off..off + self.cols].fill(blank);
+        }
+    }
+
+    fn scroll_down(&mut self, n: usize) {
+        let top = self.scroll_top;
+        let bot = self.scroll_bottom;
+        if top > bot || bot >= self.rows {
+            return;
+        }
+        let n = n.min(bot - top + 1);
+        let blank = self.blank_cell();
+        for r in (top + n..=bot).rev() {
+            let dst = r * self.cols;
+            let src = (r - n) * self.cols;
+            self.cells.copy_within(src..src + self.cols, dst);
+        }
+        for r in top..(top + n) {
+            let off = r * self.cols;
+            self.cells[off..off + self.cols].fill(blank);
+        }
+    }
+
+    fn dispatch_csi(&mut self, raw: &[u8], cmd: u8) {
+        let text = std::str::from_utf8(raw).unwrap_or("");
+        let private = text.starts_with('?');
+        let body = text.trim_start_matches(['?', '>', '!']);
+        let params: Vec<usize> = if body.is_empty() {
+            Vec::new()
+        } else {
+            body.split(';')
+                .map(|p| p.parse::<usize>().unwrap_or(0))
+                .collect()
+        };
+        let p = |idx: usize, def: usize| -> usize {
+            params
+                .get(idx)
+                .copied()
+                .map(|v| if v == 0 { def } else { v })
+                .unwrap_or(def)
+        };
+
+        if private {
+            match cmd {
+                b'h' | b'l' => {
+                    let enable = cmd == b'h';
+                    for &mode in &params {
+                        match mode {
+                            1 => self.app_cursor_keys = enable,
+                            25 => self.cursor_visible = enable,
+                            47 | 1047 | 1049 => {
+                                if enable && self.alt_cells.is_none() {
+                                    let old = std::mem::replace(
+                                        &mut self.cells,
+                                        vec![Cell::default(); self.cols * self.rows],
+                                    );
+                                    self.alt_cells = Some((old, self.cur_col, self.cur_row));
+                                    self.cur_col = 0;
+                                    self.cur_row = 0;
+                                    self.wrap_next = false;
+                                } else if !enable {
+                                    if let Some((orig, oc, or)) = self.alt_cells.take() {
+                                        if orig.len() == self.cols * self.rows {
+                                            self.cells = orig;
+                                        }
+                                        self.cur_col = oc.min(self.cols - 1);
+                                        self.cur_row = or.min(self.rows - 1);
+                                        self.wrap_next = false;
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        let blank = self.blank_cell();
+        match cmd {
+            b'A' => {
+                self.wrap_next = false;
+                self.cur_row = self.cur_row.saturating_sub(p(0, 1));
+            }
+            b'B' => {
+                self.wrap_next = false;
+                self.cur_row = (self.cur_row + p(0, 1)).min(self.rows - 1);
+            }
+            b'C' => {
+                self.wrap_next = false;
+                self.cur_col = (self.cur_col + p(0, 1)).min(self.cols - 1);
+            }
+            b'D' => {
+                self.wrap_next = false;
+                self.cur_col = self.cur_col.saturating_sub(p(0, 1));
+            }
+            b'E' => {
+                self.wrap_next = false;
+                self.cur_col = 0;
+                self.cur_row = (self.cur_row + p(0, 1)).min(self.rows - 1);
+            }
+            b'F' => {
+                self.wrap_next = false;
+                self.cur_col = 0;
+                self.cur_row = self.cur_row.saturating_sub(p(0, 1));
+            }
+            b'G' | b'`' => {
+                self.wrap_next = false;
+                self.cur_col = p(0, 1).saturating_sub(1).min(self.cols - 1);
+            }
+            b'd' => {
+                self.wrap_next = false;
+                self.cur_row = p(0, 1).saturating_sub(1).min(self.rows - 1);
+            }
+            b'H' | b'f' => {
+                self.wrap_next = false;
+                self.cur_row = p(0, 1).saturating_sub(1).min(self.rows - 1);
+                self.cur_col = p(1, 1).saturating_sub(1).min(self.cols - 1);
+            }
+            b'J' => {
+                let mode = params.first().copied().unwrap_or(0);
+                let cur_idx = self.cur_row * self.cols + self.cur_col;
+                match mode {
+                    0 => self.cells[cur_idx..].fill(blank),
+                    1 => {
+                        let end = (cur_idx + 1).min(self.cells.len());
+                        self.cells[..end].fill(blank);
+                    }
+                    2 | 3 => self.cells.fill(blank),
+                    _ => {}
+                }
+            }
+            b'K' => {
+                let mode = params.first().copied().unwrap_or(0);
+                let row_start = self.cur_row * self.cols;
+                let row_end = row_start + self.cols;
+                let cur_idx = row_start + self.cur_col;
+                match mode {
+                    0 => self.cells[cur_idx..row_end].fill(blank),
+                    1 => self.cells[row_start..=(cur_idx.min(row_end - 1))].fill(blank),
+                    2 => self.cells[row_start..row_end].fill(blank),
+                    _ => {}
+                }
+            }
+            b'P' => {
+                let n = p(0, 1).min(self.cols - self.cur_col);
+                let row_start = self.cur_row * self.cols;
+                let dst = row_start + self.cur_col;
+                let src = dst + n;
+                let end = row_start + self.cols;
+                self.cells.copy_within(src..end, dst);
+                self.cells[end - n..end].fill(blank);
+            }
+            b'@' => {
+                let n = p(0, 1).min(self.cols - self.cur_col);
+                let row_start = self.cur_row * self.cols;
+                let src = row_start + self.cur_col;
+                let end = row_start + self.cols;
+                self.cells.copy_within(src..end - n, src + n);
+                self.cells[src..src + n].fill(blank);
+            }
+            b'X' => {
+                let n = p(0, 1).min(self.cols - self.cur_col);
+                let start = self.cur_row * self.cols + self.cur_col;
+                self.cells[start..start + n].fill(blank);
+            }
+            b'L' => {
+                let old_top = self.scroll_top;
+                if self.cur_row >= self.scroll_top && self.cur_row <= self.scroll_bottom {
+                    self.scroll_top = self.cur_row;
+                    self.scroll_down(p(0, 1));
+                    self.scroll_top = old_top;
+                }
+            }
+            b'M' => {
+                let old_top = self.scroll_top;
+                if self.cur_row >= self.scroll_top && self.cur_row <= self.scroll_bottom {
+                    self.scroll_top = self.cur_row;
+                    self.scroll_up(p(0, 1));
+                    self.scroll_top = old_top;
+                }
+            }
+            b'S' => self.scroll_up(p(0, 1)),
+            b'T' => self.scroll_down(p(0, 1)),
+            b'r' => {
+                let top = p(0, 1).saturating_sub(1).min(self.rows - 1);
+                let bot = p(1, self.rows).saturating_sub(1).min(self.rows - 1);
+                if top < bot {
+                    self.scroll_top = top;
+                    self.scroll_bottom = bot;
+                } else {
+                    self.scroll_top = 0;
+                    self.scroll_bottom = self.rows - 1;
+                }
+                self.cur_col = 0;
+                self.cur_row = 0;
+                self.wrap_next = false;
+            }
+            b's' => self.saved_cursor = (self.cur_col, self.cur_row),
+            b'u' => {
+                self.cur_col = self.saved_cursor.0.min(self.cols - 1);
+                self.cur_row = self.saved_cursor.1.min(self.rows - 1);
+                self.wrap_next = false;
+            }
+            b'n' => {
+                if params.first().copied() == Some(6) {
+                    let resp = format!("\x1b[{};{}R", self.cur_row + 1, self.cur_col + 1);
+                    self.replies.extend_from_slice(resp.as_bytes());
+                }
+            }
+            b'm' => self.apply_sgr(&params),
+            _ => {}
+        }
+    }
+
+    fn apply_sgr(&mut self, params: &[usize]) {
+        if params.is_empty() {
+            self.fg = DEFAULT_FG;
+            self.bg = DEFAULT_BG;
+            self.bold = false;
+            self.reverse = false;
+            return;
+        }
+        let mut i = 0;
+        while i < params.len() {
+            match params[i] {
+                0 => {
+                    self.fg = DEFAULT_FG;
+                    self.bg = DEFAULT_BG;
+                    self.bold = false;
+                    self.reverse = false;
+                }
+                1 => self.bold = true,
+                22 => self.bold = false,
+                7 => self.reverse = true,
+                27 => self.reverse = false,
+                30..=37 => self.fg = ANSI_16[params[i] - 30],
+                39 => self.fg = DEFAULT_FG,
+                40..=47 => self.bg = ANSI_16[params[i] - 40],
+                49 => self.bg = DEFAULT_BG,
+                90..=97 => self.fg = ANSI_16[8 + (params[i] - 90)],
+                100..=107 => self.bg = ANSI_16[8 + (params[i] - 100)],
+                38 | 48 => {
+                    let is_fg = params[i] == 38;
+                    if i + 2 < params.len() && params[i + 1] == 5 {
+                        let c = xterm_256_color((params[i + 2] & 0xFF) as u8);
+                        if is_fg {
+                            self.fg = c;
+                        } else {
+                            self.bg = c;
+                        }
+                        i += 2;
+                    } else if i + 4 < params.len() && params[i + 1] == 2 {
+                        let r = (params[i + 2] & 0xFF) as u32;
+                        let g = (params[i + 3] & 0xFF) as u32;
+                        let b = (params[i + 4] & 0xFF) as u32;
+                        let c = 0xFF00_0000 | (r << 16) | (g << 8) | b;
+                        if is_fg {
+                            self.fg = c;
+                        } else {
+                            self.bg = c;
+                        }
+                        i += 4;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+
+    /// Renders the terminal grid into an ARGB8888 byte buffer (`width * height * 4`).
+    pub fn render_argb8888(
+        &self,
+        out: &mut [u8],
+        width: u32,
+        height: u32,
+        scale: u32,
+        pad: u32,
+        focused: bool,
+    ) {
+        let w = width as usize;
+        let h = height as usize;
+        let s = scale.max(1) as usize;
+        let cell_w = (GLYPH_W as usize) * s;
+        let cell_h = (GLYPH_H as usize) * s;
+        let pad_px = pad as usize;
+
+        // Clear background.
+        let bg_bytes = DEFAULT_BG.to_le_bytes();
+        for chunk in out[..w * h * 4].chunks_exact_mut(4) {
+            chunk.copy_from_slice(&bg_bytes);
+        }
+
+        for row in 0..self.rows {
+            let y0 = pad_px + row * cell_h;
+            if y0 >= h {
+                break;
+            }
+            for col in 0..self.cols {
+                let x0 = pad_px + col * cell_w;
+                if x0 >= w {
+                    break;
+                }
+                let cell = self.cells[row * self.cols + col];
+                let is_cursor = self.cursor_visible && row == self.cur_row && col == self.cur_col;
+                let (mut fg, mut bg) = if cell.reverse {
+                    (cell.bg, cell.fg)
+                } else {
+                    (cell.fg, cell.bg)
+                };
+                if is_cursor && focused {
+                    bg = CURSOR_COLOR;
+                    fg = DEFAULT_BG;
+                }
+
+                let fg_px = fg.to_le_bytes();
+                let bg_px = bg.to_le_bytes();
+
+                if bg != DEFAULT_BG {
+                    let y_end = (y0 + cell_h).min(h);
+                    let x_end = (x0 + cell_w).min(w);
+                    for py in y0..y_end {
+                        let row_off = py * w * 4;
+                        for px in x0..x_end {
+                            out[row_off + px * 4..row_off + px * 4 + 4].copy_from_slice(&bg_px);
+                        }
+                    }
+                }
+
+                if cell.ch != ' ' {
+                    let glyph = glyph_8x12(cell.ch);
+                    for (gy, &bits) in glyph.iter().enumerate() {
+                        if bits == 0 {
+                            continue;
+                        }
+                        for sy in 0..s {
+                            let py = y0 + gy * s + sy;
+                            if py >= h {
+                                break;
+                            }
+                            let row_off = py * w * 4;
+                            for gx in 0..8usize {
+                                let set = (bits & (1 << (7 - gx))) != 0
+                                    || (cell.bold && gx > 0 && (bits & (1 << (8 - gx))) != 0);
+                                if set {
+                                    for sx in 0..s {
+                                        let px = x0 + gx * s + sx;
+                                        if px < w {
+                                            out[row_off + px * 4..row_off + px * 4 + 4]
+                                                .copy_from_slice(&fg_px);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Unfocused hollow cursor box.
+                if is_cursor && !focused {
+                    let cur_px = CURSOR_COLOR.to_le_bytes();
+                    let y_end = (y0 + cell_h).min(h);
+                    let x_end = (x0 + cell_w).min(w);
+                    for py in y0..y_end {
+                        let row_off = py * w * 4;
+                        for px in x0..x_end {
+                            let edge = py < y0 + s
+                                || py + s >= y_end
+                                || px < x0 + s
+                                || px + s >= x_end;
+                            if edge {
+                                out[row_off + px * 4..row_off + px * 4 + 4]
+                                    .copy_from_slice(&cur_px);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Translates Linux `evdev` keycodes + Aether modifier mask into ANSI/VT100 byte sequences.
+pub fn evdev_key_to_ansi(keycode: u32, modifiers: u16, app_cursor: bool) -> Option<Vec<u8>> {
+    let shift = (modifiers & MOD_SHIFT) != 0;
+    let ctrl = (modifiers & MOD_CTRL) != 0;
+    let alt = (modifiers & MOD_ALT) != 0;
+
+    let special: Option<&[u8]> = match keycode {
+        1 => Some(b"\x1b"),    // ESC
+        14 => Some(b"\x7f"),   // BackSpace
+        15 => Some(if shift { b"\x1b[Z" } else { b"\t" }),
+        28 | 96 => Some(b"\r"), // Enter / KP Enter
+        102 => Some(b"\x1b[H"), // Home
+        103 => Some(if app_cursor { b"\x1bOA" } else { b"\x1b[A" }), // Up
+        104 => Some(b"\x1b[5~"), // PgUp
+        105 => Some(if app_cursor { b"\x1bOD" } else { b"\x1b[D" }), // Left
+        106 => Some(if app_cursor { b"\x1bOC" } else { b"\x1b[C" }), // Right
+        107 => Some(b"\x1b[F"), // End
+        108 => Some(if app_cursor { b"\x1bOB" } else { b"\x1b[B" }), // Down
+        109 => Some(b"\x1b[6~"), // PgDn
+        110 => Some(b"\x1b[2~"), // Insert
+        111 => Some(b"\x1b[3~"), // Delete
+        59 => Some(b"\x1bOP"),   // F1
+        60 => Some(b"\x1bOQ"),   // F2
+        61 => Some(b"\x1bOR"),   // F3
+        62 => Some(b"\x1bOS"),   // F4
+        63 => Some(b"\x1b[15~"), // F5
+        64 => Some(b"\x1b[17~"), // F6
+        65 => Some(b"\x1b[18~"), // F7
+        66 => Some(b"\x1b[19~"), // F8
+        67 => Some(b"\x1b[20~"), // F9
+        68 => Some(b"\x1b[21~"), // F10
+        87 => Some(b"\x1b[23~"), // F11
+        88 => Some(b"\x1b[24~"), // F12
+        _ => None,
+    };
+    if let Some(seq) = special {
+        return Some(seq.to_vec());
+    }
+
+    let (normal, shifted) = match keycode {
+        2 => ('1', '!'),
+        3 => ('2', '@'),
+        4 => ('3', '#'),
+        5 => ('4', '$'),
+        6 => ('5', '%'),
+        7 => ('6', '^'),
+        8 => ('7', '&'),
+        9 => ('8', '*'),
+        10 => ('9', '('),
+        11 => ('0', ')'),
+        12 => ('-', '_'),
+        13 => ('=', '+'),
+        16 => ('q', 'Q'),
+        17 => ('w', 'W'),
+        18 => ('e', 'E'),
+        19 => ('r', 'R'),
+        20 => ('t', 'T'),
+        21 => ('y', 'Y'),
+        22 => ('u', 'U'),
+        23 => ('i', 'I'),
+        24 => ('o', 'O'),
+        25 => ('p', 'P'),
+        26 => ('[', '{'),
+        27 => (']', '}'),
+        30 => ('a', 'A'),
+        31 => ('s', 'S'),
+        32 => ('d', 'D'),
+        33 => ('f', 'F'),
+        34 => ('g', 'G'),
+        35 => ('h', 'H'),
+        36 => ('j', 'J'),
+        37 => ('k', 'K'),
+        38 => ('l', 'L'),
+        39 => (';', ':'),
+        40 => ('\'', '"'),
+        41 => ('`', '~'),
+        43 => ('\\', '|'),
+        44 => ('z', 'Z'),
+        45 => ('x', 'X'),
+        46 => ('c', 'C'),
+        47 => ('v', 'V'),
+        48 => ('b', 'B'),
+        49 => ('n', 'N'),
+        50 => ('m', 'M'),
+        51 => (',', '<'),
+        52 => ('.', '>'),
+        53 => ('/', '?'),
+        57 => (' ', ' '),
+        _ => return None,
+    };
+
+    let ch = if shift { shifted } else { normal };
+    let byte = if ctrl {
+        match normal {
+            'a'..='z' => (normal as u8) - b'a' + 1,
+            '[' | '3' => 0x1B,
+            '\\' | '4' => 0x1C,
+            ']' | '5' => 0x1D,
+            '6' => 0x1E,
+            '-' | '/' | '7' => 0x1F,
+            ' ' | '2' => 0x00,
+            _ => ch as u8,
+        }
+    } else {
+        ch as u8
+    };
+
+    if alt {
+        Some(vec![0x1B, byte])
+    } else {
+        Some(vec![byte])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vt_grid_handles_csi_sgr_scrolling_and_alt_screen() {
+        let mut grid = TerminalGrid::new(20, 4);
+        grid.feed(b"hello \x1b[32mworld\x1b[0m\r\nline2\r\nline3\r\nline4\r\nline5");
+        assert_eq!(grid.row_text(0), "line2");
+        assert_eq!(grid.row_text(3), "line5");
+
+        // Alternate screen preserves primary contents.
+        grid.feed(b"\x1b[?1049hALT SCREEN");
+        assert_eq!(grid.row_text(0), "ALT SCREEN");
+        grid.feed(b"\x1b[?1049l");
+        assert_eq!(grid.row_text(0), "line2");
+        assert_eq!(grid.row_text(3), "line5");
+
+        // Evdev Ctrl+C and arrows.
+        assert_eq!(evdev_key_to_ansi(46, MOD_CTRL, false), Some(vec![0x03]));
+        assert_eq!(evdev_key_to_ansi(103, 0, false), Some(b"\x1b[A".to_vec()));
+        assert_eq!(evdev_key_to_ansi(30, MOD_SHIFT, false), Some(vec![b'A']));
+    }
+}

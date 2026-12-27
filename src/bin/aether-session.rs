@@ -180,15 +180,15 @@ fn main() -> std::io::Result<()> {
     println!("  AETHER_COMPOSITOR_SOCKET={}", comp_sock.display());
     println!("  XDG_RUNTIME_DIR={}", runtime_dir.display());
     println!("  WAYLAND_DISPLAY=wayland-0");
-    println!("  Hotkeys: Alt+Enter or Super+Enter to launch terminal / aether-demo-app");
+    println!("  Hotkeys: Alt/Super + Enter (aether-term) | J/K (focus) | H/L (resize) | M (swap) | F (monocle) | Q (close)");
     println!("  Session: Ctrl+Alt+Backspace to exit | Ctrl+Alt+F1..F12 to switch VT");
 
     // Launch any user-specified startup applications (--exec <cmd>).
     for cmd in &exec_cmds {
         let mut parts = cmd.split_whitespace();
         if let Some(prog) = parts.next() {
-            let bin = if prog == "aether-demo-app" {
-                sibling_bin("aether-demo-app").to_string_lossy().into_owned()
+            let bin = if matches!(prog, "aether-term" | "aether-demo-app") {
+                sibling_bin(prog).to_string_lossy().into_owned()
             } else {
                 prog.to_owned()
             };

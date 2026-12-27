@@ -1,10 +1,16 @@
 #![forbid(unsafe_code)]
 
-//! `aether-shelld`: Trusted Shell status bar + Master-Stack Tiling WM + scoped hotkey launcher.
+//! `aether-shelld`: Trusted Shell HiDPI status bar + Interactive Master-Stack/Monocle Tiling WM.
 //!
-//! Hotkeys (registered via `CapabilityScope::RegisterHotkey`):
-//! - `Alt+Enter` or `Super+Enter`: launches terminal (`$TERMINAL`, `foot`, `alacritty`, `kitty`,
-//!   `weston-terminal`) or falls back to native `aether-demo-app`.
+//! Global capability-gated hotkeys (`Alt` or `Super`):
+//! - `Alt+Enter` / `Super+Enter`: launch native `aether-term` (fallbacks: `$TERMINAL`, `foot`, `aether-demo-app`)
+//! - `Alt+J` / `Super+J`: focus next window
+//! - `Alt+K` / `Super+K`: focus previous window
+//! - `Alt+H` / `Super+H`: shrink master pane (-5%)
+//! - `Alt+L` / `Super+L`: grow master pane (+5%)
+//! - `Alt+M` / `Super+M`: swap/promote focused window to master
+//! - `Alt+F` / `Super+F`: toggle monocle (fullscreen) layout
+//! - `Alt+Q` / `Super+Q`: close focused window
 
 use std::collections::HashMap;
 use std::env;
@@ -22,7 +28,14 @@ use aether_wire::{
     install_termination_handler,
 };
 
+const KEY_Q: u32 = 16;
 const KEY_ENTER: u32 = 28;
+const KEY_F: u32 = 33;
+const KEY_H: u32 = 35;
+const KEY_J: u32 = 36;
+const KEY_K: u32 = 37;
+const KEY_L: u32 = 38;
+const KEY_M: u32 = 50;
 
 struct ShellArgs {
     broker_sock: PathBuf,
@@ -84,8 +97,8 @@ fn sibling_bin(name: &str) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(name))
 }
 
-fn launch_app_from_shell(args: &ShellArgs) {
-    let mut candidates: Vec<String> = Vec::new();
+fn launch_terminal(args: &ShellArgs) {
+    let mut candidates: Vec<String> = vec![sibling_bin("aether-term").to_string_lossy().into_owned()];
     if let Ok(term) = env::var("TERMINAL") {
         if !term.is_empty() {
             candidates.push(term);
@@ -108,7 +121,7 @@ fn launch_app_from_shell(args: &ShellArgs) {
             return;
         }
     }
-    eprintln!("aether-shelld: no terminal or aether-demo-app binary found");
+    eprintln!("aether-shelld: no terminal binary found");
 }
 
 fn main() -> std::io::Result<()> {
@@ -157,71 +170,122 @@ fn main() -> std::io::Result<()> {
     let (_, _, lay_tok) = bc
         .request_capability(CapabilityScope::LayoutControl, 0)
         .expect("shell layout cap");
-    // Register scoped global launcher hotkeys: Alt+Enter and Super+Enter.
-    let hk_alt = bc
-        .request_capability(
-            CapabilityScope::RegisterHotkey {
-                keycode: KEY_ENTER,
-                modifiers: MOD_ALT,
-            },
-            0,
-        )
-        .ok()
-        .map(|(_, _, t)| t);
-    let hk_super = bc
-        .request_capability(
-            CapabilityScope::RegisterHotkey {
-                keycode: KEY_ENTER,
-                modifiers: MOD_SUPER,
-            },
-            0,
-        )
-        .ok()
-        .map(|(_, _, t)| t);
+
+    // Register scoped global WM hotkeys (Alt + key and Super + key).
+    let wm_keys = [KEY_ENTER, KEY_J, KEY_K, KEY_H, KEY_L, KEY_M, KEY_F, KEY_Q];
+    let mut hotkey_tokens = Vec::new();
+    for kc in wm_keys {
+        for mods in [MOD_ALT, MOD_SUPER] {
+            if let Ok((_, _, tok)) = bc.request_capability(
+                CapabilityScope::RegisterHotkey {
+                    keycode: kc,
+                    modifiers: mods,
+                },
+                0,
+            ) {
+                hotkey_tokens.push(tok);
+            }
+        }
+    }
 
     thread::sleep(Duration::from_millis(15));
     let (_, out_w, out_h) = cc.hello(session_token).expect("shell hello");
     let surf_cap_h = cc.activate_capability(bar_stratum.1).expect("activate bar cap");
     let lay_cap_h = cc.activate_capability(lay_tok).expect("activate layout cap");
-    if let Some(t) = hk_alt {
-        let _ = cc.activate_capability(t);
-    }
-    if let Some(t) = hk_super {
-        let _ = cc.activate_capability(t);
+    for tok in hotkey_tokens {
+        let _ = cc.activate_capability(tok);
     }
 
     let (bar_handle, _bar_sid) = cc
         .create_surface(surf_cap_h, bar_stratum.0)
         .expect("create status bar");
 
-    let tiler = MasterStackTiler::new(out_w, out_h);
+    let mut tiler = MasterStackTiler::new(out_w, out_h);
     let bar_h = tiler.bar_height.max(1);
     let mut last_applied: HashMap<u64, Rect> = HashMap::new();
-    let mut last_win_count: usize = usize::MAX;
+    let mut last_bar_label = String::new();
 
     while !terminate.load(Ordering::Acquire) {
-        // Poll scoped launcher hotkeys.
+        let mut layout_dirty = false;
         while let Ok(Some(deliv)) = cc.poll_input() {
-            if deliv.hotkey_cap_handle.is_some() {
-                if let InputEvent::Key {
-                    keycode: KEY_ENTER,
-                    pressed: true,
-                    ..
-                } = deliv.event
-                {
-                    launch_app_from_shell(&args);
+            if deliv.hotkey_cap_handle.is_none() {
+                continue;
+            }
+            if let InputEvent::Key {
+                keycode,
+                pressed: true,
+                ..
+            } = deliv.event
+            {
+                match keycode {
+                    KEY_ENTER => launch_terminal(&args),
+                    KEY_J => {
+                        if let Some(sid) = tiler.focus_next() {
+                            let _ = cc.focus_surface(lay_cap_h, sid);
+                            layout_dirty = true;
+                        }
+                    }
+                    KEY_K => {
+                        if let Some(sid) = tiler.focus_prev() {
+                            let _ = cc.focus_surface(lay_cap_h, sid);
+                            layout_dirty = true;
+                        }
+                    }
+                    KEY_H => {
+                        tiler.adjust_master_ratio(-5);
+                        layout_dirty = true;
+                    }
+                    KEY_L => {
+                        tiler.adjust_master_ratio(5);
+                        layout_dirty = true;
+                    }
+                    KEY_M => {
+                        tiler.promote_focused_to_master();
+                        layout_dirty = true;
+                    }
+                    KEY_F => {
+                        tiler.toggle_monocle();
+                        layout_dirty = true;
+                    }
+                    KEY_Q => {
+                        if let Some(sid) = tiler.focused {
+                            let _ = cc.close_surface(lay_cap_h, sid);
+                            last_applied.remove(&sid);
+                            layout_dirty = true;
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
 
         if let Ok(surfaces) = cc.list_surfaces(lay_cap_h) {
+            let prev_focused = tiler.focused;
+            tiler.sync_windows(&surfaces);
+            if tiler.focused != prev_focused {
+                if let Some(sid) = tiler.focused {
+                    let _ = cc.focus_surface(lay_cap_h, sid);
+                }
+            }
+
             let plan = tiler.compute_layout(&surfaces);
-            if plan.len() != last_win_count {
+            let mode = if tiler.monocle { "MONO" } else { "TILE" };
+            let bar_label = if out_w >= 1000 {
+                format!(
+                    "AETHER | W:{} | {} {}% | ALT+RET:TERM  J/K:FOC  H/L:SIZE  M:SWAP  F:FULL  Q:CLOSE",
+                    plan.len(),
+                    mode,
+                    tiler.master_ratio_pct
+                )
+            } else {
+                format!("AETHER W:{} {}", plan.len(), mode)
+            };
+
+            if bar_label != last_bar_label {
                 let shm = ShmMemfd::create((out_w as usize) * (bar_h as usize) * 4)?;
                 {
                     let mut map = shm.map_mut()?;
-                    let title = format!("AETHER W:{}", plan.len());
-                    render_status_bar(out_w, bar_h, &title, map.as_mut_slice());
+                    render_status_bar(out_w, bar_h, &bar_label, map.as_mut_slice());
                 }
                 let _ = cc.commit_surface(CommitParams {
                     surface_handle: bar_handle,
@@ -245,11 +309,11 @@ fn main() -> std::io::Result<()> {
                     acquire_fence: None,
                     release_fence: None,
                 });
-                last_win_count = plan.len();
+                last_bar_label = bar_label;
             }
 
             for (sid, rect) in plan {
-                if last_applied.get(&sid) != Some(&rect) {
+                if layout_dirty || last_applied.get(&sid) != Some(&rect) {
                     if let Ok((_, true, _)) = cc.set_layout(lay_cap_h, sid, rect, true) {
                         if let Ok((true, true, _)) = cc.set_layout(lay_cap_h, sid, rect, false) {
                             last_applied.insert(sid, rect);

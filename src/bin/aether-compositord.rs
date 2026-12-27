@@ -129,7 +129,13 @@ fn main() -> std::io::Result<()> {
     let frame_period = Duration::from_millis(args.tick_ms.max(1));
     let mut next_frame = Instant::now() + frame_period;
     let mut session_vt = aether_wire::active_vt();
-    let mut vt_suspended = false;
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum VtState {
+        Active,
+        Leaving { started: Instant },
+        Away,
+    }
+    let mut vt_state = VtState::Active;
 
     while !terminate.load(Ordering::Acquire) {
         {
@@ -138,7 +144,7 @@ fn main() -> std::io::Result<()> {
             epoll.sync_fds(&watched)?;
         }
         // Poll shorter timeout when clients have active zero-syscall shm rings.
-        let wait_ms = if vt_suspended {
+        let wait_ms = if vt_state != VtState::Active {
             50
         } else if compositor.has_registered_shm_rings() {
             1
@@ -150,20 +156,43 @@ fn main() -> std::io::Result<()> {
         };
         let _ = epoll.wait(wait_ms)?;
 
-        if vt_suspended {
+        if vt_state != VtState::Active {
             // Drain evdev while inactive so keystrokes on other VTs do not queue into Aether.
             let _ = evdev.poll_actions();
             let _ = compositor.poll_once()?;
-            if session_vt.is_some() && aether_wire::active_vt() == session_vt {
-                if let Some(ref mut sink) = kms_sink {
-                    if sink.resume_from_vt_switch().is_ok() {
-                        vt_suspended = false;
-                        compositor.mark_dirty();
-                        let _ = sink.present_argb8888(compositor.framebuffer());
+            let cur_vt = aether_wire::active_vt();
+            match vt_state {
+                VtState::Leaving { started } => {
+                    // Wait until kernel actually leaves session_vt before watching for return.
+                    if cur_vt.is_some() && cur_vt != session_vt {
+                        vt_state = VtState::Away;
+                    } else if started.elapsed() >= Duration::from_secs(1) {
+                        // Kernel did not switch away; restore KMS so display is not stuck.
+                        if let Some(ref mut sink) = kms_sink {
+                            let _ = sink.resume_from_vt_switch();
+                            compositor.mark_dirty();
+                            let _ = sink.present_argb8888(compositor.framebuffer());
+                        }
+                        evdev.reset_modifiers();
+                        vt_state = VtState::Active;
                     }
-                } else {
-                    vt_suspended = false;
                 }
+                VtState::Away => {
+                    if session_vt.is_some() && cur_vt == session_vt {
+                        if let Some(ref mut sink) = kms_sink {
+                            if sink.resume_from_vt_switch().is_ok() {
+                                evdev.reset_modifiers();
+                                vt_state = VtState::Active;
+                                compositor.mark_dirty();
+                                let _ = sink.present_argb8888(compositor.framebuffer());
+                            }
+                        } else {
+                            evdev.reset_modifiers();
+                            vt_state = VtState::Active;
+                        }
+                    }
+                }
+                VtState::Active => {}
             }
             next_frame = Instant::now() + frame_period;
             continue;
@@ -185,7 +214,9 @@ fn main() -> std::io::Result<()> {
                     }
                     match aether_wire::switch_vt(vt) {
                         Ok(()) => {
-                            vt_suspended = true;
+                            vt_state = VtState::Leaving {
+                                started: Instant::now(),
+                            };
                             break;
                         }
                         Err(e) => {
@@ -203,7 +234,7 @@ fn main() -> std::io::Result<()> {
                 }
             }
         }
-        if vt_suspended {
+        if vt_state != VtState::Active {
             continue;
         }
         let _ = compositor.poll_once()?;

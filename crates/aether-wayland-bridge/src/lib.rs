@@ -245,6 +245,8 @@ struct WlSurfaceState {
     mapped: bool,
     entered_output: bool,
     keyboard_entered: bool,
+    last_tile_size: Option<(u32, u32)>,
+    close_sent: bool,
     pending_buffer: Option<u32>,
     pending_damage: Option<Rect>,
     pending_frame_cb: Option<u32>,
@@ -484,7 +486,15 @@ impl WaylandClientSession {
         None
     }
 
-    fn send_toplevel_configure(&mut self, wl_sid: u32) {
+    fn output_scale(&self) -> u32 {
+        if self.output_width >= 2560 || self.output_height >= 1600 {
+            2
+        } else {
+            1
+        }
+    }
+
+    fn send_toplevel_configure(&mut self, wl_sid: u32, size_override: Option<(u32, u32)>) {
         let Some((xdg_id, top_id)) = self
             .surfaces
             .get(&wl_sid)
@@ -492,8 +502,15 @@ impl WaylandClientSession {
         else {
             return;
         };
-        let init_w = self.output_width.saturating_sub(16).min(800).max(320) as i32;
-        let init_h = self.output_height.saturating_sub(40).min(600).max(200) as i32;
+        let scale = self.output_scale();
+        let (init_w, init_h) = match size_override {
+            Some((pw, ph)) => ((pw / scale).max(64) as i32, (ph / scale).max(64) as i32),
+            None => {
+                let lw = (self.output_width / scale).saturating_sub(16).min(1200).max(320) as i32;
+                let lh = (self.output_height / scale).saturating_sub(40).min(800).max(200) as i32;
+                (lw, lh)
+            }
+        };
         let mut top_args = Vec::new();
         wl_put_i32(&mut top_args, init_w);
         wl_put_i32(&mut top_args, init_h);
@@ -509,6 +526,9 @@ impl WaylandClientSession {
 
         if let Some(s) = self.surfaces.get_mut(&wl_sid) {
             s.initial_configure_sent = true;
+            if let Some(sz) = size_override {
+                s.last_tile_size = Some(sz);
+            }
         }
     }
 
@@ -579,6 +599,38 @@ impl WaylandClientSession {
         for buf_id in to_release {
             if self.objects.contains_key(&buf_id) {
                 self.send_event(buf_id, 0, &[]); // wl_buffer::release
+            }
+        }
+
+        // Propagate compositor tiling resizes and WM close requests to mapped Wayland toplevels.
+        let toplevel_checks: Vec<(u32, Handle, Option<(u32, u32)>, Option<u32>, bool)> = self
+            .surfaces
+            .iter()
+            .filter_map(|(&wl_sid, s)| {
+                let h = s.aether_handle?;
+                s.xdg_toplevel_id.map(|tid| (wl_sid, h, s.last_tile_size, Some(tid), s.close_sent))
+            })
+            .collect();
+        for (wl_sid, handle, last_sz, top_id_opt, close_sent) in toplevel_checks {
+            match self.aether_cc.get_surface_layout(handle) {
+                Ok((Some(rect), _)) => {
+                    let cur = (rect.width, rect.height);
+                    if last_sz != Some(cur) && rect.width >= 32 && rect.height >= 32 {
+                        self.send_toplevel_configure(wl_sid, Some(cur));
+                    }
+                }
+                Err(aether_client::ClientError::Denied {
+                    code: aether_wire::ErrorCode::NotFound,
+                    ..
+                }) if !close_sent => {
+                    if let Some(tid) = top_id_opt {
+                        self.send_event(tid, 1, &[]); // xdg_toplevel::close
+                        if let Some(s) = self.surfaces.get_mut(&wl_sid) {
+                            s.close_sent = true;
+                        }
+                    }
+                }
+                _ => {}
             }
         }
 
@@ -787,7 +839,7 @@ impl WaylandClientSession {
                         self.send_event(new_id, 1, &m);
 
                         let mut sc = Vec::new();
-                        wl_put_i32(&mut sc, 1);
+                        wl_put_i32(&mut sc, self.output_scale() as i32);
                         self.send_event(new_id, 3, &sc);
                         let mut nm = Vec::new();
                         wl_put_str(&mut nm, "AETHER-1");
@@ -839,6 +891,8 @@ impl WaylandClientSession {
                             mapped: false,
                             entered_output: false,
                             keyboard_entered: false,
+                            last_tile_size: None,
+                            close_sent: false,
                             pending_buffer: None,
                             pending_damage: None,
                             pending_frame_cb: None,
@@ -1071,7 +1125,7 @@ impl WaylandClientSession {
                         s.xdg_toplevel_id = Some(top_id);
                     }
                     let _ = self.ensure_aether_surface(wl_surface_id);
-                    self.send_toplevel_configure(wl_surface_id);
+                    self.send_toplevel_configure(wl_surface_id, None);
                 }
             }
             // xdg_surface::ack_configure(serial)
@@ -1401,7 +1455,7 @@ impl WaylandClientSession {
                 )
             };
             if need_cfg {
-                self.send_toplevel_configure(wl_sid);
+                self.send_toplevel_configure(wl_sid, None);
             }
             if let Some(cb_id) = frame_cb {
                 let mut args = Vec::new();

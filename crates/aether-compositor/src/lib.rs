@@ -432,7 +432,13 @@ impl HeadlessCompositor {
             InputEvent::PointerButton { button, pressed } => {
                 if pressed {
                     if let Some((sid, _, _)) = self.hit_test(self.pointer_x, self.pointer_y) {
-                        self.focused_surface_id = Some(sid);
+                        let root = self.root_surface_id(sid);
+                        if self.focused_surface_id != Some(root) {
+                            self.focused_surface_id = Some(root);
+                            if self.config.cursor_visible {
+                                self.dirty = true;
+                            }
+                        }
                     }
                 }
                 if let Some(sid) = self.focused_surface_id {
@@ -555,6 +561,9 @@ impl HeadlessCompositor {
             let Some(s) = self.surfaces.get(&sid) else {
                 break;
             };
+            if let Some(r) = s.layout_override {
+                clip = intersect_rects(clip, r);
+            }
             if let Some(ref c) = s.committed {
                 if let Some(local_clip) = c.clip {
                     let (ox, oy) = self.effective_origin(sid);
@@ -1068,6 +1077,30 @@ impl HeadlessCompositor {
                 );
             }
 
+            if self.config.cursor_visible && surface.parent.is_none() && stratum == Stratum::Normal {
+                let ui_scale = if out_w >= 2560 || out_h >= 1600 { 2 } else { 1 };
+                let border_w = 2 * ui_scale;
+                let frame_rect = surface.layout_override.unwrap_or(Rect {
+                    x: dst_x,
+                    y: dst_y,
+                    width: latched.width,
+                    height: latched.height,
+                });
+                let border_color = if self.focused_surface_id == Some(sid) {
+                    0xFF38_BDF8
+                } else {
+                    0xFF33_4155
+                };
+                draw_outer_border(
+                    &mut self.framebuffer,
+                    out_w,
+                    out_h,
+                    frame_rect,
+                    border_w,
+                    border_color,
+                );
+            }
+
             if capture_active {
                 let redact =
                     latched.protection.capture_excluded || latched.protection.secure_heap;
@@ -1108,7 +1141,15 @@ impl HeadlessCompositor {
         }
 
         if self.config.cursor_visible {
-            draw_cursor(&mut self.framebuffer, out_w, out_h, self.pointer_x, self.pointer_y);
+            let ui_scale = if out_w >= 2560 || out_h >= 1600 { 2 } else { 1 };
+            draw_cursor(
+                &mut self.framebuffer,
+                out_w,
+                out_h,
+                self.pointer_x,
+                self.pointer_y,
+                ui_scale,
+            );
         }
 
         self.dirty = false;
@@ -2100,6 +2141,162 @@ impl HeadlessCompositor {
                 }
             }
 
+            CompositorMsg::FocusSurface {
+                cap_handle,
+                target_surface_id,
+            } => {
+                let scope = match self.validate_capability(conn_idx, cap_handle) {
+                    Ok(s) => s,
+                    Err((code, message)) => {
+                        return (CompositorMsg::Error { code, message }, Vec::new());
+                    }
+                };
+                if scope != CapabilityScope::LayoutControl {
+                    return (
+                        CompositorMsg::Error {
+                            code: ErrorCode::Unauthorized,
+                            message: "capability does not permit focus control".to_owned(),
+                        },
+                        Vec::new(),
+                    );
+                }
+                if self.exclusive_grab_surface().is_some() {
+                    return (
+                        CompositorMsg::Error {
+                            code: ErrorCode::Unauthorized,
+                            message: "focus control blocked while security stratum is active"
+                                .to_owned(),
+                        },
+                        Vec::new(),
+                    );
+                }
+                let Some(surface) = self.surfaces.get(&target_surface_id) else {
+                    return (
+                        CompositorMsg::Error {
+                            code: ErrorCode::NotFound,
+                            message: "target surface not found".to_owned(),
+                        },
+                        Vec::new(),
+                    );
+                };
+                if surface.stratum >= Stratum::SecurePrompt {
+                    return (
+                        CompositorMsg::Error {
+                            code: ErrorCode::Unauthorized,
+                            message: "cannot focus protected security stratum".to_owned(),
+                        },
+                        Vec::new(),
+                    );
+                }
+                let root = self.root_surface_id(target_surface_id);
+                if self.focused_surface_id != Some(root) {
+                    self.focused_surface_id = Some(root);
+                    self.dirty = true;
+                }
+                (CompositorMsg::Ok, Vec::new())
+            }
+
+            CompositorMsg::CloseSurface {
+                cap_handle,
+                target_surface_id,
+            } => {
+                let scope = match self.validate_capability(conn_idx, cap_handle) {
+                    Ok(s) => s,
+                    Err((code, message)) => {
+                        return (CompositorMsg::Error { code, message }, Vec::new());
+                    }
+                };
+                if scope != CapabilityScope::LayoutControl {
+                    return (
+                        CompositorMsg::Error {
+                            code: ErrorCode::Unauthorized,
+                            message: "capability does not permit closing surfaces".to_owned(),
+                        },
+                        Vec::new(),
+                    );
+                }
+                let Some(stratum) = self.surfaces.get(&target_surface_id).map(|s| s.stratum) else {
+                    return (
+                        CompositorMsg::Error {
+                            code: ErrorCode::NotFound,
+                            message: "target surface not found".to_owned(),
+                        },
+                        Vec::new(),
+                    );
+                };
+                if stratum >= Stratum::SecurePrompt {
+                    return (
+                        CompositorMsg::Error {
+                            code: ErrorCode::Unauthorized,
+                            message: "cannot close protected security stratum".to_owned(),
+                        },
+                        Vec::new(),
+                    );
+                }
+                self.surfaces.remove(&target_surface_id);
+                let mut removed = HashSet::from([target_surface_id]);
+                loop {
+                    let children: Vec<u64> = self
+                        .surfaces
+                        .values()
+                        .filter(|s| s.parent.is_some_and(|p| removed.contains(&p)))
+                        .map(|s| s.id)
+                        .collect();
+                    if children.is_empty() {
+                        break;
+                    }
+                    for cid in children {
+                        self.surfaces.remove(&cid);
+                        removed.insert(cid);
+                    }
+                }
+                if self.focused_surface_id.is_some_and(|f| removed.contains(&f)) {
+                    self.focused_surface_id = self
+                        .surfaces
+                        .values()
+                        .filter(|s| {
+                            s.parent.is_none()
+                                && s.stratum == Stratum::Normal
+                                && s.committed.is_some()
+                        })
+                        .map(|s| s.id)
+                        .max();
+                }
+                self.dirty = true;
+                (CompositorMsg::Ok, Vec::new())
+            }
+
+            CompositorMsg::GetSurfaceLayout { surface_handle } => {
+                let Some(&ClientObject::Surface { surface_id }) =
+                    self.conns[conn_idx].handles.get(surface_handle)
+                else {
+                    return (
+                        CompositorMsg::Error {
+                            code: ErrorCode::Unauthorized,
+                            message: "invalid surface handle".to_owned(),
+                        },
+                        Vec::new(),
+                    );
+                };
+                let Some(surface) = self.surfaces.get(&surface_id) else {
+                    return (
+                        CompositorMsg::Error {
+                            code: ErrorCode::NotFound,
+                            message: "surface closed".to_owned(),
+                        },
+                        Vec::new(),
+                    );
+                };
+                let focused = self.focused_surface_id == Some(self.root_surface_id(surface_id));
+                (
+                    CompositorMsg::SurfaceLayout {
+                        rect: surface.layout_override,
+                        focused,
+                    },
+                    Vec::new(),
+                )
+            }
+
             _ => (
                 CompositorMsg::Error {
                     code: ErrorCode::ProtocolError,
@@ -2390,8 +2587,47 @@ fn blend_src_over(src: u32, dst: u32) -> u32 {
     (0xFF << 24) | (r << 16) | (g << 8) | b
 }
 
-/// Draws a crisp 9x12 black-outlined white pointer cursor at `(px, py)`.
-fn draw_cursor(fb: &mut [u32], fb_w: u32, fb_h: u32, px: i32, py: i32) {
+/// Draws a crisp outer border around `rect` (inside tile gaps so surface pixels are unoccluded).
+fn draw_outer_border(
+    fb: &mut [u32],
+    fb_w: u32,
+    fb_h: u32,
+    rect: Rect,
+    thickness: u32,
+    color: u32,
+) {
+    let t = thickness as i32;
+    let top = Rect {
+        x: rect.x - t,
+        y: rect.y - t,
+        width: rect.width.saturating_add(thickness * 2),
+        height: thickness,
+    };
+    let bottom = Rect {
+        x: rect.x - t,
+        y: rect.y.saturating_add(rect.height as i32),
+        width: rect.width.saturating_add(thickness * 2),
+        height: thickness,
+    };
+    let left = Rect {
+        x: rect.x - t,
+        y: rect.y,
+        width: thickness,
+        height: rect.height,
+    };
+    let right = Rect {
+        x: rect.x.saturating_add(rect.width as i32),
+        y: rect.y,
+        width: thickness,
+        height: rect.height,
+    };
+    for r in [top, bottom, left, right] {
+        fill_rect(fb, fb_w, fb_h, r, color);
+    }
+}
+
+/// Draws a crisp black-outlined white pointer cursor at `(px, py)` scaled by `scale`.
+fn draw_cursor(fb: &mut [u32], fb_w: u32, fb_h: u32, px: i32, py: i32, scale: u32) {
     const SPRITE: [&[u8; 9]; 12] = [
         b"X........",
         b"XX.......",
@@ -2406,21 +2642,26 @@ fn draw_cursor(fb: &mut [u32], fb_w: u32, fb_h: u32, px: i32, py: i32) {
         b"XWX......",
         b"XX.......",
     ];
+    let s = scale.max(1) as i32;
     for (dy, row) in SPRITE.iter().enumerate() {
-        let y = py + dy as i32;
-        if y < 0 || y >= fb_h as i32 {
-            continue;
-        }
-        let off = (y as usize) * (fb_w as usize);
-        for (dx, &ch) in row.iter().enumerate() {
-            let x = px + dx as i32;
-            if x < 0 || x >= fb_w as i32 {
+        for sy in 0..s {
+            let y = py + (dy as i32) * s + sy;
+            if y < 0 || y >= fb_h as i32 {
                 continue;
             }
-            match ch {
-                b'X' => fb[off + x as usize] = 0xFF00_0000,
-                b'W' => fb[off + x as usize] = 0xFFFF_FFFF,
-                _ => {}
+            let off = (y as usize) * (fb_w as usize);
+            for (dx, &ch) in row.iter().enumerate() {
+                let color = match ch {
+                    b'X' => 0xFF00_0000,
+                    b'W' => 0xFFFF_FFFF,
+                    _ => continue,
+                };
+                for sx in 0..s {
+                    let x = px + (dx as i32) * s + sx;
+                    if x >= 0 && x < fb_w as i32 {
+                        fb[off + x as usize] = color;
+                    }
+                }
             }
         }
     }

@@ -836,3 +836,100 @@ fn wayland_bridge_emits_pointer_and_keyboard_enter_before_input_and_delete_id() 
     assert!(comp.wait().unwrap().success());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn wm_focus_layout_query_and_close_surface_protocol() {
+    let pid = std::process::id();
+    let dir = std::env::temp_dir().join(format!("aether-wm-ops-e2e-{pid}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let comp_sock = dir.join("compositor.sock");
+    let ctrl_sock = dir.join("control.sock");
+    let broker_sock = dir.join("broker.sock");
+    let trusted_sock = dir.join("trusted.sock");
+
+    let mut comp = Command::new(env!("CARGO_BIN_EXE_aether-compositord"))
+        .args([
+            "--compositor-socket",
+            comp_sock.to_str().unwrap(),
+            "--control-socket",
+            ctrl_sock.to_str().unwrap(),
+            "--width",
+            "640",
+            "--height",
+            "480",
+            "--tick-ms",
+            "5",
+        ])
+        .spawn()
+        .expect("spawn compositord");
+    wait_for_socket(&ctrl_sock, Duration::from_secs(2));
+    wait_for_socket(&comp_sock, Duration::from_secs(2));
+
+    let mut broker = Command::new(env!("CARGO_BIN_EXE_aether-brokerd"))
+        .args([
+            "--broker-socket",
+            broker_sock.to_str().unwrap(),
+            "--control-socket",
+            ctrl_sock.to_str().unwrap(),
+            "--trusted-socket",
+            trusted_sock.to_str().unwrap(),
+        ])
+        .spawn()
+        .expect("spawn brokerd");
+    wait_for_socket(&broker_sock, Duration::from_secs(2));
+    wait_for_socket(&trusted_sock, Duration::from_secs(2));
+
+    let mut bc = BrokerClient::connect(&broker_sock).unwrap();
+    let mut cc = CompositorClient::connect(&comp_sock).unwrap();
+    let (_, tok) = bc.authenticate().unwrap();
+    let (_, _, sc_tok) = bc
+        .request_capability(
+            CapabilityScope::CreateSurface {
+                max_stratum: Stratum::Normal,
+            },
+            0,
+        )
+        .unwrap();
+    let (_, _, lay_tok) = bc
+        .request_capability(CapabilityScope::LayoutControl, 0)
+        .unwrap();
+    thread::sleep(Duration::from_millis(20));
+    cc.hello(tok).unwrap();
+    let sc_h = cc.activate_capability(sc_tok).unwrap();
+    let lay_h = cc.activate_capability(lay_tok).unwrap();
+
+    let (sh1, sid1) = cc.create_surface(sc_h, Stratum::Normal).unwrap();
+    let (sh2, sid2) = cc.create_surface(sc_h, Stratum::Normal).unwrap();
+
+    let tile = Rect {
+        x: 10,
+        y: 30,
+        width: 300,
+        height: 400,
+    };
+    cc.set_layout(lay_h, sid1, tile, false).unwrap();
+    cc.focus_surface(lay_h, sid1).unwrap();
+
+    let (r1, f1) = cc.get_surface_layout(sh1).unwrap();
+    assert_eq!(r1, Some(tile));
+    assert!(f1);
+
+    cc.focus_surface(lay_h, sid2).unwrap();
+    assert!(!cc.get_surface_layout(sh1).unwrap().1);
+    assert!(cc.get_surface_layout(sh2).unwrap().1);
+
+    // Closing sid2 causes get_surface_layout(sh2) to return NotFound.
+    cc.close_surface(lay_h, sid2).unwrap();
+    assert!(cc.get_surface_layout(sh2).is_err());
+
+    drop(cc);
+    drop(bc);
+    for child in [&broker, &comp] {
+        send_sigterm(child.id()).unwrap();
+    }
+    assert!(broker.wait().unwrap().success());
+    assert!(comp.wait().unwrap().success());
+    let _ = std::fs::remove_dir_all(&dir);
+}

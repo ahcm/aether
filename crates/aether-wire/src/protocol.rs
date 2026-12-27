@@ -836,6 +836,21 @@ pub enum CompositorMsg {
         data: Vec<u8>,
     },
     NoClipboard,
+    FocusSurface {
+        cap_handle: Handle,
+        target_surface_id: u64,
+    },
+    CloseSurface {
+        cap_handle: Handle,
+        target_surface_id: u64,
+    },
+    GetSurfaceLayout {
+        surface_handle: Handle,
+    },
+    SurfaceLayout {
+        rect: Option<Rect>,
+        focused: bool,
+    },
     Error {
         code: ErrorCode,
         message: String,
@@ -1124,6 +1139,34 @@ impl CompositorMsg {
                 131u16
             }
             Self::NoClipboard => 132u16,
+            Self::FocusSurface {
+                cap_handle,
+                target_surface_id,
+            } => {
+                enc.put_u32(cap_handle.0);
+                enc.put_u64(*target_surface_id);
+                133u16
+            }
+            Self::CloseSurface {
+                cap_handle,
+                target_surface_id,
+            } => {
+                enc.put_u32(cap_handle.0);
+                enc.put_u64(*target_surface_id);
+                134u16
+            }
+            Self::GetSurfaceLayout { surface_handle } => {
+                enc.put_u32(surface_handle.0);
+                135u16
+            }
+            Self::SurfaceLayout { rect, focused } => {
+                enc.put_bool(rect.is_some());
+                if let Some(r) = rect {
+                    encode_rect(&mut enc, r);
+                }
+                enc.put_bool(*focused);
+                136u16
+            }
             Self::Error { code, message } => {
                 enc.put_u16(*code as u16);
                 enc.put_str(message)?;
@@ -1373,6 +1416,27 @@ impl CompositorMsg {
                 Self::ClipboardData { mime, data }
             }
             132 => Self::NoClipboard,
+            133 => Self::FocusSurface {
+                cap_handle: Handle(dec.get_u32()?),
+                target_surface_id: dec.get_u64()?,
+            },
+            134 => Self::CloseSurface {
+                cap_handle: Handle(dec.get_u32()?),
+                target_surface_id: dec.get_u64()?,
+            },
+            135 => Self::GetSurfaceLayout {
+                surface_handle: Handle(dec.get_u32()?),
+            },
+            136 => {
+                let has_rect = dec.get_bool()?;
+                let rect = if has_rect {
+                    Some(decode_rect(&mut dec)?)
+                } else {
+                    None
+                };
+                let focused = dec.get_bool()?;
+                Self::SurfaceLayout { rect, focused }
+            }
             other => {
                 return Err(WireError::InvalidDiscriminant(
                     "CompositorMsg",

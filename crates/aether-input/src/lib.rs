@@ -101,6 +101,8 @@ pub struct EvdevTranslator {
     touch_active: bool,
     mt_last_x: Option<i32>,
     mt_last_y: Option<i32>,
+    /// Tracks left/right modifier keys individually so releasing one side does not clear the other.
+    mod_keys: u8,
     modifiers: u16,
 }
 
@@ -118,8 +120,14 @@ impl EvdevTranslator {
             touch_active: false,
             mt_last_x: None,
             mt_last_y: None,
+            mod_keys: 0,
             modifiers: 0,
         }
+    }
+
+    pub fn reset_modifiers(&mut self) {
+        self.mod_keys = 0;
+        self.modifiers = 0;
     }
 
     pub fn pointer_pos(&self) -> (i32, i32) {
@@ -248,18 +256,36 @@ impl EvdevTranslator {
     }
 
     fn update_modifiers(&mut self, code: u16, pressed: bool) {
-        let bit = match code {
-            KEY_LEFTSHIFT | KEY_RIGHTSHIFT => MOD_SHIFT,
-            KEY_LEFTCTRL | KEY_RIGHTCTRL => MOD_CTRL,
-            KEY_LEFTALT | KEY_RIGHTALT => MOD_ALT,
-            KEY_LEFTMETA | KEY_RIGHTMETA => MOD_SUPER,
+        let key_bit: u8 = match code {
+            KEY_LEFTSHIFT => 1 << 0,
+            KEY_RIGHTSHIFT => 1 << 1,
+            KEY_LEFTCTRL => 1 << 2,
+            KEY_RIGHTCTRL => 1 << 3,
+            KEY_LEFTALT => 1 << 4,
+            KEY_RIGHTALT => 1 << 5,
+            KEY_LEFTMETA => 1 << 6,
+            KEY_RIGHTMETA => 1 << 7,
             _ => return,
         };
         if pressed {
-            self.modifiers |= bit;
+            self.mod_keys |= key_bit;
         } else {
-            self.modifiers &= !bit;
+            self.mod_keys &= !key_bit;
         }
+        let mut m = 0u16;
+        if (self.mod_keys & ((1 << 0) | (1 << 1))) != 0 {
+            m |= MOD_SHIFT;
+        }
+        if (self.mod_keys & ((1 << 2) | (1 << 3))) != 0 {
+            m |= MOD_CTRL;
+        }
+        if (self.mod_keys & ((1 << 4) | (1 << 5))) != 0 {
+            m |= MOD_ALT;
+        }
+        if (self.mod_keys & ((1 << 6) | (1 << 7))) != 0 {
+            m |= MOD_SUPER;
+        }
+        self.modifiers = m;
     }
 }
 
@@ -335,6 +361,10 @@ impl EvdevHub {
             out.push(m.as_fd());
         }
         out
+    }
+
+    pub fn reset_modifiers(&mut self) {
+        self.translator.reset_modifiers();
     }
 
     pub fn poll_actions(&mut self) -> Vec<InputAction> {
@@ -660,5 +690,45 @@ mod tests {
         let actions = tr.feed_bytes(&raw);
         assert_eq!(actions.len(), 3);
         assert_eq!(actions[2], InputAction::TerminateSession);
+    }
+
+    #[test]
+    fn evdev_tracks_left_and_right_modifiers_independently() {
+        let mut tr = EvdevTranslator::new(800, 600);
+        let mut out = Vec::new();
+        tr.feed_event(
+            RawEvdevEvent {
+                tv_sec: 1,
+                tv_usec: 0,
+                ev_type: EV_KEY,
+                code: KEY_LEFTCTRL,
+                value: 1,
+            },
+            &mut out,
+        );
+        tr.feed_event(
+            RawEvdevEvent {
+                tv_sec: 1,
+                tv_usec: 1,
+                ev_type: EV_KEY,
+                code: KEY_RIGHTCTRL,
+                value: 1,
+            },
+            &mut out,
+        );
+        // Releasing left Ctrl while right Ctrl stays held must preserve MOD_CTRL.
+        tr.feed_event(
+            RawEvdevEvent {
+                tv_sec: 1,
+                tv_usec: 2,
+                ev_type: EV_KEY,
+                code: KEY_LEFTCTRL,
+                value: 0,
+            },
+            &mut out,
+        );
+        assert_eq!(tr.modifiers(), MOD_CTRL);
+        tr.reset_modifiers();
+        assert_eq!(tr.modifiers(), 0);
     }
 }

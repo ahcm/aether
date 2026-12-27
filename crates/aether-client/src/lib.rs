@@ -682,6 +682,71 @@ impl CompositorClient {
             _ => Err(ClientError::UnexpectedReply("GetClipboard")),
         }
     }
+
+    pub fn focus_surface(
+        &mut self,
+        cap_handle: Handle,
+        target_surface_id: u64,
+    ) -> Result<(), ClientError> {
+        match self
+            .roundtrip(
+                &CompositorMsg::FocusSurface {
+                    cap_handle,
+                    target_surface_id,
+                },
+                &[],
+            )?
+            .0
+        {
+            CompositorMsg::Ok => Ok(()),
+            CompositorMsg::Error { code, message } => Err(ClientError::Denied {
+                code,
+                reason: message,
+            }),
+            _ => Err(ClientError::UnexpectedReply("FocusSurface")),
+        }
+    }
+
+    pub fn close_surface(
+        &mut self,
+        cap_handle: Handle,
+        target_surface_id: u64,
+    ) -> Result<(), ClientError> {
+        match self
+            .roundtrip(
+                &CompositorMsg::CloseSurface {
+                    cap_handle,
+                    target_surface_id,
+                },
+                &[],
+            )?
+            .0
+        {
+            CompositorMsg::Ok => Ok(()),
+            CompositorMsg::Error { code, message } => Err(ClientError::Denied {
+                code,
+                reason: message,
+            }),
+            _ => Err(ClientError::UnexpectedReply("CloseSurface")),
+        }
+    }
+
+    pub fn get_surface_layout(
+        &mut self,
+        surface_handle: Handle,
+    ) -> Result<(Option<Rect>, bool), ClientError> {
+        match self
+            .roundtrip(&CompositorMsg::GetSurfaceLayout { surface_handle }, &[])?
+            .0
+        {
+            CompositorMsg::SurfaceLayout { rect, focused } => Ok((rect, focused)),
+            CompositorMsg::Error { code, message } => Err(ClientError::Denied {
+                code,
+                reason: message,
+            }),
+            _ => Err(ClientError::UnexpectedReply("GetSurfaceLayout")),
+        }
+    }
 }
 
 /// Allocates a `ShmMemfd` filled with a solid ARGB8888 color.
