@@ -8,6 +8,7 @@ use aether_client::{BrokerClient, CommitParams, CompositorClient, solid_shm_buff
 use aether_compositor::{CompositorConfig, HeadlessCompositor};
 use aether_wire::{
     CapabilityScope, ColorMeta, ProtectionFlags, Rect, SeqPacketStream, Stratum, SyncFence,
+    Transform2D,
 };
 
 fn main() -> std::io::Result<()> {
@@ -59,6 +60,8 @@ fn main() -> std::io::Result<()> {
                 width: 32,
                 height: 32,
             },
+            clip: None,
+            transform: Transform2D::default(),
             color: ColorMeta::default(),
             protection: ProtectionFlags::default(),
             semantics: Vec::new(),

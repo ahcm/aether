@@ -77,6 +77,38 @@ pub struct Rect {
     pub height: u32,
 }
 
+/// Deterministic surface transform: 16.16 fixed-point scale + orthogonal rotation (0/90/180/270 deg).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Transform2D {
+    pub scale_x_fp16: u32,
+    pub scale_y_fp16: u32,
+    pub rotation_deg: u16,
+}
+
+impl Default for Transform2D {
+    fn default() -> Self {
+        Self {
+            scale_x_fp16: 65_536,
+            scale_y_fp16: 65_536,
+            rotation_deg: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputEvent {
+    PointerMove { x: i32, y: i32 },
+    PointerButton { button: u32, pressed: bool },
+    Key { keycode: u32, modifiers: u16, pressed: bool },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeliveredInput {
+    pub target_surface_id: u64,
+    pub event: InputEvent,
+    pub hotkey_cap_handle: Option<Handle>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ProtectionFlags {
     pub capture_excluded: bool,
@@ -162,6 +194,15 @@ fn encode_scope(enc: &mut Encoder, scope: &CapabilityScope) {
         CapabilityScope::CaptureOutput => enc.put_u8(3),
         CapabilityScope::LayoutControl => enc.put_u8(4),
         CapabilityScope::ReadSemantics => enc.put_u8(5),
+        CapabilityScope::RegisterHotkey { keycode, modifiers } => {
+            enc.put_u8(6);
+            enc.put_u32(*keycode);
+            enc.put_u16(*modifiers);
+        }
+        CapabilityScope::InjectInput { target_surface_id } => {
+            enc.put_u8(7);
+            enc.put_u64(*target_surface_id);
+        }
     }
 }
 
@@ -176,6 +217,13 @@ fn decode_scope(dec: &mut Decoder<'_>) -> Result<CapabilityScope, WireError> {
         3 => Ok(CapabilityScope::CaptureOutput),
         4 => Ok(CapabilityScope::LayoutControl),
         5 => Ok(CapabilityScope::ReadSemantics),
+        6 => Ok(CapabilityScope::RegisterHotkey {
+            keycode: dec.get_u32()?,
+            modifiers: dec.get_u16()?,
+        }),
+        7 => Ok(CapabilityScope::InjectInput {
+            target_surface_id: dec.get_u64()?,
+        }),
         other => Err(WireError::InvalidDiscriminant(
             "CapabilityScope",
             u32::from(other),
@@ -215,6 +263,76 @@ fn decode_rect(dec: &mut Decoder<'_>) -> Result<Rect, WireError> {
         width: dec.get_u32()?,
         height: dec.get_u32()?,
     })
+}
+
+fn encode_transform(enc: &mut Encoder, t: &Transform2D) {
+    enc.put_u32(t.scale_x_fp16);
+    enc.put_u32(t.scale_y_fp16);
+    enc.put_u16(t.rotation_deg);
+}
+
+fn decode_transform(dec: &mut Decoder<'_>) -> Result<Transform2D, WireError> {
+    let scale_x_fp16 = dec.get_u32()?;
+    let scale_y_fp16 = dec.get_u32()?;
+    let rotation_deg = dec.get_u16()?;
+    if !matches!(rotation_deg, 0 | 90 | 180 | 270) || scale_x_fp16 == 0 || scale_y_fp16 == 0 {
+        return Err(WireError::InvalidDiscriminant(
+            "Transform2D",
+            u32::from(rotation_deg),
+        ));
+    }
+    Ok(Transform2D {
+        scale_x_fp16,
+        scale_y_fp16,
+        rotation_deg,
+    })
+}
+
+fn encode_input_event(enc: &mut Encoder, ev: &InputEvent) {
+    match ev {
+        InputEvent::PointerMove { x, y } => {
+            enc.put_u8(1);
+            enc.put_i32(*x);
+            enc.put_i32(*y);
+        }
+        InputEvent::PointerButton { button, pressed } => {
+            enc.put_u8(2);
+            enc.put_u32(*button);
+            enc.put_bool(*pressed);
+        }
+        InputEvent::Key {
+            keycode,
+            modifiers,
+            pressed,
+        } => {
+            enc.put_u8(3);
+            enc.put_u32(*keycode);
+            enc.put_u16(*modifiers);
+            enc.put_bool(*pressed);
+        }
+    }
+}
+
+fn decode_input_event(dec: &mut Decoder<'_>) -> Result<InputEvent, WireError> {
+    match dec.get_u8()? {
+        1 => Ok(InputEvent::PointerMove {
+            x: dec.get_i32()?,
+            y: dec.get_i32()?,
+        }),
+        2 => Ok(InputEvent::PointerButton {
+            button: dec.get_u32()?,
+            pressed: dec.get_bool()?,
+        }),
+        3 => Ok(InputEvent::Key {
+            keycode: dec.get_u32()?,
+            modifiers: dec.get_u16()?,
+            pressed: dec.get_bool()?,
+        }),
+        other => Err(WireError::InvalidDiscriminant(
+            "InputEvent",
+            u32::from(other),
+        )),
+    }
 }
 
 fn encode_semantic(enc: &mut Encoder, node: &SemanticNode) -> Result<(), WireError> {
@@ -584,6 +702,12 @@ pub enum CompositorMsg {
         cap_handle: Handle,
         stratum: Stratum,
     },
+    CreateSubsurface {
+        cap_handle: Handle,
+        parent_surface_handle: Handle,
+        z_index: i32,
+        sync_with_parent: bool,
+    },
     SurfaceCreated {
         surface_handle: Handle,
         surface_id: u64,
@@ -600,6 +724,8 @@ pub enum CompositorMsg {
         pos_x: i32,
         pos_y: i32,
         damage: Rect,
+        clip: Option<Rect>,
+        transform: Transform2D,
         color: ColorMeta,
         protection: ProtectionFlags,
         semantics: Vec<SemanticNode>,
@@ -648,6 +774,15 @@ pub enum CompositorMsg {
         dropped: bool,
     },
     NoFeedback,
+    PollInput,
+    InputEventMsg {
+        delivered: DeliveredInput,
+    },
+    NoInput,
+    InjectInput {
+        cap_handle: Handle,
+        event: InputEvent,
+    },
     Error {
         code: ErrorCode,
         message: String,
@@ -713,6 +848,18 @@ impl CompositorMsg {
                 enc.put_u8(*stratum as u8);
                 104u16
             }
+            Self::CreateSubsurface {
+                cap_handle,
+                parent_surface_handle,
+                z_index,
+                sync_with_parent,
+            } => {
+                enc.put_u32(cap_handle.0);
+                enc.put_u32(parent_surface_handle.0);
+                enc.put_i32(*z_index);
+                enc.put_bool(*sync_with_parent);
+                122u16
+            }
             Self::SurfaceCreated {
                 surface_handle,
                 surface_id,
@@ -734,6 +881,8 @@ impl CompositorMsg {
                 pos_x,
                 pos_y,
                 damage,
+                clip,
+                transform,
                 color,
                 protection,
                 semantics,
@@ -751,6 +900,11 @@ impl CompositorMsg {
                 enc.put_i32(*pos_x);
                 enc.put_i32(*pos_y);
                 encode_rect(&mut enc, damage);
+                enc.put_bool(clip.is_some());
+                if let Some(c) = clip {
+                    encode_rect(&mut enc, c);
+                }
+                encode_transform(&mut enc, transform);
                 enc.put_u8(color.color_space as u8);
                 enc.put_u32(color.max_luminance_nits);
                 enc.put_u32(color.sdr_white_nits);
@@ -842,6 +996,22 @@ impl CompositorMsg {
                 118u16
             }
             Self::NoFeedback => 119u16,
+            Self::PollInput => 123u16,
+            Self::InputEventMsg { delivered } => {
+                enc.put_u64(delivered.target_surface_id);
+                encode_input_event(&mut enc, &delivered.event);
+                enc.put_bool(delivered.hotkey_cap_handle.is_some());
+                if let Some(h) = delivered.hotkey_cap_handle {
+                    enc.put_u32(h.0);
+                }
+                124u16
+            }
+            Self::NoInput => 125u16,
+            Self::InjectInput { cap_handle, event } => {
+                enc.put_u32(cap_handle.0);
+                encode_input_event(&mut enc, event);
+                126u16
+            }
             Self::Error { code, message } => {
                 enc.put_u16(*code as u16);
                 enc.put_str(message)?;
@@ -889,6 +1059,13 @@ impl CompositorMsg {
                 let pos_x = dec.get_i32()?;
                 let pos_y = dec.get_i32()?;
                 let damage = decode_rect(&mut dec)?;
+                let has_clip = dec.get_bool()?;
+                let clip = if has_clip {
+                    Some(decode_rect(&mut dec)?)
+                } else {
+                    None
+                };
+                let transform = decode_transform(&mut dec)?;
                 let color = ColorMeta {
                     color_space: ColorSpace::from_u8(dec.get_u8()?)?,
                     max_luminance_nits: dec.get_u32()?,
@@ -917,6 +1094,8 @@ impl CompositorMsg {
                     pos_x,
                     pos_y,
                     damage,
+                    clip,
+                    transform,
                     color,
                     protection,
                     semantics,
@@ -984,6 +1163,35 @@ impl CompositorMsg {
                 req_capacity: dec.get_u32()?,
                 rep_capacity: dec.get_u32()?,
             },
+            122 => Self::CreateSubsurface {
+                cap_handle: Handle(dec.get_u32()?),
+                parent_surface_handle: Handle(dec.get_u32()?),
+                z_index: dec.get_i32()?,
+                sync_with_parent: dec.get_bool()?,
+            },
+            123 => Self::PollInput,
+            124 => {
+                let target_surface_id = dec.get_u64()?;
+                let event = decode_input_event(&mut dec)?;
+                let has_hk = dec.get_bool()?;
+                let hotkey_cap_handle = if has_hk {
+                    Some(Handle(dec.get_u32()?))
+                } else {
+                    None
+                };
+                Self::InputEventMsg {
+                    delivered: DeliveredInput {
+                        target_surface_id,
+                        event,
+                        hotkey_cap_handle,
+                    },
+                }
+            }
+            125 => Self::NoInput,
+            126 => Self::InjectInput {
+                cap_handle: Handle(dec.get_u32()?),
+                event: decode_input_event(&mut dec)?,
+            },
             other => {
                 return Err(WireError::InvalidDiscriminant(
                     "CompositorMsg",
@@ -1021,6 +1229,8 @@ mod tests {
                 width: 64,
                 height: 64,
             },
+            clip: None,
+            transform: Transform2D::default(),
             color: ColorMeta::default(),
             protection: ProtectionFlags {
                 capture_excluded: true,

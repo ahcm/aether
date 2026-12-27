@@ -5,9 +5,120 @@
 use std::os::fd::AsFd;
 use std::time::Instant;
 
+use aether_broker::{PolicyBroker, PolicyConfig};
+use aether_client::{BrokerClient, CommitParams, CompositorClient, solid_shm_buffer};
+use aether_compositor::{CompositorConfig, HeadlessCompositor};
 use aether_wire::{
-    CompositorMsg, Handle, Rect, SeqPacketStream, ShmRingConsumer, ShmRingProducer,
+    CapabilityScope, ColorMeta, CompositorMsg, Handle, InputEvent, ProtectionFlags, Rect,
+    SeqPacketStream, ShmRingConsumer, ShmRingProducer, Stratum, Transform2D,
 };
+
+fn bench_compositor_frame_and_input(frames: usize) {
+    let (b_ctl, c_ctl) = SeqPacketStream::pair().unwrap();
+    let mut broker = PolicyBroker::new(None, Some(b_ctl), PolicyConfig::default()).unwrap();
+    let mut comp =
+        HeadlessCompositor::new(CompositorConfig::headless(640, 480), None, Some(c_ctl)).unwrap();
+    let (bc_fd, bs_fd) = SeqPacketStream::pair().unwrap();
+    let (cc_fd, cs_fd) = SeqPacketStream::pair().unwrap();
+    broker.add_client_stream(bs_fd).unwrap();
+    comp.add_client_stream(cs_fd).unwrap();
+
+    let h = std::thread::spawn(move || {
+        let mut bc = BrokerClient::from_stream(bc_fd);
+        let mut cc = CompositorClient::from_stream(cc_fd);
+        let (_, tok) = bc.authenticate().unwrap();
+        let (_, _, cap) = bc
+            .request_capability(
+                CapabilityScope::CreateSurface {
+                    max_stratum: Stratum::Normal,
+                },
+                0,
+            )
+            .unwrap();
+        cc.hello(tok).unwrap();
+        let cap_h = cc.activate_capability(cap).unwrap();
+        let (parent, _) = cc.create_surface(cap_h, Stratum::Normal).unwrap();
+        let (child, _) = cc.create_subsurface(cap_h, parent, 1, true).unwrap();
+        let pbuf = solid_shm_buffer(320, 240, 0xFF30_4050).unwrap();
+        let cbuf = solid_shm_buffer(160, 120, 0xCC90_A0B0).unwrap();
+        cc.commit_surface(CommitParams {
+            surface_handle: parent,
+            width: 320,
+            height: 240,
+            stride: 320 * 4,
+            pos_x: 40,
+            pos_y: 40,
+            damage: Rect {
+                x: 0,
+                y: 0,
+                width: 320,
+                height: 240,
+            },
+            clip: None,
+            transform: Transform2D::default(),
+            color: ColorMeta::default(),
+            protection: ProtectionFlags::default(),
+            semantics: Vec::new(),
+            buffer: Some(&pbuf),
+            acquire_fence: None,
+            release_fence: None,
+        })
+        .unwrap();
+        cc.commit_surface(CommitParams {
+            surface_handle: child,
+            width: 160,
+            height: 120,
+            stride: 160 * 4,
+            pos_x: 16,
+            pos_y: 16,
+            damage: Rect {
+                x: 0,
+                y: 0,
+                width: 160,
+                height: 120,
+            },
+            clip: None,
+            transform: Transform2D {
+                scale_x_fp16: 65_536,
+                scale_y_fp16: 65_536,
+                rotation_deg: 0,
+            },
+            color: ColorMeta::default(),
+            protection: ProtectionFlags::default(),
+            semantics: Vec::new(),
+            buffer: Some(&cbuf),
+            acquire_fence: None,
+            release_fence: None,
+        })
+        .unwrap();
+        cc
+    });
+    while !h.is_finished() {
+        let _ = broker.poll_once();
+        let _ = comp.poll_once();
+    }
+    let _cc = h.join().unwrap();
+
+    let t0 = Instant::now();
+    for _ in 0..frames {
+        let _ = comp.step_frame();
+    }
+    let frame_us = t0.elapsed().as_micros() as f64 / frames as f64;
+
+    let input_iters = 50_000usize;
+    let t1 = Instant::now();
+    for i in 0..input_iters {
+        comp.inject_hardware_input(InputEvent::PointerMove {
+            x: 60 + (i as i32 % 100),
+            y: 60 + (i as i32 % 100),
+        });
+    }
+    let input_ns = t1.elapsed().as_nanos() as f64 / input_iters as f64;
+    println!(
+        "[bench] headless_640x480_subsurface ({frames} frames): {frame_us:.1} us/frame ({:.0} fps) | input_route={input_ns:.1} ns/ev",
+        1e6 / frame_us
+    );
+}
 
 fn bench_shm_ring_vs_seqpacket(iters: usize) {
     let msg = CompositorMsg::SetLayout {
@@ -61,4 +172,5 @@ fn bench_shm_ring_vs_seqpacket(iters: usize) {
 
 fn main() {
     bench_shm_ring_vs_seqpacket(50_000);
+    bench_compositor_frame_and_input(500);
 }

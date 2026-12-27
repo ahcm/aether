@@ -7,10 +7,10 @@ use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::Path;
 
 use aether_wire::{
-    BrokerMsg, CapabilityId, CapabilityScope, ColorMeta, CompositorMsg, ErrorCode,
-    FRAME_HEADER_LEN, Handle, IdentityId, MAX_PAYLOAD_BYTES, ProtectionFlags, Rect, RingError,
-    SemanticNode, SeqPacketStream, ShmMemfd, ShmRingConsumer, ShmRingProducer, Stratum, SyncFence,
-    Token,
+    BrokerMsg, CapabilityId, CapabilityScope, ColorMeta, CompositorMsg, DeliveredInput, ErrorCode,
+    FRAME_HEADER_LEN, Handle, IdentityId, InputEvent, MAX_PAYLOAD_BYTES, ProtectionFlags, Rect,
+    RingError, SemanticNode, SeqPacketStream, ShmMemfd, ShmRingConsumer, ShmRingProducer, Stratum,
+    SyncFence, Token, Transform2D,
 };
 
 #[derive(Debug)]
@@ -173,6 +173,8 @@ pub struct CommitParams<'a> {
     pub pos_x: i32,
     pub pos_y: i32,
     pub damage: Rect,
+    pub clip: Option<Rect>,
+    pub transform: Transform2D,
     pub color: ColorMeta,
     pub protection: ProtectionFlags,
     pub semantics: Vec<SemanticNode>,
@@ -362,6 +364,37 @@ impl CompositorClient {
         }
     }
 
+    pub fn create_subsurface(
+        &mut self,
+        cap_handle: Handle,
+        parent_surface_handle: Handle,
+        z_index: i32,
+        sync_with_parent: bool,
+    ) -> Result<(Handle, u64), ClientError> {
+        match self
+            .roundtrip(
+                &CompositorMsg::CreateSubsurface {
+                    cap_handle,
+                    parent_surface_handle,
+                    z_index,
+                    sync_with_parent,
+                },
+                &[],
+            )?
+            .0
+        {
+            CompositorMsg::SurfaceCreated {
+                surface_handle,
+                surface_id,
+            } => Ok((surface_handle, surface_id)),
+            CompositorMsg::Error { code, message } => Err(ClientError::Denied {
+                code,
+                reason: message,
+            }),
+            _ => Err(ClientError::UnexpectedReply("CreateSubsurface")),
+        }
+    }
+
     pub fn commit_surface(&mut self, params: CommitParams<'_>) -> Result<u64, ClientError> {
         let mut fds = Vec::new();
         if let Some(b) = params.buffer {
@@ -381,6 +414,8 @@ impl CompositorClient {
             pos_x: params.pos_x,
             pos_y: params.pos_y,
             damage: params.damage,
+            clip: params.clip,
+            transform: params.transform,
             color: params.color,
             protection: params.protection,
             semantics: params.semantics,
@@ -499,6 +534,36 @@ impl CompositorClient {
                 reason: message,
             }),
             _ => Err(ClientError::UnexpectedReply("PollFeedback")),
+        }
+    }
+
+    pub fn poll_input(&mut self) -> Result<Option<DeliveredInput>, ClientError> {
+        match self.roundtrip(&CompositorMsg::PollInput, &[])?.0 {
+            CompositorMsg::InputEventMsg { delivered } => Ok(Some(delivered)),
+            CompositorMsg::NoInput => Ok(None),
+            CompositorMsg::Error { code, message } => Err(ClientError::Denied {
+                code,
+                reason: message,
+            }),
+            _ => Err(ClientError::UnexpectedReply("PollInput")),
+        }
+    }
+
+    pub fn inject_input(
+        &mut self,
+        cap_handle: Handle,
+        event: InputEvent,
+    ) -> Result<(), ClientError> {
+        match self
+            .roundtrip(&CompositorMsg::InjectInput { cap_handle, event }, &[])?
+            .0
+        {
+            CompositorMsg::Ok => Ok(()),
+            CompositorMsg::Error { code, message } => Err(ClientError::Denied {
+                code,
+                reason: message,
+            }),
+            _ => Err(ClientError::UnexpectedReply("InjectInput")),
         }
     }
 }

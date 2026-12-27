@@ -17,9 +17,10 @@ use std::path::Path;
 
 use aether_wire::{
     CapabilityGrant, CapabilityId, CapabilityScope, ClientQuotas, ColorMeta, CompositorMsg,
-    ControlMsg, ErrorCode, FRAME_HEADER_LEN, Handle, HandleTable, IdentityId, MAX_PAYLOAD_BYTES,
-    ProtectionFlags, Rect, RingError, SemanticNode, SeqPacketListener, SeqPacketStream, ShmMemfd,
-    ShmRingConsumer, ShmRingProducer, Stratum, SyncFence, Token,
+    ControlMsg, DeliveredInput, ErrorCode, FRAME_HEADER_LEN, Handle, HandleTable, IdentityId,
+    InputEvent, MAX_PAYLOAD_BYTES, ProtectionFlags, Rect, RingError, SemanticNode,
+    SeqPacketListener, SeqPacketStream, ShmMemfd, ShmRingConsumer, ShmRingProducer, Stratum,
+    SyncFence, Token, Transform2D,
 };
 
 pub const DEFAULT_CLEAR_COLOR: u32 = 0xFF10_1418;
@@ -79,6 +80,9 @@ struct ClientConn {
     surface_count: u32,
     req_ring: Option<ShmRingConsumer>,
     rep_ring: Option<ShmRingProducer>,
+    /// Activated hotkey capabilities owned by this connection: (cap_id, handle, keycode, modifiers).
+    hotkeys: Vec<(CapabilityId, Handle, u32, u16)>,
+    input_queue: VecDeque<DeliveredInput>,
 }
 
 struct PendingCommit {
@@ -89,6 +93,8 @@ struct PendingCommit {
     stride: u32,
     pos_x: i32,
     pos_y: i32,
+    clip: Option<Rect>,
+    transform: Transform2D,
     color: ColorMeta,
     protection: ProtectionFlags,
     semantics: Vec<SemanticNode>,
@@ -103,6 +109,8 @@ struct LatchedSurface {
     height: u32,
     pos_x: i32,
     pos_y: i32,
+    clip: Option<Rect>,
+    transform: Transform2D,
     color: ColorMeta,
     protection: ProtectionFlags,
     semantics: Vec<SemanticNode>,
@@ -122,6 +130,9 @@ struct SurfaceState {
     id: u64,
     owner: IdentityId,
     stratum: Stratum,
+    parent: Option<u64>,
+    z_index: i32,
+    sync_with_parent: bool,
     layout_override: Option<Rect>,
     pending: VecDeque<PendingCommit>,
     committed: Option<LatchedSurface>,
@@ -158,6 +169,9 @@ pub struct HeadlessCompositor {
     capture_framebuffer: Vec<u32>,
     capture_output_redacted: bool,
     capture_indicator_active: bool,
+    focused_surface_id: Option<u64>,
+    pointer_x: i32,
+    pointer_y: i32,
 }
 
 impl HeadlessCompositor {
@@ -193,6 +207,9 @@ impl HeadlessCompositor {
             capture_framebuffer: vec![clear; pixel_count],
             capture_output_redacted: false,
             capture_indicator_active: false,
+            focused_surface_id: None,
+            pointer_x: 0,
+            pointer_y: 0,
         })
     }
 
@@ -220,6 +237,8 @@ impl HeadlessCompositor {
             surface_count: 0,
             req_ring: None,
             rep_ring: None,
+            hotkeys: Vec::new(),
+            input_queue: VecDeque::new(),
         });
         Ok(())
     }
@@ -256,6 +275,257 @@ impl HeadlessCompositor {
             .and_then(|s| s.committed.as_ref().map(|c| c.commit_seq))
     }
 
+    pub fn focused_surface(&self) -> Option<u64> {
+        self.focused_surface_id
+    }
+
+    /// Returns the active exclusive-input-grab surface (`SessionLock` takes precedence over `SecurePrompt`).
+    fn exclusive_grab_surface(&self) -> Option<u64> {
+        let mut best: Option<(Stratum, u64)> = None;
+        for s in self.surfaces.values() {
+            if s.committed.is_some()
+                && (s.stratum == Stratum::SecurePrompt || s.stratum == Stratum::SessionLock)
+            {
+                let key = (s.stratum, s.id);
+                if best.is_none_or(|b| key > b) {
+                    best = Some(key);
+                }
+            }
+        }
+        best.map(|(_, id)| id)
+    }
+
+    /// Routes hardware `evdev`/HID input enforcing `SessionLock`/`SecurePrompt` exclusive grabs,
+    /// hit-tested focus transitions, and scoped hotkey leases.
+    pub fn inject_hardware_input(&mut self, event: InputEvent) {
+        if let InputEvent::PointerMove { x, y } = event {
+            self.pointer_x = x;
+            self.pointer_y = y;
+        }
+
+        // Exclusive grab invariant: SessionLock / SecurePrompt capture all hardware input;
+        // lower strata and global hotkeys cannot intercept keystrokes or pointer events.
+        if let Some(grab_sid) = self.exclusive_grab_surface() {
+            self.focused_surface_id = Some(grab_sid);
+            let local_event = match event {
+                InputEvent::PointerMove { x, y } => {
+                    let (sx, sy) = self.effective_origin(grab_sid);
+                    InputEvent::PointerMove {
+                        x: x - sx,
+                        y: y - sy,
+                    }
+                }
+                other => other,
+            };
+            self.deliver_input_to_surface(grab_sid, local_event);
+            return;
+        }
+
+        match event {
+            InputEvent::PointerMove { x, y } => {
+                if let Some((sid, sx, sy)) = self.hit_test(x, y) {
+                    self.deliver_input_to_surface(
+                        sid,
+                        InputEvent::PointerMove {
+                            x: x - sx,
+                            y: y - sy,
+                        },
+                    );
+                }
+            }
+            InputEvent::PointerButton { button, pressed } => {
+                if pressed {
+                    if let Some((sid, _, _)) = self.hit_test(self.pointer_x, self.pointer_y) {
+                        self.focused_surface_id = Some(sid);
+                    }
+                }
+                if let Some(sid) = self.focused_surface_id {
+                    self.deliver_input_to_surface(sid, InputEvent::PointerButton { button, pressed });
+                }
+            }
+            InputEvent::Key {
+                keycode,
+                modifiers,
+                pressed,
+            } => {
+                // Check active, non-revoked, non-expired scoped hotkey leases first.
+                let mut delivered_hotkey = false;
+                for conn in &mut self.conns {
+                    let mut matched: Option<Handle> = None;
+                    conn.hotkeys.retain(|(cap_id, handle, kc, mods)| {
+                        let active = self.grants.get(cap_id).is_some_and(|g| {
+                            g.expires_at_frame == 0 || self.frame_seq < g.expires_at_frame
+                        }) && !self.revoked_caps.contains(cap_id)
+                            && !self.expired_caps.contains(cap_id);
+                        if !active {
+                            return false;
+                        }
+                        if *kc == keycode && *mods == modifiers && matched.is_none() {
+                            matched = Some(*handle);
+                        }
+                        true
+                    });
+                    if let Some(h) = matched {
+                        if conn.input_queue.len() < 256 {
+                            conn.input_queue.push_back(DeliveredInput {
+                                target_surface_id: 0,
+                                event: InputEvent::Key {
+                                    keycode,
+                                    modifiers,
+                                    pressed,
+                                },
+                                hotkey_cap_handle: Some(h),
+                            });
+                        }
+                        delivered_hotkey = true;
+                        break;
+                    }
+                }
+                if !delivered_hotkey {
+                    if let Some(sid) = self.focused_surface_id {
+                        self.deliver_input_to_surface(
+                            sid,
+                            InputEvent::Key {
+                                keycode,
+                                modifiers,
+                                pressed,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn deliver_input_to_surface(&mut self, surface_id: u64, event: InputEvent) {
+        let Some(owner) = self.surfaces.get(&surface_id).map(|s| s.owner) else {
+            return;
+        };
+        if let Some(conn) = self.conns.iter_mut().find(|c| c.identity == Some(owner)) {
+            if conn.input_queue.len() < 256 {
+                conn.input_queue.push_back(DeliveredInput {
+                    target_surface_id: surface_id,
+                    event,
+                    hotkey_cap_handle: None,
+                });
+            }
+        }
+    }
+
+    fn effective_origin(&self, mut surface_id: u64) -> (i32, i32) {
+        let mut ox = 0i32;
+        let mut oy = 0i32;
+        for _ in 0..16 {
+            let Some(s) = self.surfaces.get(&surface_id) else {
+                break;
+            };
+            let (x, y) = if let Some(r) = s.layout_override {
+                (r.x, r.y)
+            } else if let Some(ref c) = s.committed {
+                (c.pos_x, c.pos_y)
+            } else {
+                (0, 0)
+            };
+            ox = ox.saturating_add(x);
+            oy = oy.saturating_add(y);
+            match s.parent {
+                Some(p) => surface_id = p,
+                None => break,
+            }
+        }
+        (ox, oy)
+    }
+
+    fn root_surface_id(&self, mut surface_id: u64) -> u64 {
+        for _ in 0..16 {
+            match self.surfaces.get(&surface_id).and_then(|s| s.parent) {
+                Some(p) => surface_id = p,
+                None => break,
+            }
+        }
+        surface_id
+    }
+
+    fn effective_clip(&self, surface_id: u64) -> Rect {
+        let mut clip = Rect {
+            x: 0,
+            y: 0,
+            width: self.config.width,
+            height: self.config.height,
+        };
+        let mut cur = Some(surface_id);
+        for _ in 0..16 {
+            let Some(sid) = cur else { break };
+            let Some(s) = self.surfaces.get(&sid) else {
+                break;
+            };
+            if let Some(ref c) = s.committed {
+                if let Some(local_clip) = c.clip {
+                    let (ox, oy) = self.effective_origin(sid);
+                    let world_clip = Rect {
+                        x: ox.saturating_add(local_clip.x),
+                        y: oy.saturating_add(local_clip.y),
+                        width: local_clip.width,
+                        height: local_clip.height,
+                    };
+                    clip = intersect_rects(clip, world_clip);
+                }
+            }
+            cur = s.parent;
+        }
+        clip
+    }
+
+    fn sorted_render_order(&self) -> Vec<(Stratum, u64)> {
+        let mut order: Vec<(Stratum, u64, i32, u64)> = self
+            .surfaces
+            .values()
+            .filter(|s| s.committed.is_some())
+            .map(|s| {
+                let root = self.root_surface_id(s.id);
+                let rel_z = if s.parent.is_none() {
+                    0
+                } else if s.z_index < 0 {
+                    s.z_index
+                } else {
+                    s.z_index.saturating_add(1)
+                };
+                (s.stratum, root, rel_z, s.id)
+            })
+            .collect();
+        order.sort_unstable();
+        order.into_iter().map(|(st, _, _, sid)| (st, sid)).collect()
+    }
+
+    fn hit_test(&self, x: i32, y: i32) -> Option<(u64, i32, i32)> {
+        let order = self.sorted_render_order();
+        for (_, sid) in order.into_iter().rev() {
+            let s = &self.surfaces[&sid];
+            let Some(ref latched) = s.committed else {
+                continue;
+            };
+            let (ox, oy) = self.effective_origin(sid);
+            let (dw, dh) = transformed_dims(latched.width, latched.height, latched.transform);
+            let bounds = intersect_rects(
+                Rect {
+                    x: ox,
+                    y: oy,
+                    width: dw,
+                    height: dh,
+                },
+                self.effective_clip(sid),
+            );
+            if x >= bounds.x
+                && y >= bounds.y
+                && x < bounds.x.saturating_add(bounds.width as i32)
+                && y < bounds.y.saturating_add(bounds.height as i32)
+            {
+                return Some((sid, ox, oy));
+            }
+        }
+        None
+    }
+
     /// Drains Broker control-plane updates first (preserving causal order before
     /// client activations), then accepts and processes non-blocking client messages.
     pub fn poll_once(&mut self) -> io::Result<usize> {
@@ -273,6 +543,8 @@ impl HeadlessCompositor {
                             surface_count: 0,
                             req_ring: None,
                             rep_ring: None,
+                            hotkeys: Vec::new(),
+                            input_queue: VecDeque::new(),
                         });
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
@@ -500,66 +772,64 @@ impl HeadlessCompositor {
             self.expired_caps.insert(id);
         }
 
-        // 2. Latch ready commits and enforce hung-fence deadline recovery.
+        // 2. Latch ready commits with synchronized subsurface coupling and hung-fence recovery.
         let mut latched_commits = 0usize;
         let mut dropped_hung_commits = 0usize;
         let max_wait = self.config.max_fence_wait_frames;
+        let mut latched_parents: HashSet<u64> = HashSet::new();
 
-        for surface in self.surfaces.values_mut() {
-            while let Some(front) = surface.pending.front() {
-                let ready = match &front.acquire_fence {
-                    None => true,
-                    Some(f) => f.is_signaled().unwrap_or(false),
-                };
-                if ready {
-                    let commit = surface.pending.pop_front().unwrap();
-                    let pixels = if let Some(ref shm) = commit.buffer {
-                        read_argb_pixels(shm, commit.width, commit.height, commit.stride)
-                    } else if let Some(ref prev) = surface.committed {
-                        prev.pixels.clone()
-                    } else {
-                        vec![0u32; (commit.width as usize) * (commit.height as usize)]
-                    };
-                    surface.committed = Some(LatchedSurface {
-                        commit_seq: commit.commit_seq,
-                        width: commit.width,
-                        height: commit.height,
-                        pos_x: commit.pos_x,
-                        pos_y: commit.pos_y,
-                        color: commit.color,
-                        protection: commit.protection,
-                        semantics: commit.semantics,
-                        pixels,
-                    });
-                    if let Some(ref rel) = commit.release_fence {
-                        let _ = rel.signal();
-                    }
-                    surface.feedback.push_back(FeedbackEntry {
-                        frame_seq,
-                        timestamp_ns,
-                        commit_seq: commit.commit_seq,
-                        dropped: false,
-                    });
-                    latched_commits += 1;
-                } else if frame_seq.saturating_sub(front.submitted_at_frame) >= max_wait {
-                    let hung = surface.pending.pop_front().unwrap();
-                    if let Some(ref rel) = hung.release_fence {
-                        let _ = rel.signal();
-                    }
-                    surface.feedback.push_back(FeedbackEntry {
-                        frame_seq,
-                        timestamp_ns,
-                        commit_seq: hung.commit_seq,
-                        dropped: true,
-                    });
-                    dropped_hung_commits += 1;
-                } else {
-                    break;
+        // Phase 2a: independent surfaces (root surfaces and desynchronized subsurfaces).
+        let indep_ids: Vec<u64> = self
+            .surfaces
+            .values()
+            .filter(|s| s.parent.is_none() || !s.sync_with_parent)
+            .map(|s| s.id)
+            .collect();
+        for sid in indep_ids {
+            let (latched, dropped) = latch_surface_pending(
+                self.surfaces.get_mut(&sid).unwrap(),
+                frame_seq,
+                timestamp_ns,
+                max_wait,
+            );
+            if latched > 0 {
+                latched_parents.insert(sid);
+            }
+            latched_commits += latched;
+            dropped_hung_commits += dropped;
+        }
+
+        // Phase 2b: synchronized child subsurfaces latch atomically when their parent latches.
+        for _ in 0..16 {
+            let sync_ids: Vec<u64> = self
+                .surfaces
+                .values()
+                .filter(|s| {
+                    s.sync_with_parent
+                        && s.parent.is_some_and(|p| latched_parents.contains(&p))
+                        && !latched_parents.contains(&s.id)
+                })
+                .map(|s| s.id)
+                .collect();
+            if sync_ids.is_empty() {
+                break;
+            }
+            for sid in sync_ids {
+                let (latched, dropped) = latch_surface_pending(
+                    self.surfaces.get_mut(&sid).unwrap(),
+                    frame_seq,
+                    timestamp_ns,
+                    max_wait,
+                );
+                if latched > 0 {
+                    latched_parents.insert(sid);
                 }
+                latched_commits += latched;
+                dropped_hung_commits += dropped;
             }
         }
 
-        // 3. Composite output and capture framebuffers in strict Stratum order.
+        // 3. Composite output and capture framebuffers in strict Stratum + subsurface z-order.
         self.framebuffer.fill(self.config.clear_color);
         self.capture_framebuffer.fill(self.config.clear_color);
         self.capture_output_redacted = false;
@@ -570,13 +840,7 @@ impl HeadlessCompositor {
             .any(|g| g.scope.requires_capture_indicator());
         self.capture_indicator_active = capture_active;
 
-        let mut order: Vec<(Stratum, u64)> = self
-            .surfaces
-            .values()
-            .filter(|s| s.committed.is_some())
-            .map(|s| (s.stratum, s.id))
-            .collect();
-        order.sort_unstable();
+        let order = self.sorted_render_order();
 
         let out_w = self.config.width;
         let out_h = self.config.height;
@@ -602,19 +866,19 @@ impl HeadlessCompositor {
                 indicator_drawn = true;
             }
 
+            let (dst_x, dst_y) = self.effective_origin(sid);
+            let clip = self.effective_clip(sid);
             let surface = &self.surfaces[&sid];
             let latched = surface.committed.as_ref().unwrap();
-            let (dst_x, dst_y) = match surface.layout_override {
-                Some(r) => (r.x, r.y),
-                None => (latched.pos_x, latched.pos_y),
-            };
 
-            blit_surface(
+            blit_surface_transformed(
                 &mut self.framebuffer,
                 out_w,
                 out_h,
                 dst_x,
                 dst_y,
+                clip,
+                latched.transform,
                 latched.width,
                 latched.height,
                 &latched.pixels,
@@ -625,12 +889,14 @@ impl HeadlessCompositor {
             if redact {
                 self.capture_output_redacted = true;
             }
-            blit_surface(
+            blit_surface_transformed(
                 &mut self.capture_framebuffer,
                 out_w,
                 out_h,
                 dst_x,
                 dst_y,
+                clip,
+                latched.transform,
                 latched.width,
                 latched.height,
                 &latched.pixels,
@@ -821,7 +1087,14 @@ impl HeadlessCompositor {
                     .handles
                     .insert(ClientObject::Capability { cap_id, scope })
                 {
-                    Ok(handle) => (CompositorMsg::CapabilityActivated { handle }, Vec::new()),
+                    Ok(handle) => {
+                        if let CapabilityScope::RegisterHotkey { keycode, modifiers } = scope {
+                            self.conns[conn_idx]
+                                .hotkeys
+                                .push((cap_id, handle, keycode, modifiers));
+                        }
+                        (CompositorMsg::CapabilityActivated { handle }, Vec::new())
+                    }
                     Err(()) => (
                         CompositorMsg::Error {
                             code: ErrorCode::QuotaExceeded,
@@ -904,6 +1177,120 @@ impl HeadlessCompositor {
                         id: surface_id,
                         owner: identity,
                         stratum,
+                        parent: None,
+                        z_index: 0,
+                        sync_with_parent: false,
+                        layout_override: None,
+                        pending: VecDeque::new(),
+                        committed: None,
+                        feedback: VecDeque::new(),
+                    },
+                );
+                (
+                    CompositorMsg::SurfaceCreated {
+                        surface_handle,
+                        surface_id,
+                    },
+                    Vec::new(),
+                )
+            }
+
+            CompositorMsg::CreateSubsurface {
+                cap_handle,
+                parent_surface_handle,
+                z_index,
+                sync_with_parent,
+            } => {
+                let Some(identity) = self.conns[conn_idx].identity else {
+                    return (
+                        CompositorMsg::Error {
+                            code: ErrorCode::Unauthorized,
+                            message: "unauthenticated connection".to_owned(),
+                        },
+                        Vec::new(),
+                    );
+                };
+                let scope = match self.validate_capability(conn_idx, cap_handle) {
+                    Ok(s) => s,
+                    Err((code, message)) => {
+                        return (CompositorMsg::Error { code, message }, Vec::new());
+                    }
+                };
+                let CapabilityScope::CreateSurface { max_stratum } = scope else {
+                    return (
+                        CompositorMsg::Error {
+                            code: ErrorCode::Unauthorized,
+                            message: "capability does not permit surface creation".to_owned(),
+                        },
+                        Vec::new(),
+                    );
+                };
+                let Some(&ClientObject::Surface {
+                    surface_id: parent_id,
+                }) = self.conns[conn_idx].handles.get(parent_surface_handle)
+                else {
+                    return (
+                        CompositorMsg::Error {
+                            code: ErrorCode::Unauthorized,
+                            message: "invalid parent surface handle".to_owned(),
+                        },
+                        Vec::new(),
+                    );
+                };
+                let Some(parent_stratum) = self.surfaces.get(&parent_id).map(|p| p.stratum) else {
+                    return (
+                        CompositorMsg::Error {
+                            code: ErrorCode::NotFound,
+                            message: "parent surface not found".to_owned(),
+                        },
+                        Vec::new(),
+                    );
+                };
+                if parent_stratum > max_stratum {
+                    return (
+                        CompositorMsg::Error {
+                            code: ErrorCode::Unauthorized,
+                            message: "parent stratum exceeds granted max_stratum".to_owned(),
+                        },
+                        Vec::new(),
+                    );
+                }
+                if self.conns[conn_idx].surface_count >= self.config.quotas.max_surfaces {
+                    return (
+                        CompositorMsg::Error {
+                            code: ErrorCode::QuotaExceeded,
+                            message: "surface quota exceeded".to_owned(),
+                        },
+                        Vec::new(),
+                    );
+                }
+                let surface_id = self.next_surface_id;
+                self.next_surface_id += 1;
+                let surface_handle = match self.conns[conn_idx]
+                    .handles
+                    .insert(ClientObject::Surface { surface_id })
+                {
+                    Ok(h) => h,
+                    Err(()) => {
+                        return (
+                            CompositorMsg::Error {
+                                code: ErrorCode::QuotaExceeded,
+                                message: "handle quota exceeded".to_owned(),
+                            },
+                            Vec::new(),
+                        );
+                    }
+                };
+                self.conns[conn_idx].surface_count += 1;
+                self.surfaces.insert(
+                    surface_id,
+                    SurfaceState {
+                        id: surface_id,
+                        owner: identity,
+                        stratum: parent_stratum,
+                        parent: Some(parent_id),
+                        z_index,
+                        sync_with_parent,
                         layout_override: None,
                         pending: VecDeque::new(),
                         committed: None,
@@ -932,8 +1319,29 @@ impl HeadlessCompositor {
                     );
                 };
                 self.surfaces.remove(&surface_id);
-                self.conns[conn_idx].surface_count =
-                    self.conns[conn_idx].surface_count.saturating_sub(1);
+                // Cascade destroy child subsurfaces.
+                let mut removed = HashSet::from([surface_id]);
+                loop {
+                    let children: Vec<u64> = self
+                        .surfaces
+                        .values()
+                        .filter(|s| s.parent.is_some_and(|p| removed.contains(&p)))
+                        .map(|s| s.id)
+                        .collect();
+                    if children.is_empty() {
+                        break;
+                    }
+                    for cid in children {
+                        self.surfaces.remove(&cid);
+                        removed.insert(cid);
+                    }
+                }
+                if self.focused_surface_id.is_some_and(|f| removed.contains(&f)) {
+                    self.focused_surface_id = None;
+                }
+                self.conns[conn_idx].surface_count = self.conns[conn_idx]
+                    .surface_count
+                    .saturating_sub(removed.len() as u32);
                 (CompositorMsg::Ok, Vec::new())
             }
 
@@ -945,6 +1353,8 @@ impl HeadlessCompositor {
                 pos_x,
                 pos_y,
                 damage: _,
+                clip,
+                transform,
                 color,
                 protection,
                 semantics,
@@ -1066,6 +1476,8 @@ impl HeadlessCompositor {
                     stride,
                     pos_x,
                     pos_y,
+                    clip,
+                    transform,
                     color,
                     protection,
                     semantics,
@@ -1286,6 +1698,51 @@ impl HeadlessCompositor {
                 }
             }
 
+            CompositorMsg::PollInput => match self.conns[conn_idx].input_queue.pop_front() {
+                Some(delivered) => (CompositorMsg::InputEventMsg { delivered }, Vec::new()),
+                None => (CompositorMsg::NoInput, Vec::new()),
+            },
+
+            CompositorMsg::InjectInput { cap_handle, event } => {
+                let scope = match self.validate_capability(conn_idx, cap_handle) {
+                    Ok(s) => s,
+                    Err((code, message)) => {
+                        return (CompositorMsg::Error { code, message }, Vec::new());
+                    }
+                };
+                let CapabilityScope::InjectInput { target_surface_id } = scope else {
+                    return (
+                        CompositorMsg::Error {
+                            code: ErrorCode::Unauthorized,
+                            message: "capability does not permit input injection".to_owned(),
+                        },
+                        Vec::new(),
+                    );
+                };
+                // Synthetic input cannot bypass active SecurePrompt or SessionLock grabs.
+                if self.exclusive_grab_surface().is_some() {
+                    return (
+                        CompositorMsg::Error {
+                            code: ErrorCode::Unauthorized,
+                            message: "input injection blocked while security stratum is active"
+                                .to_owned(),
+                        },
+                        Vec::new(),
+                    );
+                }
+                if !self.surfaces.contains_key(&target_surface_id) {
+                    return (
+                        CompositorMsg::Error {
+                            code: ErrorCode::NotFound,
+                            message: "target surface not found".to_owned(),
+                        },
+                        Vec::new(),
+                    );
+                }
+                self.deliver_input_to_surface(target_surface_id, event);
+                (CompositorMsg::Ok, Vec::new())
+            }
+
             _ => (
                 CompositorMsg::Error {
                     code: ErrorCode::ProtocolError,
@@ -1342,35 +1799,202 @@ fn fill_rect(fb: &mut [u32], fb_w: u32, fb_h: u32, rect: Rect, color: u32) {
     }
 }
 
+fn latch_surface_pending(
+    surface: &mut SurfaceState,
+    frame_seq: u64,
+    timestamp_ns: u64,
+    max_wait: u64,
+) -> (usize, usize) {
+    let mut latched = 0usize;
+    let mut dropped = 0usize;
+    while let Some(front) = surface.pending.front() {
+        let ready = match &front.acquire_fence {
+            None => true,
+            Some(f) => f.is_signaled().unwrap_or(false),
+        };
+        if ready {
+            let commit = surface.pending.pop_front().unwrap();
+            let pixels = if let Some(ref shm) = commit.buffer {
+                read_argb_pixels(shm, commit.width, commit.height, commit.stride)
+            } else if let Some(ref prev) = surface.committed {
+                prev.pixels.clone()
+            } else {
+                vec![0u32; (commit.width as usize) * (commit.height as usize)]
+            };
+            surface.committed = Some(LatchedSurface {
+                commit_seq: commit.commit_seq,
+                width: commit.width,
+                height: commit.height,
+                pos_x: commit.pos_x,
+                pos_y: commit.pos_y,
+                clip: commit.clip,
+                transform: commit.transform,
+                color: commit.color,
+                protection: commit.protection,
+                semantics: commit.semantics,
+                pixels,
+            });
+            if let Some(ref rel) = commit.release_fence {
+                let _ = rel.signal();
+            }
+            surface.feedback.push_back(FeedbackEntry {
+                frame_seq,
+                timestamp_ns,
+                commit_seq: commit.commit_seq,
+                dropped: false,
+            });
+            latched += 1;
+        } else if frame_seq.saturating_sub(front.submitted_at_frame) >= max_wait {
+            let hung = surface.pending.pop_front().unwrap();
+            if let Some(ref rel) = hung.release_fence {
+                let _ = rel.signal();
+            }
+            surface.feedback.push_back(FeedbackEntry {
+                frame_seq,
+                timestamp_ns,
+                commit_seq: hung.commit_seq,
+                dropped: true,
+            });
+            dropped += 1;
+        } else {
+            break;
+        }
+    }
+    (latched, dropped)
+}
+
+fn intersect_rects(a: Rect, b: Rect) -> Rect {
+    let x0 = a.x.max(b.x);
+    let y0 = a.y.max(b.y);
+    let ax1 = a.x.saturating_add(a.width as i32);
+    let ay1 = a.y.saturating_add(a.height as i32);
+    let bx1 = b.x.saturating_add(b.width as i32);
+    let by1 = b.y.saturating_add(b.height as i32);
+    let x1 = ax1.min(bx1);
+    let y1 = ay1.min(by1);
+    if x1 <= x0 || y1 <= y0 {
+        Rect {
+            x: x0,
+            y: y0,
+            width: 0,
+            height: 0,
+        }
+    } else {
+        Rect {
+            x: x0,
+            y: y0,
+            width: (x1 - x0) as u32,
+            height: (y1 - y0) as u32,
+        }
+    }
+}
+
+fn transformed_dims(src_w: u32, src_h: u32, t: Transform2D) -> (u32, u32) {
+    let (rw, rh) = if t.rotation_deg == 90 || t.rotation_deg == 270 {
+        (src_h, src_w)
+    } else {
+        (src_w, src_h)
+    };
+    let dw = (((rw as u64) * (t.scale_x_fp16 as u64)) >> 16).max(1) as u32;
+    let dh = (((rh as u64) * (t.scale_y_fp16 as u64)) >> 16).max(1) as u32;
+    (dw, dh)
+}
+
 #[allow(clippy::too_many_arguments)]
-fn blit_surface(
+fn blit_surface_transformed(
     fb: &mut [u32],
     fb_w: u32,
     fb_h: u32,
     dst_x: i32,
     dst_y: i32,
+    clip: Rect,
+    transform: Transform2D,
     src_w: u32,
     src_h: u32,
     src: &[u32],
     redact: bool,
 ) {
-    for sy in 0..src_h as i32 {
-        let dy = dst_y + sy;
-        if dy < 0 || dy >= fb_h as i32 {
-            continue;
-        }
-        let d_row = (dy as usize) * (fb_w as usize);
-        let s_row = (sy as usize) * (src_w as usize);
-        for sx in 0..src_w as i32 {
-            let dx = dst_x + sx;
-            if dx < 0 || dx >= fb_w as i32 {
-                continue;
+    if src_w == 0 || src_h == 0 || clip.width == 0 || clip.height == 0 {
+        return;
+    }
+    let (dst_w, dst_h) = transformed_dims(src_w, src_h, transform);
+    let dst_rect = intersect_rects(
+        Rect {
+            x: dst_x,
+            y: dst_y,
+            width: dst_w,
+            height: dst_h,
+        },
+        intersect_rects(
+            clip,
+            Rect {
+                x: 0,
+                y: 0,
+                width: fb_w,
+                height: fb_h,
+            },
+        ),
+    );
+    if dst_rect.width == 0 || dst_rect.height == 0 {
+        return;
+    }
+
+    let identity_xform = transform.rotation_deg == 0
+        && transform.scale_x_fp16 == 65_536
+        && transform.scale_y_fp16 == 65_536;
+
+    let x0 = dst_rect.x;
+    let y0 = dst_rect.y;
+    let x1 = x0 + dst_rect.width as i32;
+    let y1 = y0 + dst_rect.height as i32;
+
+    if identity_xform {
+        for dy in y0..y1 {
+            let sy = (dy - dst_y) as usize;
+            let d_row = (dy as usize) * (fb_w as usize);
+            let s_row = sy * (src_w as usize);
+            for dx in x0..x1 {
+                if redact {
+                    fb[d_row + dx as usize] = REDACTED_PIXEL;
+                    continue;
+                }
+                let sx = (dx - dst_x) as usize;
+                let px = src[s_row + sx];
+                let alpha = (px >> 24) & 0xFF;
+                if alpha == 0xFF {
+                    fb[d_row + dx as usize] = px;
+                } else if alpha > 0 {
+                    fb[d_row + dx as usize] = blend_src_over(px, fb[d_row + dx as usize]);
+                }
             }
+        }
+        return;
+    }
+
+    let (rot_w, rot_h) = if transform.rotation_deg == 90 || transform.rotation_deg == 270 {
+        (src_h, src_w)
+    } else {
+        (src_w, src_h)
+    };
+
+    for dy in y0..y1 {
+        let oy = (dy - dst_y) as u64;
+        let ry = ((oy * (rot_h as u64)) / (dst_h as u64)).min((rot_h - 1) as u64) as u32;
+        let d_row = (dy as usize) * (fb_w as usize);
+        for dx in x0..x1 {
             if redact {
                 fb[d_row + dx as usize] = REDACTED_PIXEL;
                 continue;
             }
-            let px = src[s_row + sx as usize];
+            let ox = (dx - dst_x) as u64;
+            let rx = ((ox * (rot_w as u64)) / (dst_w as u64)).min((rot_w - 1) as u64) as u32;
+            let (sx, sy) = match transform.rotation_deg {
+                90 => (ry, src_h - 1 - rx),
+                180 => (src_w - 1 - rx, src_h - 1 - ry),
+                270 => (src_w - 1 - ry, rx),
+                _ => (rx, ry),
+            };
+            let px = src[(sy as usize) * (src_w as usize) + (sx as usize)];
             let alpha = (px >> 24) & 0xFF;
             if alpha == 0xFF {
                 fb[d_row + dx as usize] = px;

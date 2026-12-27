@@ -29,7 +29,11 @@ pub struct PolicyConfig {
     pub allow_layout_control: bool,
     /// Policy toggle for native accessibility semantic queries.
     pub allow_read_semantics: bool,
-    /// Upper bound for capture lease TTL (frames). Non-ephemeral capture (0) is denied.
+    /// Policy toggle for scoped global hotkey leases.
+    pub allow_hotkeys: bool,
+    /// Policy toggle for scoped synthetic input injection leases.
+    pub allow_input_injection: bool,
+    /// Upper bound for capture/input-injection lease TTL (frames). Non-ephemeral (0) is denied.
     pub max_capture_ttl_frames: u64,
     /// Per-identity broker request limit within `rate_limit_window_ms` (0 disables limiting).
     pub max_requests_per_window: u32,
@@ -44,6 +48,8 @@ impl Default for PolicyConfig {
             allow_capture: true,
             allow_layout_control: true,
             allow_read_semantics: true,
+            allow_hotkeys: true,
+            allow_input_injection: true,
             max_capture_ttl_frames: 600,
             max_requests_per_window: 128,
             rate_limit_window_ms: 1_000,
@@ -686,6 +692,24 @@ impl PolicyBroker {
             CapabilityScope::ReadSemantics => {
                 if !self.policy.allow_read_semantics {
                     return Err("semantics read denied by policy".to_owned());
+                }
+                Ok(())
+            }
+            CapabilityScope::RegisterHotkey { .. } => {
+                if !self.policy.allow_hotkeys {
+                    return Err("hotkey registration denied by policy".to_owned());
+                }
+                Ok(())
+            }
+            CapabilityScope::InjectInput { .. } => {
+                if !self.policy.allow_input_injection {
+                    return Err("input injection denied by policy".to_owned());
+                }
+                if ttl_frames == 0 || ttl_frames > self.policy.max_capture_ttl_frames {
+                    return Err(format!(
+                        "input injection lease must be ephemeral (1..={} frames)",
+                        self.policy.max_capture_ttl_frames
+                    ));
                 }
                 Ok(())
             }

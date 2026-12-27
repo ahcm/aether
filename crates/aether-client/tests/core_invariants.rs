@@ -12,8 +12,8 @@ use aether_compositor::{
     REDACTED_PIXEL,
 };
 use aether_wire::{
-    CapabilityScope, ClientQuotas, ColorMeta, ErrorCode, Handle, ProtectionFlags, Rect,
-    SemanticNode, SemanticRole, SeqPacketStream, Stratum, SyncFence,
+    CapabilityScope, ClientQuotas, ColorMeta, ErrorCode, Handle, InputEvent, ProtectionFlags, Rect,
+    SemanticNode, SemanticRole, SeqPacketStream, ShmMemfd, Stratum, SyncFence, Transform2D,
 };
 
 /// Deterministic single-threaded test harness pairing a PolicyBroker and HeadlessCompositor
@@ -127,6 +127,8 @@ fn explicit_sync_commit_latch_release_and_hang_recovery() {
                 width: 16,
                 height: 16,
             },
+            clip: None,
+            transform: Transform2D::default(),
             color: ColorMeta::default(),
             protection: ProtectionFlags::default(),
             semantics: Vec::new(),
@@ -149,6 +151,8 @@ fn explicit_sync_commit_latch_release_and_hang_recovery() {
                 width: 16,
                 height: 16,
             },
+            clip: None,
+            transform: Transform2D::default(),
             color: ColorMeta::default(),
             protection: ProtectionFlags::default(),
             semantics: Vec::new(),
@@ -202,6 +206,8 @@ fn explicit_sync_commit_latch_release_and_hang_recovery() {
                 width: 16,
                 height: 16,
             },
+            clip: None,
+            transform: Transform2D::default(),
             color: ColorMeta::default(),
             protection: ProtectionFlags::default(),
             semantics: Vec::new(),
@@ -266,6 +272,8 @@ fn ocap_isolation_revocation_and_forced_capture_indicator() {
                 width: 16,
                 height: 16,
             },
+            clip: None,
+            transform: Transform2D::default(),
             color: ColorMeta::default(),
             protection: ProtectionFlags::default(),
             semantics: Vec::new(),
@@ -418,7 +426,9 @@ fn stratum_redressing_protection_and_layout_invariants() {
                     width: 16,
                     height: 16,
                 },
-                color: ColorMeta::default(),
+                clip: None,
+            transform: Transform2D::default(),
+            color: ColorMeta::default(),
                 protection: ProtectionFlags::default(),
                 semantics: Vec::new(),
                 buffer: Some(&yellow),
@@ -462,7 +472,9 @@ fn stratum_redressing_protection_and_layout_invariants() {
                     width: 32,
                     height: 32,
                 },
-                color: ColorMeta::default(),
+                clip: None,
+            transform: Transform2D::default(),
+            color: ColorMeta::default(),
                 protection: ProtectionFlags::default(),
                 semantics: Vec::new(),
                 buffer: Some(&blue),
@@ -574,6 +586,8 @@ fn protected_surface_capture_blackout() {
                 width: 20,
                 height: 20,
             },
+            clip: None,
+            transform: Transform2D::default(),
             color: ColorMeta::default(),
             protection: ProtectionFlags {
                 capture_excluded: true,
@@ -706,6 +720,8 @@ fn control_plane_disconnect_resilience_and_ttl_expiry() {
                 width: 16,
                 height: 16,
             },
+            clip: None,
+            transform: Transform2D::default(),
             color: ColorMeta::default(),
             protection: ProtectionFlags::default(),
             semantics: Vec::new(),
@@ -815,6 +831,8 @@ fn quota_enforcement_and_native_semantics() {
                 width: 16,
                 height: 16,
             },
+            clip: None,
+            transform: Transform2D::default(),
             color: ColorMeta::default(),
             protection: ProtectionFlags::default(),
             semantics: vec![SemanticNode {
@@ -962,7 +980,9 @@ fn broker_rate_limiting_and_semantic_node_quotas() {
                     width: 8,
                     height: 8
                 },
-                color: ColorMeta::default(),
+                clip: None,
+            transform: Transform2D::default(),
+            color: ColorMeta::default(),
                 protection: ProtectionFlags::default(),
                 semantics: vec![make_node(1), make_node(2), make_node(3)],
                 buffer: Some(&buf),
@@ -990,5 +1010,414 @@ fn broker_rate_limiting_and_semantic_node_quotas() {
         b.request_capability(CapabilityScope::LayoutControl, 0)
             .unwrap();
         let _ = c;
+    });
+}
+
+#[test]
+fn subsurface_hierarchy_sync_commit_clip_and_transform() {
+    let mut rig = TestRig::new(PolicyConfig::default(), CompositorConfig::headless(64, 64));
+    let mut b = rig.connect_broker();
+    let mut c = rig.connect_compositor();
+
+    let (mut c, parent_h, sync_child_h, back_child_h) = rig.drive(move || {
+        let (_, tok) = b.authenticate().unwrap();
+        let (_, _, cap_tok) = b
+            .request_capability(
+                CapabilityScope::CreateSurface {
+                    max_stratum: Stratum::Normal,
+                },
+                0,
+            )
+            .unwrap();
+        c.hello(tok).unwrap();
+        let cap_h = c.activate_capability(cap_tok).unwrap();
+        let (parent_h, _) = c.create_surface(cap_h, Stratum::Normal).unwrap();
+        let (sync_child_h, _) = c
+            .create_subsurface(cap_h, parent_h, 1, true)
+            .unwrap();
+        let (back_child_h, _) = c
+            .create_subsurface(cap_h, parent_h, -1, false)
+            .unwrap();
+        (c, parent_h, sync_child_h, back_child_h)
+    });
+
+    // Create 2x2 asymmetric pattern for 90-degree rotation + 2x scale test:
+    // top-left=RED, top-right=GREEN, bottom-left=BLUE, bottom-right=WHITE.
+    // After 90 deg CW rotation: top-left becomes BLUE, top-right becomes RED.
+    let pat = ShmMemfd::create(2 * 2 * 4).unwrap();
+    {
+        let mut map = pat.map_mut().unwrap();
+        let dst = map.as_mut_slice();
+        let px = [0xFFFF_0000u32, 0xFF00_FF00, 0xFF00_00FF, 0xFFFF_FFFF];
+        for (i, p) in px.iter().enumerate() {
+            dst[i * 4..i * 4 + 4].copy_from_slice(&p.to_le_bytes());
+        }
+    }
+    let back_buf = solid_shm_buffer(8, 8, 0xFF88_4422).unwrap();
+
+    // Commit synchronized child and desynchronized back-child BEFORE parent commits.
+    let mut c = rig.drive(move || {
+        c.commit_surface(CommitParams {
+            surface_handle: sync_child_h,
+            width: 2,
+            height: 2,
+            stride: 8,
+            pos_x: 4,
+            pos_y: 4,
+            damage: Rect {
+                x: 0,
+                y: 0,
+                width: 2,
+                height: 2,
+            },
+            clip: None,
+            transform: Transform2D {
+                scale_x_fp16: 2 * 65_536,
+                scale_y_fp16: 2 * 65_536,
+                rotation_deg: 90,
+            },
+            color: ColorMeta::default(),
+            protection: ProtectionFlags::default(),
+            semantics: Vec::new(),
+            buffer: Some(&pat),
+            acquire_fence: None,
+            release_fence: None,
+        })
+        .unwrap();
+
+        c.commit_surface(CommitParams {
+            surface_handle: back_child_h,
+            width: 8,
+            height: 8,
+            stride: 32,
+            pos_x: 0,
+            pos_y: 0,
+            damage: Rect {
+                x: 0,
+                y: 0,
+                width: 8,
+                height: 8,
+            },
+            clip: None,
+            transform: Transform2D::default(),
+            color: ColorMeta::default(),
+            protection: ProtectionFlags::default(),
+            semantics: Vec::new(),
+            buffer: Some(&back_buf),
+            acquire_fence: None,
+            release_fence: None,
+        })
+        .unwrap();
+        c
+    });
+
+    // Frame 1: desync back_child latches; sync_child MUST remain held until parent commits.
+    let f1 = rig.compositor.step_frame();
+    assert_eq!(f1.latched_commits, 1);
+
+    // Commit parent at (10, 10) with size 32x32 clipped to local (0, 0, 16, 16).
+    let parent_buf = solid_shm_buffer(32, 32, 0xFF20_2020).unwrap();
+    let _c = rig.drive(move || {
+        c.commit_surface(CommitParams {
+            surface_handle: parent_h,
+            width: 32,
+            height: 32,
+            stride: 128,
+            pos_x: 10,
+            pos_y: 10,
+            damage: Rect {
+                x: 0,
+                y: 0,
+                width: 32,
+                height: 32,
+            },
+            clip: Some(Rect {
+                x: 0,
+                y: 0,
+                width: 16,
+                height: 16,
+            }),
+            transform: Transform2D::default(),
+            color: ColorMeta::default(),
+            protection: ProtectionFlags::default(),
+            semantics: Vec::new(),
+            buffer: Some(&parent_buf),
+            acquire_fence: None,
+            release_fence: None,
+        })
+        .unwrap();
+        c
+    });
+
+    // Frame 2: parent + synchronized child latch atomically together!
+    let f2 = rig.compositor.step_frame();
+    assert_eq!(f2.latched_commits, 2);
+    // Parent occludes back_child (z_index = -1) at (11, 11).
+    assert_eq!(rig.compositor.pixel(11, 11), 0xFF20_2020);
+    // Parent clip (16x16 at 10,10 -> ends at 26,26) clips out (28, 12).
+    assert_eq!(rig.compositor.pixel(28, 12), DEFAULT_CLEAR_COLOR);
+    // Synchronized child at parent(10,10) + rel(4,4) = (14,14), 2x2 rotated 90 CW scaled 2x -> 4x4:
+    // top-left 2x2 is BLUE (0xFF00_00FF), top-right 2x2 is RED (0xFFFF_0000).
+    assert_eq!(rig.compositor.pixel(14, 14), 0xFF00_00FF);
+    assert_eq!(rig.compositor.pixel(15, 15), 0xFF00_00FF);
+    assert_eq!(rig.compositor.pixel(16, 14), 0xFFFF_0000);
+    assert_eq!(rig.compositor.pixel(17, 15), 0xFFFF_0000);
+}
+
+#[test]
+fn input_routing_focus_hotkeys_and_secure_prompt_exclusive_grab() {
+    let mut rig = TestRig::new(PolicyConfig::default(), CompositorConfig::headless(64, 64));
+    let mut ba = rig.connect_broker();
+    let mut ca = rig.connect_compositor();
+    let mut bb = rig.connect_broker();
+    let mut cb = rig.connect_compositor();
+    let mut bs = rig.connect_broker();
+    let mut cs = rig.connect_compositor();
+
+    let (shell_id, mut bs, mut cs, mut ca, mut bb, mut cb, surf_a_id, hk_cap_id, hk_h, inj_h) =
+        rig.drive(move || {
+            let (shell_id, shell_tok) = bs.authenticate().unwrap();
+            cs.hello(shell_tok).unwrap();
+
+            // App A: left half [0..32, 0..32].
+            let (_, tok_a) = ba.authenticate().unwrap();
+            let (_, _, cap_a) = ba
+                .request_capability(
+                    CapabilityScope::CreateSurface {
+                        max_stratum: Stratum::Normal,
+                    },
+                    0,
+                )
+                .unwrap();
+            ca.hello(tok_a).unwrap();
+            let cap_a_h = ca.activate_capability(cap_a).unwrap();
+            let (surf_a_h, surf_a_id) = ca.create_surface(cap_a_h, Stratum::Normal).unwrap();
+            let buf_a = solid_shm_buffer(32, 32, 0xFF11_1111).unwrap();
+            ca.commit_surface(CommitParams {
+                surface_handle: surf_a_h,
+                width: 32,
+                height: 32,
+                stride: 128,
+                pos_x: 0,
+                pos_y: 0,
+                damage: Rect {
+                    x: 0,
+                    y: 0,
+                    width: 32,
+                    height: 32,
+                },
+                clip: None,
+                transform: Transform2D::default(),
+                color: ColorMeta::default(),
+                protection: ProtectionFlags::default(),
+                semantics: Vec::new(),
+                buffer: Some(&buf_a),
+                acquire_fence: None,
+                release_fence: None,
+            })
+            .unwrap();
+
+            // App B: right half [32..64, 0..32], plus scoped hotkey (Ctrl+A: key 65, mod 4) & InjectInput.
+            let (_, tok_b) = bb.authenticate().unwrap();
+            let (_, _, cap_b) = bb
+                .request_capability(
+                    CapabilityScope::CreateSurface {
+                        max_stratum: Stratum::Normal,
+                    },
+                    0,
+                )
+                .unwrap();
+            let (hk_cap_id, _, hk_tok) = bb
+                .request_capability(
+                    CapabilityScope::RegisterHotkey {
+                        keycode: 65,
+                        modifiers: 4,
+                    },
+                    0,
+                )
+                .unwrap();
+            let (_, _, inj_tok) = bb
+                .request_capability(
+                    CapabilityScope::InjectInput {
+                        target_surface_id: surf_a_id,
+                    },
+                    20,
+                )
+                .unwrap();
+            cb.hello(tok_b).unwrap();
+            let cap_b_h = cb.activate_capability(cap_b).unwrap();
+            let hk_h = cb.activate_capability(hk_tok).unwrap();
+            let inj_h = cb.activate_capability(inj_tok).unwrap();
+            let (surf_b_h, _) = cb.create_surface(cap_b_h, Stratum::Normal).unwrap();
+            let buf_b = solid_shm_buffer(32, 32, 0xFF22_2222).unwrap();
+            cb.commit_surface(CommitParams {
+                surface_handle: surf_b_h,
+                width: 32,
+                height: 32,
+                stride: 128,
+                pos_x: 32,
+                pos_y: 0,
+                damage: Rect {
+                    x: 0,
+                    y: 0,
+                    width: 32,
+                    height: 32,
+                },
+                clip: None,
+                transform: Transform2D::default(),
+                color: ColorMeta::default(),
+                protection: ProtectionFlags::default(),
+                semantics: Vec::new(),
+                buffer: Some(&buf_b),
+                acquire_fence: None,
+                release_fence: None,
+            })
+            .unwrap();
+
+            (shell_id, bs, cs, ca, bb, cb, surf_a_id, hk_cap_id, hk_h, inj_h)
+        });
+
+    rig.compositor.step_frame();
+    // Active InjectInput lease forces Indicator badge.
+    assert!(rig.compositor.capture_indicator_active());
+
+    // Click inside App A -> focuses App A.
+    rig.compositor
+        .inject_hardware_input(InputEvent::PointerMove { x: 10, y: 12 });
+    rig.compositor
+        .inject_hardware_input(InputEvent::PointerButton {
+            button: 1,
+            pressed: true,
+        });
+    // Ordinary key goes only to focused App A; hotkey Ctrl+A goes only to App B.
+    rig.compositor.inject_hardware_input(InputEvent::Key {
+        keycode: 30,
+        modifiers: 0,
+        pressed: true,
+    });
+    rig.compositor.inject_hardware_input(InputEvent::Key {
+        keycode: 65,
+        modifiers: 4,
+        pressed: true,
+    });
+    assert_eq!(rig.compositor.focused_surface(), Some(surf_a_id));
+
+    let (mut ca, mut cb) = rig.drive(move || {
+        let ev1 = ca.poll_input().unwrap().unwrap();
+        assert_eq!(ev1.event, InputEvent::PointerMove { x: 10, y: 12 });
+        let ev2 = ca.poll_input().unwrap().unwrap();
+        assert_eq!(
+            ev2.event,
+            InputEvent::PointerButton {
+                button: 1,
+                pressed: true
+            }
+        );
+        let ev3 = ca.poll_input().unwrap().unwrap();
+        assert_eq!(
+            ev3.event,
+            InputEvent::Key {
+                keycode: 30,
+                modifiers: 0,
+                pressed: true
+            }
+        );
+        assert!(ca.poll_input().unwrap().is_none());
+
+        // App B received ONLY its scoped hotkey, never key 30.
+        let hk_ev = cb.poll_input().unwrap().unwrap();
+        assert_eq!(hk_ev.hotkey_cap_handle, Some(hk_h));
+        assert_eq!(
+            hk_ev.event,
+            InputEvent::Key {
+                keycode: 65,
+                modifiers: 4,
+                pressed: true
+            }
+        );
+        assert!(cb.poll_input().unwrap().is_none());
+        (ca, cb)
+    });
+
+    // Elevate Trusted Shell and present a SecurePrompt surface.
+    assert!(rig.broker.elevate_trusted_shell(shell_id));
+    let (mut cs, shell_sid) = rig.drive(move || {
+        let (_, _, s_cap) = bs
+            .request_capability(
+                CapabilityScope::CreateSurface {
+                    max_stratum: Stratum::SecurePrompt,
+                },
+                0,
+            )
+            .unwrap();
+        let s_cap_h = cs.activate_capability(s_cap).unwrap();
+        let (sh, sid) = cs.create_surface(s_cap_h, Stratum::SecurePrompt).unwrap();
+        let buf = solid_shm_buffer(16, 16, 0xFFFF_EE00).unwrap();
+        cs.commit_surface(CommitParams {
+            surface_handle: sh,
+            width: 16,
+            height: 16,
+            stride: 64,
+            pos_x: 24,
+            pos_y: 24,
+            damage: Rect {
+                x: 0,
+                y: 0,
+                width: 16,
+                height: 16,
+            },
+            clip: None,
+            transform: Transform2D::default(),
+            color: ColorMeta::default(),
+            protection: ProtectionFlags::default(),
+            semantics: Vec::new(),
+            buffer: Some(&buf),
+            acquire_fence: None,
+            release_fence: None,
+        })
+        .unwrap();
+        (cs, sid)
+    });
+    rig.compositor.step_frame();
+
+    // While SecurePrompt is active: even Ctrl+A hotkey routes exclusively to SecurePrompt!
+    rig.compositor.inject_hardware_input(InputEvent::Key {
+        keycode: 65,
+        modifiers: 4,
+        pressed: true,
+    });
+
+    rig.drive(move || {
+        // Synthetic input injection is blocked while SecurePrompt is active.
+        assert!(matches!(
+            cb.inject_input(
+                inj_h,
+                InputEvent::Key {
+                    keycode: 99,
+                    modifiers: 0,
+                    pressed: true
+                }
+            ),
+            Err(ClientError::Denied {
+                code: ErrorCode::Unauthorized,
+                ..
+            })
+        ));
+        // Neither App A nor App B received keystrokes during SecurePrompt.
+        assert!(ca.poll_input().unwrap().is_none());
+        assert!(cb.poll_input().unwrap().is_none());
+        // Trusted Shell received the exclusive-grab keystroke.
+        let s_ev = cs.poll_input().unwrap().unwrap();
+        assert_eq!(s_ev.target_surface_id, shell_sid);
+        assert_eq!(
+            s_ev.event,
+            InputEvent::Key {
+                keycode: 65,
+                modifiers: 4,
+                pressed: true
+            }
+        );
+        // Revoke hotkey cleanly.
+        bb.revoke_capability(hk_cap_id).unwrap();
     });
 }

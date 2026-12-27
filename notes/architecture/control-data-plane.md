@@ -18,3 +18,11 @@
 - `LayoutControl` rejects repositioning surfaces at `Stratum >= SecurePrompt`.
 - Any active `CaptureSurface` or `CaptureOutput` grant forces a compositor-drawn badge onto `Stratum::Indicator` above `SecurePrompt` and below `SessionLock`.
 - Surfaces marked `capture_excluded` or `secure_heap` render normally to the display framebuffer and black out (`0xFF000000`, `redacted = true`) in capture exports.
+
+## Subsurfaces, Transforms, and Input Routing
+- Subsurfaces inherit `parent.stratum`, position relative to parent effective origin, and sort by `(stratum, root_id, relative_z, surface_id)`.
+- Synchronized subsurfaces (`sync_with_parent = true`) hold pending commits until their parent latches in `step_frame()`; desynchronized subsurfaces latch independently.
+- Surface transforms use deterministic 16.16 fixed-point scale and orthogonal rotation (`0/90/180/270` deg) intersected with ancestor clip rectangles.
+- Hardware input enforces exclusive grabs: active `SessionLock` or `SecurePrompt` surfaces capture all hardware input, suppress global hotkeys, and block synthetic `InjectInput`.
+- Global hotkeys require scoped `CapabilityScope::RegisterHotkey { keycode, modifiers }` handles; non-matching keys never leak to non-focused clients.
+- Benchmark (release, 640x480 dual-buffer + alpha subsurface): `249.9 us/frame` (4002 fps), `input_route = 130.3 ns/ev`.

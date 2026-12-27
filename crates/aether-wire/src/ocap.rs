@@ -31,14 +31,20 @@ pub enum CapabilityScope {
     LayoutControl,
     /// Permits reading the protocol-native accessibility semantic tree.
     ReadSemantics,
+    /// Permits receiving one exact global hotkey combination (no session-wide sniffing).
+    RegisterHotkey { keycode: u32, modifiers: u16 },
+    /// Permits synthetic input injection into one specific surface.
+    InjectInput { target_surface_id: u64 },
 }
 
 impl CapabilityScope {
-    /// Returns true if this scope triggers a mandatory Indicator-stratum capture badge.
+    /// Returns true if this scope triggers a mandatory Indicator-stratum badge.
     pub fn requires_capture_indicator(&self) -> bool {
         matches!(
             self,
-            CapabilityScope::CaptureSurface { .. } | CapabilityScope::CaptureOutput
+            CapabilityScope::CaptureSurface { .. }
+                | CapabilityScope::CaptureOutput
+                | CapabilityScope::InjectInput { .. }
         )
     }
 
