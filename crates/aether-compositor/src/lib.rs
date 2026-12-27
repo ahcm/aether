@@ -15,10 +15,15 @@ use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::Path;
 
+use aether_gpu::{CompositeLayer, FrameRenderer, HybridRenderer};
+use aether_kms::{
+    DisplayColorCaps, DmaBufDesc, DmaBufHeap, DmaBufPlane, FormatCaps, FormatModifierPair, fourcc,
+    modifier, validate_dmabuf_import,
+};
 use aether_wire::{
-    CapabilityGrant, CapabilityId, CapabilityScope, ClientQuotas, ColorMeta, CompositorMsg,
-    ControlMsg, DeliveredInput, ErrorCode, FRAME_HEADER_LEN, Handle, HandleTable, IdentityId,
-    InputEvent, MAX_PAYLOAD_BYTES, ProtectionFlags, Rect, RingError, SemanticNode,
+    BufferFormatMeta, CapabilityGrant, CapabilityId, CapabilityScope, ClientQuotas, ColorMeta,
+    CompositorMsg, ControlMsg, DeliveredInput, ErrorCode, FRAME_HEADER_LEN, Handle, HandleTable,
+    IdentityId, InputEvent, MAX_PAYLOAD_BYTES, ProtectionFlags, Rect, RingError, SemanticNode,
     SeqPacketListener, SeqPacketStream, ShmMemfd, ShmRingConsumer, ShmRingProducer, Stratum,
     SurfaceInfo, SyncFence, Token, Transform2D,
 };
@@ -40,6 +45,8 @@ pub struct CompositorConfig {
     pub indicator_color: u32,
     /// When true, renders a software pointer cursor over the display framebuffer.
     pub cursor_visible: bool,
+    /// When true, uses `HybridRenderer::auto()` (Vulkan GPU with software fallback).
+    pub use_gpu_renderer: bool,
 }
 
 impl CompositorConfig {
@@ -61,6 +68,7 @@ impl CompositorConfig {
             },
             indicator_color: DEFAULT_INDICATOR_COLOR,
             cursor_visible: false,
+            use_gpu_renderer: false,
         }
     }
 }
@@ -98,6 +106,7 @@ struct PendingCommit {
     pos_y: i32,
     clip: Option<Rect>,
     transform: Transform2D,
+    buffer_format: BufferFormatMeta,
     color: ColorMeta,
     protection: ProtectionFlags,
     semantics: Vec<SemanticNode>,
@@ -114,6 +123,7 @@ struct LatchedSurface {
     pos_y: i32,
     clip: Option<Rect>,
     transform: Transform2D,
+    buffer_format: BufferFormatMeta,
     color: ColorMeta,
     protection: ProtectionFlags,
     semantics: Vec<SemanticNode>,
@@ -177,6 +187,7 @@ pub struct HeadlessCompositor {
     pointer_x: i32,
     pointer_y: i32,
     clipboard: Option<(String, Vec<u8>)>,
+    gpu_renderer: Option<HybridRenderer>,
 }
 
 impl HeadlessCompositor {
@@ -193,6 +204,11 @@ impl HeadlessCompositor {
         }
         let pixel_count = (config.width as usize) * (config.height as usize);
         let clear = config.clear_color;
+        let gpu_renderer = if config.use_gpu_renderer {
+            Some(HybridRenderer::auto())
+        } else {
+            None
+        };
         Ok(Self {
             config,
             listener,
@@ -217,7 +233,15 @@ impl HeadlessCompositor {
             pointer_x: 0,
             pointer_y: 0,
             clipboard: None,
+            gpu_renderer,
         })
+    }
+
+    pub fn gpu_backend_name(&self) -> &'static str {
+        match &self.gpu_renderer {
+            Some(r) => r.capabilities().backend_name,
+            None => "headless-cpu",
+        }
     }
 
     pub fn bind(
@@ -316,6 +340,12 @@ impl HeadlessCompositor {
         self.surfaces
             .get(&surface_id)
             .and_then(|s| s.committed.as_ref().map(|c| c.commit_seq))
+    }
+
+    pub fn surface_buffer_format(&self, surface_id: u64) -> Option<BufferFormatMeta> {
+        self.surfaces
+            .get(&surface_id)
+            .and_then(|s| s.committed.as_ref().map(|c| c.buffer_format))
     }
 
     pub fn focused_surface(&self) -> Option<u64> {
@@ -902,6 +932,45 @@ impl HeadlessCompositor {
         let out_h = self.config.height;
         let mut indicator_drawn = false;
 
+        // If GPU renderer is enabled and all surfaces have unrotated full-output clips,
+        // accelerate display composition through `HybridRenderer` (Vulkan / color-aware fallback).
+        let can_use_gpu = self.gpu_renderer.is_some()
+            && order.iter().all(|&(_, sid)| {
+                let s = &self.surfaces[&sid];
+                let l = s.committed.as_ref().unwrap();
+                l.transform.rotation_deg == 0 && l.clip.is_none()
+            });
+        if can_use_gpu {
+            let mut gpu_layers = Vec::with_capacity(order.len());
+            for &(_, sid) in &order {
+                let (dst_x, dst_y) = self.effective_origin(sid);
+                let l = self.surfaces[&sid].committed.as_ref().unwrap();
+                let (dst_w, dst_h) = transformed_dims(l.width, l.height, l.transform);
+                gpu_layers.push(CompositeLayer {
+                    dst_x,
+                    dst_y,
+                    dst_w,
+                    dst_h,
+                    src_w: l.width,
+                    src_h: l.height,
+                    pixels: &l.pixels,
+                    color: l.color,
+                    redact: false,
+                });
+            }
+            if let Some(ref mut gpu) = self.gpu_renderer {
+                let _ = gpu.render_frame(
+                    out_w,
+                    out_h,
+                    self.config.clear_color,
+                    DisplayColorCaps::sdr_srgb(),
+                    &gpu_layers,
+                    None,
+                    &mut self.framebuffer,
+                );
+            }
+        }
+
         for (stratum, sid) in order {
             // Forced indicator sits on Stratum::Indicator above Overlay/SecurePrompt and below SessionLock.
             if capture_active && !indicator_drawn && stratum > Stratum::Indicator {
@@ -927,19 +996,21 @@ impl HeadlessCompositor {
             let surface = &self.surfaces[&sid];
             let latched = surface.committed.as_ref().unwrap();
 
-            blit_surface_transformed(
-                &mut self.framebuffer,
-                out_w,
-                out_h,
-                dst_x,
-                dst_y,
-                clip,
-                latched.transform,
-                latched.width,
-                latched.height,
-                &latched.pixels,
-                false,
-            );
+            if !can_use_gpu {
+                blit_surface_transformed(
+                    &mut self.framebuffer,
+                    out_w,
+                    out_h,
+                    dst_x,
+                    dst_y,
+                    clip,
+                    latched.transform,
+                    latched.width,
+                    latched.height,
+                    &latched.pixels,
+                    false,
+                );
+            }
 
             let redact = latched.protection.capture_excluded || latched.protection.secure_heap;
             if redact {
@@ -1415,6 +1486,7 @@ impl HeadlessCompositor {
                 damage: _,
                 clip,
                 transform,
+                buffer_format,
                 color,
                 protection,
                 semantics,
@@ -1470,7 +1542,58 @@ impl HeadlessCompositor {
                         Vec::new(),
                     );
                 }
-                let expected_bytes = (stride as usize).saturating_mul(height as usize);
+                let expected_bytes = (buffer_format.offset as usize)
+                    .saturating_add((stride as usize).saturating_mul(height as usize));
+                // Validate DMA-BUF / buffer format descriptor through aether-kms.
+                let format_caps = FormatCaps {
+                    supported: vec![
+                        FormatModifierPair {
+                            fourcc: fourcc::ARGB8888,
+                            modifier: modifier::LINEAR,
+                        },
+                        FormatModifierPair {
+                            fourcc: fourcc::XRGB8888,
+                            modifier: modifier::LINEAR,
+                        },
+                        FormatModifierPair {
+                            fourcc: fourcc::ARGB8888,
+                            modifier: modifier::AMD_GFX11_DCC,
+                        },
+                        FormatModifierPair {
+                            fourcc: fourcc::XRGB8888,
+                            modifier: modifier::I915_Y_TILED,
+                        },
+                    ],
+                    allow_protected_heap: true,
+                    max_width: 4096,
+                    max_height: 4096,
+                };
+                let dmabuf_desc = DmaBufDesc {
+                    fourcc: buffer_format.fourcc,
+                    modifier: buffer_format.modifier,
+                    width,
+                    height,
+                    planes: vec![DmaBufPlane {
+                        offset: u64::from(buffer_format.offset),
+                        stride,
+                        size_bytes: (stride as u64).saturating_mul(height as u64),
+                    }],
+                    heap: if protection.secure_heap {
+                        DmaBufHeap::ProtectedSecure
+                    } else {
+                        DmaBufHeap::System
+                    },
+                    provenance_identity: owner_id.unwrap_or(IdentityId(0)),
+                };
+                if let Err(e) = validate_dmabuf_import(&dmabuf_desc, &format_caps) {
+                    return (
+                        CompositorMsg::Error {
+                            code: ErrorCode::InvalidArgument,
+                            message: format!("invalid buffer format/modifier: {e:?}"),
+                        },
+                        Vec::new(),
+                    );
+                }
                 let mut fd_iter = fds.drain(..);
                 let buffer = if has_buffer {
                     let Some(fd) = fd_iter.next() else {
@@ -1538,6 +1661,7 @@ impl HeadlessCompositor {
                     pos_y,
                     clip,
                     transform,
+                    buffer_format,
                     color,
                     protection,
                     semantics,
@@ -1923,17 +2047,28 @@ impl HeadlessCompositor {
     }
 }
 
-fn read_argb_pixels(shm: &ShmMemfd, width: u32, height: u32, stride: u32) -> Vec<u32> {
+fn read_argb_pixels(
+    shm: &ShmMemfd,
+    width: u32,
+    height: u32,
+    stride: u32,
+    base_offset: usize,
+    force_opaque: bool,
+) -> Vec<u32> {
     let mut out = vec![0u32; (width as usize) * (height as usize)];
     if let Ok(map) = shm.map_read_only() {
         let src = map.as_slice();
         for y in 0..height as usize {
-            let row_off = y * (stride as usize);
+            let row_off = base_offset + y * (stride as usize);
             for x in 0..width as usize {
                 let off = row_off + x * 4;
                 if off + 4 <= src.len() {
-                    out[y * (width as usize) + x] =
+                    let mut px =
                         u32::from_le_bytes([src[off], src[off + 1], src[off + 2], src[off + 3]]);
+                    if force_opaque {
+                        px |= 0xFF00_0000;
+                    }
+                    out[y * (width as usize) + x] = px;
                 }
             }
         }
@@ -1984,7 +2119,14 @@ fn latch_surface_pending(
         if ready {
             let commit = surface.pending.pop_front().unwrap();
             let pixels = if let Some(ref shm) = commit.buffer {
-                read_argb_pixels(shm, commit.width, commit.height, commit.stride)
+                read_argb_pixels(
+                    shm,
+                    commit.width,
+                    commit.height,
+                    commit.stride,
+                    commit.buffer_format.offset as usize,
+                    commit.buffer_format.fourcc == fourcc::XRGB8888,
+                )
             } else if let Some(ref prev) = surface.committed {
                 prev.pixels.clone()
             } else {
@@ -1998,6 +2140,7 @@ fn latch_surface_pending(
                 pos_y: commit.pos_y,
                 clip: commit.clip,
                 transform: commit.transform,
+                buffer_format: commit.buffer_format,
                 color: commit.color,
                 protection: commit.protection,
                 semantics: commit.semantics,

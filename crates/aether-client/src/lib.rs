@@ -7,10 +7,10 @@ use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::Path;
 
 use aether_wire::{
-    BrokerMsg, CapabilityId, CapabilityScope, ColorMeta, CompositorMsg, DeliveredInput, ErrorCode,
-    FRAME_HEADER_LEN, Handle, IdentityId, InputEvent, MAX_PAYLOAD_BYTES, ProtectionFlags, Rect,
-    RingError, SemanticNode, SeqPacketStream, ShmMemfd, ShmRingConsumer, ShmRingProducer, Stratum,
-    SurfaceInfo, SyncFence, Token, Transform2D,
+    BrokerMsg, BufferFormatMeta, CapabilityId, CapabilityScope, ColorMeta, CompositorMsg,
+    DeliveredInput, ErrorCode, FRAME_HEADER_LEN, Handle, IdentityId, InputEvent, MAX_PAYLOAD_BYTES,
+    ProtectionFlags, Rect, RingError, SemanticNode, SeqPacketStream, ShmMemfd, ShmRingConsumer,
+    ShmRingProducer, Stratum, SurfaceInfo, SyncFence, Token, Transform2D,
 };
 
 #[derive(Debug)]
@@ -416,6 +416,50 @@ impl CompositorClient {
             damage: params.damage,
             clip: params.clip,
             transform: params.transform,
+            buffer_format: BufferFormatMeta::default(),
+            color: params.color,
+            protection: params.protection,
+            semantics: params.semantics,
+            has_buffer: params.buffer.is_some(),
+            has_acquire_fence: params.acquire_fence.is_some(),
+            has_release_fence: params.release_fence.is_some(),
+        };
+        match self.roundtrip(&msg, &fds)?.0 {
+            CompositorMsg::CommitAccepted { commit_seq } => Ok(commit_seq),
+            CompositorMsg::Error { code, message } => Err(ClientError::Denied {
+                code,
+                reason: message,
+            }),
+            _ => Err(ClientError::UnexpectedReply("CommitSurface")),
+        }
+    }
+
+    pub fn commit_surface_with_format(
+        &mut self,
+        params: CommitParams<'_>,
+        buffer_format: BufferFormatMeta,
+    ) -> Result<u64, ClientError> {
+        let mut fds = Vec::new();
+        if let Some(b) = params.buffer {
+            fds.push(b.as_fd());
+        }
+        if let Some(a) = params.acquire_fence {
+            fds.push(a.as_fd());
+        }
+        if let Some(r) = params.release_fence {
+            fds.push(r.as_fd());
+        }
+        let msg = CompositorMsg::CommitSurface {
+            surface_handle: params.surface_handle,
+            width: params.width,
+            height: params.height,
+            stride: params.stride,
+            pos_x: params.pos_x,
+            pos_y: params.pos_y,
+            damage: params.damage,
+            clip: params.clip,
+            transform: params.transform,
+            buffer_format,
             color: params.color,
             protection: params.protection,
             semantics: params.semantics,

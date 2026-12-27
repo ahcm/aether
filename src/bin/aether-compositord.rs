@@ -23,6 +23,7 @@ struct DaemonArgs {
     kms_device: Option<PathBuf>,
     evdev_paths: Vec<PathBuf>,
     evdev_auto: bool,
+    use_gpu: bool,
     width: u32,
     height: u32,
     tick_ms: u64,
@@ -35,6 +36,7 @@ fn parse_args() -> DaemonArgs {
         kms_device: None,
         evdev_paths: Vec::new(),
         evdev_auto: false,
+        use_gpu: false,
         width: 320,
         height: 240,
         tick_ms: 16,
@@ -64,6 +66,7 @@ fn parse_args() -> DaemonArgs {
                 }
             }
             "--evdev-auto" => cfg.evdev_auto = true,
+            "--gpu" => cfg.use_gpu = true,
             "--width" => {
                 if let Some(v) = args.next().and_then(|s| s.parse().ok()) {
                     cfg.width = v;
@@ -110,6 +113,7 @@ fn main() -> std::io::Result<()> {
 
     let mut cfg = CompositorConfig::headless(args.width, args.height);
     cfg.cursor_visible = kms_sink.is_some() || !evdev.fds().is_empty();
+    cfg.use_gpu_renderer = args.use_gpu;
     let mut compositor =
         HeadlessCompositor::bind_daemons(cfg, &args.comp_sock, &args.control_sock)?;
     let mut epoll = Epoll::create()?;

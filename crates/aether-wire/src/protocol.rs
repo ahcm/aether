@@ -120,6 +120,24 @@ pub struct SurfaceInfo {
     pub pos_y: i32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BufferFormatMeta {
+    pub fourcc: u32,
+    pub modifier: u64,
+    pub offset: u32,
+}
+
+impl Default for BufferFormatMeta {
+    fn default() -> Self {
+        // DRM_FORMAT_ARGB8888 ('A','R','2','4'), DRM_FORMAT_MOD_LINEAR (0).
+        Self {
+            fourcc: 0x3432_5241,
+            modifier: 0,
+            offset: 0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ProtectionFlags {
     pub capture_excluded: bool,
@@ -741,6 +759,7 @@ pub enum CompositorMsg {
         damage: Rect,
         clip: Option<Rect>,
         transform: Transform2D,
+        buffer_format: BufferFormatMeta,
         color: ColorMeta,
         protection: ProtectionFlags,
         semantics: Vec<SemanticNode>,
@@ -917,6 +936,7 @@ impl CompositorMsg {
                 damage,
                 clip,
                 transform,
+                buffer_format,
                 color,
                 protection,
                 semantics,
@@ -939,6 +959,9 @@ impl CompositorMsg {
                     encode_rect(&mut enc, c);
                 }
                 encode_transform(&mut enc, transform);
+                enc.put_u32(buffer_format.fourcc);
+                enc.put_u64(buffer_format.modifier);
+                enc.put_u32(buffer_format.offset);
                 enc.put_u8(color.color_space as u8);
                 enc.put_u32(color.max_luminance_nits);
                 enc.put_u32(color.sdr_white_nits);
@@ -1155,6 +1178,11 @@ impl CompositorMsg {
                     None
                 };
                 let transform = decode_transform(&mut dec)?;
+                let buffer_format = BufferFormatMeta {
+                    fourcc: dec.get_u32()?,
+                    modifier: dec.get_u64()?,
+                    offset: dec.get_u32()?,
+                };
                 let color = ColorMeta {
                     color_space: ColorSpace::from_u8(dec.get_u8()?)?,
                     max_luminance_nits: dec.get_u32()?,
@@ -1185,6 +1213,7 @@ impl CompositorMsg {
                     damage,
                     clip,
                     transform,
+                    buffer_format,
                     color,
                     protection,
                     semantics,
@@ -1383,6 +1412,7 @@ mod tests {
             },
             clip: None,
             transform: Transform2D::default(),
+            buffer_format: BufferFormatMeta::default(),
             color: ColorMeta::default(),
             protection: ProtectionFlags {
                 capture_excluded: true,

@@ -5,3 +5,5 @@ edition = "2024"
 
 [dependencies]
 aether-wire = { path = "../aether-wire" }
+aether-kms = { path = "../aether-kms" }
+aether-gpu = { path = "../aether-gpu" }

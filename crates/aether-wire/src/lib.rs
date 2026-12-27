@@ -13,8 +13,8 @@ pub use ocap::{
     Token,
 };
 pub use protocol::{
-    BrokerMsg, ColorMeta, ColorSpace, CompositorMsg, ControlMsg, DeliveredInput, ErrorCode,
-    InputEvent, ProtectionFlags, Rect, SemanticNode, SemanticRole, Stratum, SurfaceInfo,
+    BrokerMsg, BufferFormatMeta, ColorMeta, ColorSpace, CompositorMsg, ControlMsg, DeliveredInput,
+    ErrorCode, InputEvent, ProtectionFlags, Rect, SemanticNode, SemanticRole, Stratum, SurfaceInfo,
     Transform2D,
 };
 pub use ring::{
