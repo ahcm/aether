@@ -1,0 +1,174 @@
+#![forbid(unsafe_code)]
+
+//! `aether-session`: Desktop session orchestrator launching `aether-compositord`,
+//! `aether-brokerd`, `aether-shelld`, and `aether-wayland-bridge`.
+//!
+//! Usage:
+//!   aether-session [--runtime-dir <dir>] [--kms /dev/dri/card0] [--evdev-auto] [--width W] [--height H]
+
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
+use std::sync::atomic::Ordering;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use aether_wire::{install_termination_handler, send_sigterm};
+
+fn wait_for_socket(path: &Path, timeout: Duration) -> std::io::Result<()> {
+    let deadline = Instant::now() + timeout;
+    while !path.exists() {
+        if Instant::now() >= deadline {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("timed out waiting for {}", path.display()),
+            ));
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    Ok(())
+}
+
+fn sibling_bin(name: &str) -> PathBuf {
+    let exe = env::current_exe().unwrap_or_else(|_| PathBuf::from(name));
+    exe.parent()
+        .map(|d| d.join(name))
+        .unwrap_or_else(|| PathBuf::from(name))
+}
+
+fn main() -> std::io::Result<()> {
+    let mut runtime_dir = PathBuf::from("/tmp/aether-session");
+    let mut kms_dev: Option<String> = None;
+    let mut evdev_auto = false;
+    let mut evdev_devs: Vec<String> = Vec::new();
+    let mut width = "1280".to_owned();
+    let mut height = "720".to_owned();
+
+    let mut args = env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--runtime-dir" => {
+                if let Some(v) = args.next() {
+                    runtime_dir = PathBuf::from(v);
+                }
+            }
+            "--kms" => kms_dev = args.next(),
+            "--evdev-auto" => evdev_auto = true,
+            "--evdev" => {
+                if let Some(v) = args.next() {
+                    evdev_devs.push(v);
+                }
+            }
+            "--width" => {
+                if let Some(v) = args.next() {
+                    width = v;
+                }
+            }
+            "--height" => {
+                if let Some(v) = args.next() {
+                    height = v;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fs::create_dir_all(&runtime_dir)?;
+    let comp_sock = runtime_dir.join("compositor.sock");
+    let ctrl_sock = runtime_dir.join("control.sock");
+    let broker_sock = runtime_dir.join("broker.sock");
+    let trusted_sock = runtime_dir.join("trusted.sock");
+    let wayland_sock = runtime_dir.join("wayland-0");
+
+    let terminate = install_termination_handler();
+    let mut children: Vec<Child> = Vec::new();
+
+    // 1. Compositor daemon (Data Plane).
+    let mut comp_cmd = Command::new(sibling_bin("aether-compositord"));
+    comp_cmd
+        .args([
+            "--compositor-socket",
+            comp_sock.to_str().unwrap(),
+            "--control-socket",
+            ctrl_sock.to_str().unwrap(),
+            "--width",
+            &width,
+            "--height",
+            &height,
+        ]);
+    if let Some(ref dev) = kms_dev {
+        comp_cmd.args(["--kms", dev]);
+    }
+    if evdev_auto {
+        comp_cmd.arg("--evdev-auto");
+    }
+    for dev in &evdev_devs {
+        comp_cmd.args(["--evdev", dev]);
+    }
+    children.push(comp_cmd.spawn()?);
+    wait_for_socket(&ctrl_sock, Duration::from_secs(3))?;
+    wait_for_socket(&comp_sock, Duration::from_secs(3))?;
+
+    // 2. Policy Broker daemon (Control Plane).
+    children.push(
+        Command::new(sibling_bin("aether-brokerd"))
+            .args([
+                "--broker-socket",
+                broker_sock.to_str().unwrap(),
+                "--control-socket",
+                ctrl_sock.to_str().unwrap(),
+                "--trusted-socket",
+                trusted_sock.to_str().unwrap(),
+            ])
+            .spawn()?,
+    );
+    wait_for_socket(&broker_sock, Duration::from_secs(3))?;
+    wait_for_socket(&trusted_sock, Duration::from_secs(3))?;
+
+    // 3. Trusted Shell + Master-Stack Tiling WM.
+    children.push(
+        Command::new(sibling_bin("aether-shelld"))
+            .args([
+                "--broker-socket",
+                trusted_sock.to_str().unwrap(),
+                "--compositor-socket",
+                comp_sock.to_str().unwrap(),
+            ])
+            .spawn()?,
+    );
+
+    // 4. Isolated Rootless Wayland Compatibility Bridge.
+    children.push(
+        Command::new(sibling_bin("aether-wayland-bridge"))
+            .args([
+                "--wayland-socket",
+                wayland_sock.to_str().unwrap(),
+                "--broker-socket",
+                broker_sock.to_str().unwrap(),
+                "--compositor-socket",
+                comp_sock.to_str().unwrap(),
+            ])
+            .spawn()?,
+    );
+    wait_for_socket(&wayland_sock, Duration::from_secs(3))?;
+
+    println!("aether-session ready:");
+    println!("  AETHER_BROKER_SOCKET={}", broker_sock.display());
+    println!("  AETHER_COMPOSITOR_SOCKET={}", comp_sock.display());
+    println!("  XDG_RUNTIME_DIR={}", runtime_dir.display());
+    println!("  WAYLAND_DISPLAY=wayland-0");
+
+    while !terminate.load(Ordering::Acquire) {
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    // Graceful shutdown in reverse startup order.
+    for child in children.iter().rev() {
+        let _ = send_sigterm(child.id());
+    }
+    for mut child in children.into_iter().rev() {
+        let _ = child.wait();
+    }
+    Ok(())
+}

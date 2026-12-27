@@ -8,6 +8,7 @@ use std::time::Instant;
 use aether_broker::{PolicyBroker, PolicyConfig};
 use aether_client::{BrokerClient, CommitParams, CompositorClient, solid_shm_buffer};
 use aether_compositor::{CompositorConfig, HeadlessCompositor};
+use aether_input::{EV_REL, EV_SYN, EvdevTranslator, REL_X, REL_Y, RawEvdevEvent};
 use aether_kms::{
     ColorPipeline, DisplayColorCaps, DmaBufDesc, DmaBufHeap, DmaBufPlane, FormatModifierPair,
     KmsOutput, KmsPlane, MockKmsBackend, PlanePromoter, PlaneType, ScanoutCandidate, fourcc,
@@ -18,9 +19,11 @@ use aether_profiles::{
     DeltaStreamEncoder, HopMetadata, KeyedQuoteVerifier, PosePredictor, PoseSample,
     ReprojectionScheduler, TeeKind, VideoEncoder, VirtioSceneFragment, VmBoundaryPolicy, VmId,
 };
+use aether_shell::MasterStackTiler;
 use aether_wire::{
     CapabilityScope, ColorMeta, ColorSpace, CompositorMsg, Handle, IdentityId, InputEvent,
-    ProtectionFlags, Rect, SeqPacketStream, ShmRingConsumer, ShmRingProducer, Stratum, Transform2D,
+    ProtectionFlags, Rect, SeqPacketStream, ShmRingConsumer, ShmRingProducer, Stratum, SurfaceInfo,
+    Transform2D,
 };
 
 fn bench_compositor_frame_and_input(frames: usize) {
@@ -418,6 +421,65 @@ fn bench_profile_c_and_d() {
     );
 }
 
+fn bench_desktop_input_and_tiler() {
+    let mut tr = EvdevTranslator::new(1920, 1080);
+    let batch: Vec<u8> = [
+        RawEvdevEvent {
+            tv_sec: 1,
+            tv_usec: 0,
+            ev_type: EV_REL,
+            code: REL_X,
+            value: 3,
+        },
+        RawEvdevEvent {
+            tv_sec: 1,
+            tv_usec: 0,
+            ev_type: EV_REL,
+            code: REL_Y,
+            value: -2,
+        },
+        RawEvdevEvent {
+            tv_sec: 1,
+            tv_usec: 0,
+            ev_type: EV_SYN,
+            code: 0,
+            value: 0,
+        },
+    ]
+    .iter()
+    .flat_map(|e| e.to_bytes())
+    .collect();
+
+    let ev_iters = 50_000usize;
+    let t0 = Instant::now();
+    for _ in 0..ev_iters {
+        let _ = tr.feed_bytes(&batch);
+    }
+    let ev_ns = t0.elapsed().as_nanos() as f64 / ev_iters as f64;
+
+    let tiler = MasterStackTiler::new(1920, 1080);
+    let surfaces: Vec<SurfaceInfo> = (1..=8u64)
+        .map(|id| SurfaceInfo {
+            surface_id: id,
+            stratum: Stratum::Normal,
+            parent_id: None,
+            width: 640,
+            height: 480,
+            pos_x: 0,
+            pos_y: 0,
+        })
+        .collect();
+    let tile_iters = 50_000usize;
+    let t1 = Instant::now();
+    for _ in 0..tile_iters {
+        let _ = tiler.compute_layout(&surfaces);
+    }
+    let tile_ns = t1.elapsed().as_nanos() as f64 / tile_iters as f64;
+    println!(
+        "[bench] desktop_evdev_and_tiler (50000 iters): evdev_batch={ev_ns:.1} ns/op | tile_8_wins={tile_ns:.1} ns/layout"
+    );
+}
+
 fn main() {
     bench_shm_ring_vs_seqpacket(50_000);
     bench_compositor_frame_and_input(500);
@@ -425,4 +487,5 @@ fn main() {
     bench_profile_a_delta_capture();
     bench_profile_b_boundary_broker();
     bench_profile_c_and_d();
+    bench_desktop_input_and_tiler();
 }
