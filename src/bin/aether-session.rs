@@ -41,6 +41,7 @@ fn main() -> std::io::Result<()> {
     let mut runtime_dir = PathBuf::from("/tmp/aether-session");
     let mut kms_dev: Option<String> = None;
     let mut evdev_auto = false;
+    let mut use_gpu = false;
     let mut evdev_devs: Vec<String> = Vec::new();
     let mut width = "1280".to_owned();
     let mut height = "720".to_owned();
@@ -55,6 +56,7 @@ fn main() -> std::io::Result<()> {
             }
             "--kms" => kms_dev = args.next(),
             "--evdev-auto" => evdev_auto = true,
+            "--gpu" => use_gpu = true,
             "--evdev" => {
                 if let Some(v) = args.next() {
                     evdev_devs.push(v);
@@ -102,6 +104,9 @@ fn main() -> std::io::Result<()> {
     }
     if evdev_auto {
         comp_cmd.arg("--evdev-auto");
+    }
+    if use_gpu {
+        comp_cmd.arg("--gpu");
     }
     for dev in &evdev_devs {
         comp_cmd.args(["--evdev", dev]);

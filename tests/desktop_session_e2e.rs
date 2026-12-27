@@ -14,9 +14,13 @@ use std::time::{Duration, Instant};
 
 use aether_client::{BrokerClient, CommitParams, CompositorClient, solid_shm_buffer};
 use aether_compositor::DEFAULT_INDICATOR_COLOR;
+use aether_kms::{fourcc, modifier};
 use aether_shell::{STATUS_BAR_ACCENT, STATUS_BAR_BG};
 use aether_wayland_bridge::{
-    WL_DISPLAY_ID, WL_SHM_FORMAT_ARGB8888, wl_encode_msg, wl_put_i32, wl_put_str, wl_put_u32,
+    GLOBAL_WL_COMPOSITOR, GLOBAL_WL_DATA_DEVICE_MANAGER, GLOBAL_WL_OUTPUT, GLOBAL_WL_SEAT,
+    GLOBAL_XDG_WM_BASE, GLOBAL_ZWP_LINUX_DMABUF, GLOBAL_ZXDG_DECORATION_MANAGER, WL_DISPLAY_ID,
+    WL_SHM_FORMAT_ARGB8888, ZXDG_DECORATION_MODE_SERVER_SIDE, wl_encode_msg, wl_put_i32,
+    wl_put_str, wl_put_u32,
 };
 use aether_wire::{
     CapabilityScope, ColorMeta, ProtectionFlags, Rect, ShmMemfd, Stratum, SyncFence, Transform2D,
@@ -291,5 +295,283 @@ fn full_desktop_session_tiles_native_and_wayland_clients() {
     assert!(!comp_sock.exists());
     assert!(!ctrl_sock.exists());
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn extended_wayland_protocols_dmabuf_xkb_output_decoration_clipboard() {
+    let pid = std::process::id();
+    let dir = std::env::temp_dir().join(format!("aether-wl-ext-e2e-{pid}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let comp_sock = dir.join("compositor.sock");
+    let ctrl_sock = dir.join("control.sock");
+    let broker_sock = dir.join("broker.sock");
+    let wl_sock = dir.join("wayland-0");
+
+    let mut comp = Command::new(env!("CARGO_BIN_EXE_aether-compositord"))
+        .args([
+            "--compositor-socket",
+            comp_sock.to_str().unwrap(),
+            "--control-socket",
+            ctrl_sock.to_str().unwrap(),
+            "--width",
+            "320",
+            "--height",
+            "240",
+            "--tick-ms",
+            "5",
+            "--gpu",
+        ])
+        .spawn()
+        .expect("spawn compositord --gpu");
+    wait_for_socket(&ctrl_sock, Duration::from_secs(2));
+    wait_for_socket(&comp_sock, Duration::from_secs(2));
+
+    let mut broker = Command::new(env!("CARGO_BIN_EXE_aether-brokerd"))
+        .args([
+            "--broker-socket",
+            broker_sock.to_str().unwrap(),
+            "--control-socket",
+            ctrl_sock.to_str().unwrap(),
+        ])
+        .spawn()
+        .expect("spawn brokerd");
+    wait_for_socket(&broker_sock, Duration::from_secs(2));
+
+    let mut bridge = Command::new(env!("CARGO_BIN_EXE_aether-wayland-bridge"))
+        .args([
+            "--wayland-socket",
+            wl_sock.to_str().unwrap(),
+            "--broker-socket",
+            broker_sock.to_str().unwrap(),
+            "--compositor-socket",
+            comp_sock.to_str().unwrap(),
+        ])
+        .spawn()
+        .expect("spawn wayland-bridge");
+    wait_for_socket(&wl_sock, Duration::from_secs(2));
+
+    // Native client populates brokered clipboard + holds CaptureOutput lease.
+    let mut bc = BrokerClient::connect(&broker_sock).unwrap();
+    let mut cc = CompositorClient::connect(&comp_sock).unwrap();
+    let (_, tok) = bc.authenticate().unwrap();
+    let (_, _, cw_tok) = bc
+        .request_capability(CapabilityScope::ClipboardWrite, 0)
+        .unwrap();
+    let (_, _, cap_out_tok) = bc
+        .request_capability(CapabilityScope::CaptureOutput, 400)
+        .unwrap();
+    thread::sleep(Duration::from_millis(20));
+    cc.hello(tok).unwrap();
+    let cw_h = cc.activate_capability(cw_tok).unwrap();
+    let cap_out_h = cc.activate_capability(cap_out_tok).unwrap();
+    cc.set_clipboard(cw_h, "text/plain", b"from-aether-clipboard".to_vec())
+        .unwrap();
+
+    // Wayland client binds extended globals: compositor(3), xdg_wm_base(4), seat(5), output(6),
+    // decoration_manager(7), linux_dmabuf(8), data_device_manager(9).
+    let wl = UnixStreamFd::connect(&wl_sock).unwrap();
+    let mut b = Vec::new();
+    wl_put_u32(&mut b, 2);
+    wl.send_bytes(&wl_encode_msg(WL_DISPLAY_ID, 1, &b), &[])
+        .unwrap();
+
+    for (name, iface, ver, id) in [
+        (GLOBAL_WL_COMPOSITOR, "wl_compositor", 4u32, 3u32),
+        (GLOBAL_XDG_WM_BASE, "xdg_wm_base", 2, 4),
+        (GLOBAL_WL_SEAT, "wl_seat", 5, 5),
+        (GLOBAL_WL_OUTPUT, "wl_output", 4, 6),
+        (
+            GLOBAL_ZXDG_DECORATION_MANAGER,
+            "zxdg_decoration_manager_v1",
+            1,
+            7,
+        ),
+        (GLOBAL_ZWP_LINUX_DMABUF, "zwp_linux_dmabuf_v1", 3, 8),
+        (GLOBAL_WL_DATA_DEVICE_MANAGER, "wl_data_device_manager", 3, 9),
+    ] {
+        let mut a = Vec::new();
+        wl_put_u32(&mut a, name);
+        wl_put_str(&mut a, iface);
+        wl_put_u32(&mut a, ver);
+        wl_put_u32(&mut a, id);
+        wl.send_bytes(&wl_encode_msg(2, 0, &a), &[]).unwrap();
+    }
+
+    // 1. wl_seat::get_keyboard(id=10) -> expects XKB v1 keymap memfd via SCM_RIGHTS.
+    let mut a = Vec::new();
+    wl_put_u32(&mut a, 10);
+    wl.send_bytes(&wl_encode_msg(5, 1, &a), &[]).unwrap();
+
+    // 2. Create surface(11) + xdg_surface(12) + xdg_toplevel(13) + zxdg_toplevel_decoration(14).
+    let mut a = Vec::new();
+    wl_put_u32(&mut a, 11);
+    wl.send_bytes(&wl_encode_msg(3, 0, &a), &[]).unwrap();
+    let mut a = Vec::new();
+    wl_put_u32(&mut a, 12);
+    wl_put_u32(&mut a, 11);
+    wl.send_bytes(&wl_encode_msg(4, 2, &a), &[]).unwrap();
+    let mut a = Vec::new();
+    wl_put_u32(&mut a, 13);
+    wl.send_bytes(&wl_encode_msg(12, 1, &a), &[]).unwrap();
+    let mut a = Vec::new();
+    wl_put_u32(&mut a, 14);
+    wl_put_u32(&mut a, 13);
+    wl.send_bytes(&wl_encode_msg(7, 1, &a), &[]).unwrap();
+
+    // 3. zwp_linux_dmabuf_v1::create_params(15) -> add(plane=0, purple 64x64 fd) -> create_immed(buf=16) -> commit!
+    let mut a = Vec::new();
+    wl_put_u32(&mut a, 15);
+    wl.send_bytes(&wl_encode_msg(8, 1, &a), &[]).unwrap();
+
+    let dmabuf_shm = solid_shm_buffer(64, 64, 0xFFAA_22FF).unwrap();
+    let mut a = Vec::new();
+    wl_put_u32(&mut a, 0); // plane_idx
+    wl_put_u32(&mut a, 0); // offset
+    wl_put_u32(&mut a, 64 * 4); // stride
+    wl_put_u32(&mut a, (modifier::LINEAR >> 32) as u32);
+    wl_put_u32(&mut a, modifier::LINEAR as u32);
+    wl.send_bytes(&wl_encode_msg(15, 1, &a), &[dmabuf_shm.as_fd()])
+        .unwrap();
+
+    let mut a = Vec::new();
+    wl_put_u32(&mut a, 16); // new buffer id
+    wl_put_i32(&mut a, 64);
+    wl_put_i32(&mut a, 64);
+    wl_put_u32(&mut a, fourcc::ARGB8888);
+    wl_put_u32(&mut a, 0); // flags
+    wl.send_bytes(&wl_encode_msg(15, 3, &a), &[]).unwrap();
+
+    let mut a = Vec::new();
+    wl_put_u32(&mut a, 16);
+    wl_put_i32(&mut a, 0);
+    wl_put_i32(&mut a, 0);
+    wl.send_bytes(&wl_encode_msg(11, 1, &a), &[]).unwrap();
+    wl.send_bytes(&wl_encode_msg(11, 6, &[]), &[]).unwrap();
+
+    // 4. wl_data_device_manager::get_data_device(id=17, seat=5) -> triggers selection offer from Aether clipboard!
+    let mut a = Vec::new();
+    wl_put_u32(&mut a, 17);
+    wl_put_u32(&mut a, 5);
+    wl.send_bytes(&wl_encode_msg(9, 1, &a), &[]).unwrap();
+
+    // 5. wl_display::sync(cb=18) barrier so we know all prior replies have been flushed.
+    let mut a = Vec::new();
+    wl_put_u32(&mut a, 18);
+    wl.send_bytes(&wl_encode_msg(WL_DISPLAY_ID, 0, &a), &[]).unwrap();
+
+    let mut sync_del_args = Vec::new();
+    wl_put_u32(&mut sync_del_args, 18);
+    let sync_done_marker = wl_encode_msg(WL_DISPLAY_ID, 1, &sync_del_args);
+
+    // Read Wayland replies and SCM_RIGHTS fds until sync barrier completes.
+    wl.set_nonblocking(true).unwrap();
+    let mut wl_rx = Vec::new();
+    let mut rx_fds = Vec::new();
+    let mut tmp = [0u8; 4096];
+    let mut fds_chunk = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        match wl.recv_bytes(&mut tmp, &mut fds_chunk) {
+            Ok(n) if n > 0 => {
+                wl_rx.extend_from_slice(&tmp[..n]);
+                rx_fds.extend(fds_chunk.drain(..));
+            }
+            _ => thread::sleep(Duration::from_millis(5)),
+        }
+        if wl_rx
+            .windows(sync_done_marker.len())
+            .any(|w| w == sync_done_marker.as_slice())
+        {
+            break;
+        }
+    }
+
+    // Verify XKB keymap memfd received and contains "xkb_keymap {".
+    assert!(!rx_fds.is_empty(), "expected XKB keymap fd over SCM_RIGHTS");
+    let km_shm = ShmMemfd::from_owned_fd(rx_fds.remove(0), 64).unwrap();
+    let km_map = km_shm.map_read_only().unwrap();
+    let km_text = std::str::from_utf8(km_map.as_slice()).unwrap();
+    assert!(km_text.starts_with("xkb_keymap {"), "unexpected keymap: {km_text}");
+
+    // Verify wl_output(6)::mode(3, 320, 240, 60000) and zxdg_toplevel_decoration(14)::configure(SERVER_SIDE).
+    let mut mode_args = Vec::new();
+    wl_put_u32(&mut mode_args, 3);
+    wl_put_i32(&mut mode_args, 320);
+    wl_put_i32(&mut mode_args, 240);
+    wl_put_i32(&mut mode_args, 60_000);
+    let expected_mode = wl_encode_msg(6, 1, &mode_args);
+    assert!(
+        wl_rx
+            .windows(expected_mode.len())
+            .any(|w| w == expected_mode.as_slice()),
+        "missing wl_output::mode(320x240)"
+    );
+
+    let mut dec_args = Vec::new();
+    wl_put_u32(&mut dec_args, ZXDG_DECORATION_MODE_SERVER_SIDE);
+    let expected_dec = wl_encode_msg(14, 0, &dec_args);
+    assert!(
+        wl_rx
+            .windows(expected_dec.len())
+            .any(|w| w == expected_dec.as_slice()),
+        "missing zxdg_toplevel_decoration::configure(SERVER_SIDE)"
+    );
+
+    // Verify wl_data_device(17)::selection(offer_id=0xFF00_0001) and receive clipboard via ShmMemfd/file!
+    let offer_id = 0xFF00_0001u32;
+    let mut sel_args = Vec::new();
+    wl_put_u32(&mut sel_args, offer_id);
+    let expected_sel = wl_encode_msg(17, 5, &sel_args);
+    assert!(
+        wl_rx
+            .windows(expected_sel.len())
+            .any(|w| w == expected_sel.as_slice()),
+        "missing wl_data_device::selection offer"
+    );
+
+    let clip_sink = ShmMemfd::create(64).unwrap();
+    let mut rargs = Vec::new();
+    wl_put_str(&mut rargs, "text/plain");
+    wl.send_bytes(&wl_encode_msg(offer_id, 1, &rargs), &[clip_sink.as_fd()])
+        .unwrap();
+
+    let clip_deadline = Instant::now() + Duration::from_secs(2);
+    let mut clip_ok = false;
+    while Instant::now() < clip_deadline {
+        let map = clip_sink.map_read_only().unwrap();
+        if map.as_slice().starts_with(b"from-aether-clipboard") {
+            clip_ok = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(clip_ok, "Wayland wl_data_offer::receive did not deliver Aether clipboard");
+
+    // Verify zwp_linux_dmabuf_v1 purple buffer composited into live compositor output!
+    let px_deadline = Instant::now() + Duration::from_secs(2);
+    let mut dmabuf_visible = false;
+    while Instant::now() < px_deadline {
+        if let Ok(Some(frame)) = cc.poll_capture(cap_out_h) {
+            if frame.pixel(16, 16).unwrap() == 0xFFAA_22FF {
+                dmabuf_visible = true;
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(dmabuf_visible, "zwp_linux_dmabuf_v1 surface pixels not visible on output");
+
+    drop(wl);
+    drop(cc);
+    drop(bc);
+    for child in [&bridge, &broker, &comp] {
+        send_sigterm(child.id()).unwrap();
+    }
+    assert!(bridge.wait().unwrap().success());
+    assert!(broker.wait().unwrap().success());
+    assert!(comp.wait().unwrap().success());
     let _ = std::fs::remove_dir_all(&dir);
 }

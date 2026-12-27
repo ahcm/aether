@@ -2,33 +2,56 @@
 
 //! Isolated Wayland-to-Aether Rootless Compatibility Bridge.
 //!
-//! Speaks the native Wayland binary wire protocol (`AF_UNIX` `SOCK_STREAM` + `SCM_RIGHTS`)
-//! for `wl_display`, `wl_registry`, `wl_compositor`, `wl_shm`/`wl_shm_pool`/`wl_buffer`,
-//! `wl_surface`, `xdg_wm_base`/`xdg_surface`/`xdg_toplevel`, and `wl_seat` (`wl_pointer`,
-//! `wl_keyboard`).
+//! Speaks the native Wayland binary wire protocol (`AF_UNIX` `SOCK_STREAM` + `SCM_RIGHTS`) for:
+//! - Core: `wl_display`, `wl_registry`, `wl_compositor`, `wl_shm`/`wl_shm_pool`/`wl_buffer`,
+//!   `wl_surface`, `wl_output` (v4), `wl_seat` (v5, `wl_pointer`, `wl_keyboard` + XKB v1 memfd).
+//! - Shell & Decorations: `xdg_wm_base`/`xdg_surface`/`xdg_toplevel`, `zxdg_decoration_manager_v1`.
+//! - Zero-Copy Buffers: `zwp_linux_dmabuf_v1` (v3) validated via `aether-kms`.
+//! - Clipboard: `wl_data_device_manager` (v3) bridged to Aether capability-gated clipboard.
 //!
 //! Security isolation: each Wayland client runs under an attenuated Aether sub-identity
-//! restricted solely to `CreateSurface { max_stratum: Stratum::Normal }`.
+//! restricted to `CreateSurface { max_stratum: Normal }` plus optional brokered clipboard
+//! capabilities (blocked automatically while `SecurePrompt` or `SessionLock` is active).
 
 use std::collections::{HashMap, VecDeque};
-use std::io;
+use std::fs::File;
+use std::io::{self, Write};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::{Path, PathBuf};
 
 use aether_client::{BrokerClient, CommitParams, CompositorClient};
+use aether_kms::{
+    DmaBufDesc, DmaBufHeap, DmaBufPlane, FormatCaps, FormatModifierPair, fourcc, modifier,
+    validate_dmabuf_import,
+};
 use aether_wire::{
-    CapabilityScope, ColorMeta, Handle, InputEvent, ProtectionFlags, Rect, ShmMemfd, Stratum,
-    SyncFence, Transform2D, UnixStreamFd, UnixStreamListener,
+    BufferFormatMeta, CapabilityScope, ColorMeta, Handle, IdentityId, InputEvent, ProtectionFlags,
+    Rect, ShmMemfd, Stratum, SyncFence, Transform2D, UnixStreamFd, UnixStreamListener,
 };
 
 pub const WL_DISPLAY_ID: u32 = 1;
 pub const WL_SHM_FORMAT_ARGB8888: u32 = 0;
 pub const WL_SHM_FORMAT_XRGB8888: u32 = 1;
+pub const ZXDG_DECORATION_MODE_SERVER_SIDE: u32 = 2;
 
-const GLOBAL_WL_COMPOSITOR: u32 = 1;
-const GLOBAL_WL_SHM: u32 = 2;
-const GLOBAL_XDG_WM_BASE: u32 = 3;
-const GLOBAL_WL_SEAT: u32 = 4;
+pub const GLOBAL_WL_COMPOSITOR: u32 = 1;
+pub const GLOBAL_WL_SHM: u32 = 2;
+pub const GLOBAL_XDG_WM_BASE: u32 = 3;
+pub const GLOBAL_WL_SEAT: u32 = 4;
+pub const GLOBAL_WL_OUTPUT: u32 = 5;
+pub const GLOBAL_ZXDG_DECORATION_MANAGER: u32 = 6;
+pub const GLOBAL_ZWP_LINUX_DMABUF: u32 = 7;
+pub const GLOBAL_WL_DATA_DEVICE_MANAGER: u32 = 8;
+
+/// Minimal valid XKB v1 US QWERTY keymap delivered over `wl_keyboard::keymap`.
+const MINIMAL_XKB_KEYMAP: &str = concat!(
+    "xkb_keymap {\n",
+    "xkb_keycodes \"evdev\" { minimum = 8; maximum = 255; <ESC> = 9; <AD01> = 24; <AC01> = 38; <RTRN> = 36; <SPCE> = 65; <LFSH> = 50; <LCTL> = 37; <LALT> = 64; };\n",
+    "xkb_types \"basic\" { virtual_modifiers NumLock; type \"ONE_LEVEL\" { modifiers = none; }; type \"ALPHABETIC\" { modifiers = Shift; map[Shift] = Level2; }; };\n",
+    "xkb_compatibility \"basic\" { interpret Any+AnyOf(all) { action= SetMods(modifiers=modMapMods,clearLocks); }; };\n",
+    "xkb_symbols \"us\" { key <ESC> { [ Escape ] }; key <AD01> { [ q, Q ] }; key <AC01> { [ a, A ] }; key <RTRN> { [ Return ] }; key <SPCE> { [ space ] }; key <LFSH> { [ Shift_L ] }; key <LCTL> { [ Control_L ] }; key <LALT> { [ Alt_L ] }; modifier_map Shift { <LFSH> }; modifier_map Control { <LCTL> }; modifier_map Mod1 { <LALT> }; };\n",
+    "};\n\0"
+);
 
 /// Encodes one Wayland wire message: `[obj_id: u32][size: u16 << 16 | opcode: u16][args...]`.
 pub fn wl_encode_msg(obj_id: u32, opcode: u16, args: &[u8]) -> Vec<u8> {
@@ -111,19 +134,50 @@ enum WlObject {
     Seat,
     Pointer,
     Keyboard,
+    Output,
+    DecorationManager,
+    ToplevelDecoration,
+    LinuxDmabuf,
+    LinuxBufferParams,
+    DataDeviceManager,
+    DataSource,
+    DataDevice,
+    DataOffer,
 }
 
 struct ShmPoolState {
     shm: ShmMemfd,
 }
 
-struct ShmBufferState {
-    pool_id: u32,
-    offset: usize,
-    width: u32,
-    height: u32,
-    stride: u32,
-    format: u32,
+enum BufferBacking {
+    Shm {
+        pool_id: u32,
+        offset: usize,
+        width: u32,
+        height: u32,
+        stride: u32,
+        format: u32,
+    },
+    DmaBuf {
+        shm: ShmMemfd,
+        desc: DmaBufDesc,
+    },
+}
+
+struct DmaBufParamsState {
+    plane0_fd: Option<OwnedFd>,
+    plane0_offset: u32,
+    plane0_stride: u32,
+    modifier: u64,
+}
+
+struct DataSourceState {
+    mimes: Vec<String>,
+}
+
+struct DataOfferState {
+    mime: String,
+    data: Vec<u8>,
 }
 
 struct WlSurfaceState {
@@ -141,14 +195,24 @@ struct WaylandClientSession {
     rx_fds: VecDeque<OwnedFd>,
     objects: HashMap<u32, WlObject>,
     pools: HashMap<u32, ShmPoolState>,
-    buffers: HashMap<u32, ShmBufferState>,
+    buffers: HashMap<u32, BufferBacking>,
+    dmabuf_params: HashMap<u32, DmaBufParamsState>,
+    data_sources: HashMap<u32, DataSourceState>,
+    data_offers: HashMap<u32, DataOfferState>,
     surfaces: HashMap<u32, WlSurfaceState>,
     aether_to_wl_surface: HashMap<u64, u32>,
     pointer_id: Option<u32>,
     keyboard_id: Option<u32>,
+    data_device_id: Option<u32>,
     serial: u32,
+    next_server_id: u32,
+    output_width: u32,
+    output_height: u32,
     aether_cc: CompositorClient,
+    aether_identity: IdentityId,
     aether_surf_cap: Handle,
+    aether_clip_read: Option<Handle>,
+    aether_clip_write: Option<Handle>,
 }
 
 impl WaylandClientSession {
@@ -157,9 +221,74 @@ impl WaylandClientSession {
         self.serial
     }
 
+    fn alloc_server_id(&mut self) -> u32 {
+        let id = self.next_server_id;
+        self.next_server_id = self.next_server_id.wrapping_add(1);
+        id
+    }
+
     fn send_event(&self, obj_id: u32, opcode: u16, args: &[u8]) {
         let msg = wl_encode_msg(obj_id, opcode, args);
         let _ = self.stream.send_bytes(&msg, &[]);
+    }
+
+    fn send_event_with_fd(&self, obj_id: u32, opcode: u16, args: &[u8], fd: BorrowedFd<'_>) {
+        let msg = wl_encode_msg(obj_id, opcode, args);
+        let _ = self.stream.send_bytes(&msg, &[fd]);
+    }
+
+    fn supported_dmabuf_caps() -> FormatCaps {
+        FormatCaps {
+            supported: vec![
+                FormatModifierPair {
+                    fourcc: fourcc::ARGB8888,
+                    modifier: modifier::LINEAR,
+                },
+                FormatModifierPair {
+                    fourcc: fourcc::XRGB8888,
+                    modifier: modifier::LINEAR,
+                },
+                FormatModifierPair {
+                    fourcc: fourcc::ARGB8888,
+                    modifier: modifier::AMD_GFX11_DCC,
+                },
+                FormatModifierPair {
+                    fourcc: fourcc::XRGB8888,
+                    modifier: modifier::I915_Y_TILED,
+                },
+            ],
+            allow_protected_heap: false,
+            max_width: 4096,
+            max_height: 4096,
+        }
+    }
+
+    fn push_clipboard_selection_offer(&mut self) {
+        let (Some(dd_id), Some(cr_h)) = (self.data_device_id, self.aether_clip_read) else {
+            return;
+        };
+        if let Ok(Some((mime, data))) = self.aether_cc.get_clipboard(cr_h) {
+            let offer_id = self.alloc_server_id();
+            self.objects.insert(offer_id, WlObject::DataOffer);
+            self.data_offers.insert(
+                offer_id,
+                DataOfferState {
+                    mime: mime.clone(),
+                    data,
+                },
+            );
+            let mut a1 = Vec::new();
+            wl_put_u32(&mut a1, offer_id);
+            self.send_event(dd_id, 0, &a1); // wl_data_device::data_offer
+
+            let mut a2 = Vec::new();
+            wl_put_str(&mut a2, &mime);
+            self.send_event(offer_id, 0, &a2); // wl_data_offer::offer
+
+            let mut a3 = Vec::new();
+            wl_put_u32(&mut a3, offer_id);
+            self.send_event(dd_id, 5, &a3); // wl_data_device::selection
+        }
     }
 
     fn poll_aether_feedback_and_input(&mut self) {
@@ -188,8 +317,8 @@ impl WaylandClientSession {
                 InputEvent::PointerMove { x, y } => {
                     if let Some(pid) = self.pointer_id {
                         let mut args = Vec::new();
-                        wl_put_u32(&mut args, 0); // time
-                        wl_put_i32(&mut args, x << 8); // wl_fixed_t 24.8
+                        wl_put_u32(&mut args, 0);
+                        wl_put_i32(&mut args, x << 8);
                         wl_put_i32(&mut args, y << 8);
                         self.send_event(pid, 2, &args); // wl_pointer::motion
                         self.send_event(pid, 5, &[]); // wl_pointer::frame
@@ -203,7 +332,7 @@ impl WaylandClientSession {
                         wl_put_u32(&mut args, 0);
                         wl_put_u32(&mut args, button);
                         wl_put_u32(&mut args, u32::from(pressed));
-                        self.send_event(pid, 3, &args); // wl_pointer::button
+                        self.send_event(pid, 3, &args);
                         self.send_event(pid, 5, &[]);
                     }
                 }
@@ -217,14 +346,13 @@ impl WaylandClientSession {
                         wl_put_u32(&mut args, 0);
                         wl_put_u32(&mut args, keycode);
                         wl_put_u32(&mut args, u32::from(pressed));
-                        self.send_event(kid, 3, &args); // wl_keyboard::key
+                        self.send_event(kid, 3, &args);
                     }
                 }
             }
         }
     }
 
-    /// Reads ready Wayland wire messages; returns `false` on disconnect.
     fn poll_wayland(&mut self) -> bool {
         let mut tmp = [0u8; 4096];
         let mut fds = Vec::new();
@@ -269,10 +397,10 @@ impl WaylandClientSession {
                 if let Some(cb_id) = wl_get_u32(payload, &mut off) {
                     let mut args = Vec::new();
                     wl_put_u32(&mut args, self.next_serial());
-                    self.send_event(cb_id, 0, &args); // wl_callback::done
+                    self.send_event(cb_id, 0, &args);
                     let mut del = Vec::new();
                     wl_put_u32(&mut del, cb_id);
-                    self.send_event(WL_DISPLAY_ID, 1, &del); // wl_display::delete_id
+                    self.send_event(WL_DISPLAY_ID, 1, &del);
                 }
             }
             // wl_display::get_registry(registry: new_id)
@@ -284,12 +412,20 @@ impl WaylandClientSession {
                         (GLOBAL_WL_SHM, "wl_shm", 1u32),
                         (GLOBAL_XDG_WM_BASE, "xdg_wm_base", 2u32),
                         (GLOBAL_WL_SEAT, "wl_seat", 5u32),
+                        (GLOBAL_WL_OUTPUT, "wl_output", 4u32),
+                        (
+                            GLOBAL_ZXDG_DECORATION_MANAGER,
+                            "zxdg_decoration_manager_v1",
+                            1u32,
+                        ),
+                        (GLOBAL_ZWP_LINUX_DMABUF, "zwp_linux_dmabuf_v1", 3u32),
+                        (GLOBAL_WL_DATA_DEVICE_MANAGER, "wl_data_device_manager", 3u32),
                     ] {
                         let mut args = Vec::new();
                         wl_put_u32(&mut args, name);
                         wl_put_str(&mut args, iface);
                         wl_put_u32(&mut args, ver);
-                        self.send_event(reg_id, 0, &args); // wl_registry::global
+                        self.send_event(reg_id, 0, &args);
                     }
                 }
             }
@@ -308,7 +444,7 @@ impl WaylandClientSession {
                         for fmt in [WL_SHM_FORMAT_ARGB8888, WL_SHM_FORMAT_XRGB8888] {
                             let mut args = Vec::new();
                             wl_put_u32(&mut args, fmt);
-                            self.send_event(new_id, 0, &args); // wl_shm::format
+                            self.send_event(new_id, 0, &args);
                         }
                     }
                     GLOBAL_XDG_WM_BASE => {
@@ -317,11 +453,63 @@ impl WaylandClientSession {
                     GLOBAL_WL_SEAT => {
                         self.objects.insert(new_id, WlObject::Seat);
                         let mut caps = Vec::new();
-                        wl_put_u32(&mut caps, 1 | 2); // POINTER | KEYBOARD
+                        wl_put_u32(&mut caps, 1 | 2);
                         self.send_event(new_id, 0, &caps);
                         let mut sname = Vec::new();
                         wl_put_str(&mut sname, "aether-seat0");
                         self.send_event(new_id, 1, &sname);
+                    }
+                    GLOBAL_WL_OUTPUT => {
+                        self.objects.insert(new_id, WlObject::Output);
+                        // wl_output::geometry (opcode 0)
+                        let mut g = Vec::new();
+                        wl_put_i32(&mut g, 0);
+                        wl_put_i32(&mut g, 0);
+                        wl_put_i32(&mut g, 340);
+                        wl_put_i32(&mut g, 190);
+                        wl_put_i32(&mut g, 0);
+                        wl_put_str(&mut g, "Aether");
+                        wl_put_str(&mut g, "Aether-Display");
+                        wl_put_i32(&mut g, 0);
+                        self.send_event(new_id, 0, &g);
+                        // wl_output::mode (opcode 1)
+                        let mut m = Vec::new();
+                        wl_put_u32(&mut m, 3); // CURRENT | PREFERRED
+                        wl_put_i32(&mut m, self.output_width as i32);
+                        wl_put_i32(&mut m, self.output_height as i32);
+                        wl_put_i32(&mut m, 60_000);
+                        self.send_event(new_id, 1, &m);
+                        // wl_output::scale (opcode 3), name (opcode 4), description (opcode 5), done (opcode 2)
+                        let mut sc = Vec::new();
+                        wl_put_i32(&mut sc, 1);
+                        self.send_event(new_id, 3, &sc);
+                        let mut nm = Vec::new();
+                        wl_put_str(&mut nm, "AETHER-1");
+                        self.send_event(new_id, 4, &nm);
+                        let mut desc = Vec::new();
+                        wl_put_str(&mut desc, "Aether Display Output");
+                        self.send_event(new_id, 5, &desc);
+                        self.send_event(new_id, 2, &[]);
+                    }
+                    GLOBAL_ZXDG_DECORATION_MANAGER => {
+                        self.objects.insert(new_id, WlObject::DecorationManager);
+                    }
+                    GLOBAL_ZWP_LINUX_DMABUF => {
+                        self.objects.insert(new_id, WlObject::LinuxDmabuf);
+                        let caps = Self::supported_dmabuf_caps();
+                        for pair in caps.supported {
+                            let mut f = Vec::new();
+                            wl_put_u32(&mut f, pair.fourcc);
+                            self.send_event(new_id, 0, &f); // format
+                            let mut m = Vec::new();
+                            wl_put_u32(&mut m, pair.fourcc);
+                            wl_put_u32(&mut m, (pair.modifier >> 32) as u32);
+                            wl_put_u32(&mut m, pair.modifier as u32);
+                            self.send_event(new_id, 1, &m); // modifier
+                        }
+                    }
+                    GLOBAL_WL_DATA_DEVICE_MANAGER => {
+                        self.objects.insert(new_id, WlObject::DataDeviceManager);
                     }
                     _ => {}
                 }
@@ -383,7 +571,7 @@ impl WaylandClientSession {
                 self.objects.insert(buf_id, WlObject::Buffer);
                 self.buffers.insert(
                     buf_id,
-                    ShmBufferState {
+                    BufferBacking::Shm {
                         pool_id: obj_id,
                         offset: offset as usize,
                         width: width as u32,
@@ -409,7 +597,7 @@ impl WaylandClientSession {
                     }
                 }
             }
-            // wl_surface::damage(x, y, w, h) | damage_buffer(x, y, w, h)
+            // wl_surface::damage / damage_buffer
             (WlObject::Surface, 2 | 9) => {
                 if let (Some(x), Some(y), Some(w), Some(h)) = (
                     wl_get_i32(payload, &mut off),
@@ -453,7 +641,6 @@ impl WaylandClientSession {
                 if let Some(top_id) = wl_get_u32(payload, &mut off) {
                     self.objects
                         .insert(top_id, WlObject::XdgToplevel { xdg_surface_id: obj_id });
-                    // Send initial xdg_toplevel::configure + xdg_surface::configure.
                     let mut top_args = Vec::new();
                     wl_put_i32(&mut top_args, 0);
                     wl_put_i32(&mut top_args, 0);
@@ -466,62 +653,284 @@ impl WaylandClientSession {
                     self.send_event(obj_id, 0, &cfg);
                 }
             }
-            // wl_seat::get_pointer / get_keyboard
+            // zxdg_decoration_manager_v1::get_toplevel_decoration(id, toplevel)
+            (WlObject::DecorationManager, 1) => {
+                if let (Some(dec_id), Some(_top_id)) =
+                    (wl_get_u32(payload, &mut off), wl_get_u32(payload, &mut off))
+                {
+                    self.objects.insert(dec_id, WlObject::ToplevelDecoration);
+                    let mut args = Vec::new();
+                    wl_put_u32(&mut args, ZXDG_DECORATION_MODE_SERVER_SIDE);
+                    self.send_event(dec_id, 0, &args); // configure(SERVER_SIDE)
+                }
+            }
+            // zxdg_toplevel_decoration_v1::set_mode / unset_mode -> confirm SERVER_SIDE
+            (WlObject::ToplevelDecoration, 1 | 2) => {
+                let mut args = Vec::new();
+                wl_put_u32(&mut args, ZXDG_DECORATION_MODE_SERVER_SIDE);
+                self.send_event(obj_id, 0, &args);
+            }
+            // zwp_linux_dmabuf_v1::create_params(params_id)
+            (WlObject::LinuxDmabuf, 1) => {
+                if let Some(params_id) = wl_get_u32(payload, &mut off) {
+                    self.objects.insert(params_id, WlObject::LinuxBufferParams);
+                    self.dmabuf_params.insert(
+                        params_id,
+                        DmaBufParamsState {
+                            plane0_fd: None,
+                            plane0_offset: 0,
+                            plane0_stride: 0,
+                            modifier: modifier::LINEAR,
+                        },
+                    );
+                }
+            }
+            // zwp_linux_buffer_params_v1::add(plane_idx, offset, stride, mod_hi, mod_lo) + 1 fd
+            (WlObject::LinuxBufferParams, 1) => {
+                let Some(plane_idx) = wl_get_u32(payload, &mut off) else { return };
+                let Some(offset) = wl_get_u32(payload, &mut off) else { return };
+                let Some(stride) = wl_get_u32(payload, &mut off) else { return };
+                let Some(mod_hi) = wl_get_u32(payload, &mut off) else { return };
+                let Some(mod_lo) = wl_get_u32(payload, &mut off) else { return };
+                if let Some(fd) = self.rx_fds.pop_front() {
+                    if plane_idx == 0 {
+                        if let Some(p) = self.dmabuf_params.get_mut(&obj_id) {
+                            p.plane0_fd = Some(fd);
+                            p.plane0_offset = offset;
+                            p.plane0_stride = stride;
+                            p.modifier = (u64::from(mod_hi) << 32) | u64::from(mod_lo);
+                        }
+                    }
+                }
+            }
+            // zwp_linux_buffer_params_v1::create(width, height, format, flags)
+            (WlObject::LinuxBufferParams, 2) => {
+                let Some(width) = wl_get_i32(payload, &mut off) else { return };
+                let Some(height) = wl_get_i32(payload, &mut off) else { return };
+                let Some(fmt) = wl_get_u32(payload, &mut off) else { return };
+                let _flags = wl_get_u32(payload, &mut off);
+                let new_buf_id = self.alloc_server_id();
+                if self.finalize_dmabuf_params(obj_id, new_buf_id, width, height, fmt) {
+                    let mut args = Vec::new();
+                    wl_put_u32(&mut args, new_buf_id);
+                    self.send_event(obj_id, 0, &args); // created(buffer_id)
+                } else {
+                    self.send_event(obj_id, 1, &[]); // failed()
+                }
+            }
+            // zwp_linux_buffer_params_v1::create_immed(buffer_id, width, height, format, flags)
+            (WlObject::LinuxBufferParams, 3) => {
+                let Some(buf_id) = wl_get_u32(payload, &mut off) else { return };
+                let Some(width) = wl_get_i32(payload, &mut off) else { return };
+                let Some(height) = wl_get_i32(payload, &mut off) else { return };
+                let Some(fmt) = wl_get_u32(payload, &mut off) else { return };
+                let _flags = wl_get_u32(payload, &mut off);
+                let _ = self.finalize_dmabuf_params(obj_id, buf_id, width, height, fmt);
+            }
+            // wl_seat::get_pointer(id)
             (WlObject::Seat, 0) => {
                 if let Some(pid) = wl_get_u32(payload, &mut off) {
                     self.objects.insert(pid, WlObject::Pointer);
                     self.pointer_id = Some(pid);
                 }
             }
+            // wl_seat::get_keyboard(id) -> send XKB v1 keymap memfd + repeat_info
             (WlObject::Seat, 1) => {
                 if let Some(kid) = wl_get_u32(payload, &mut off) {
                     self.objects.insert(kid, WlObject::Keyboard);
                     self.keyboard_id = Some(kid);
+                    let km_bytes = MINIMAL_XKB_KEYMAP.as_bytes();
+                    if let Ok(shm) = ShmMemfd::create(km_bytes.len()) {
+                        if let Ok(mut map) = shm.map_mut() {
+                            map.as_mut_slice().copy_from_slice(km_bytes);
+                        }
+                        let mut args = Vec::new();
+                        wl_put_u32(&mut args, 1); // WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1
+                        wl_put_u32(&mut args, km_bytes.len() as u32);
+                        self.send_event_with_fd(kid, 0, &args, shm.as_fd());
+                    }
+                    let mut rep = Vec::new();
+                    wl_put_i32(&mut rep, 25); // rate (keys/sec)
+                    wl_put_i32(&mut rep, 400); // delay (ms)
+                    self.send_event(kid, 5, &rep); // wl_keyboard::repeat_info
+                }
+            }
+            // wl_data_device_manager::create_data_source(id)
+            (WlObject::DataDeviceManager, 0) => {
+                if let Some(ds_id) = wl_get_u32(payload, &mut off) {
+                    self.objects.insert(ds_id, WlObject::DataSource);
+                    self.data_sources
+                        .insert(ds_id, DataSourceState { mimes: Vec::new() });
+                }
+            }
+            // wl_data_device_manager::get_data_device(id, seat)
+            (WlObject::DataDeviceManager, 1) => {
+                if let (Some(dd_id), Some(_seat)) =
+                    (wl_get_u32(payload, &mut off), wl_get_u32(payload, &mut off))
+                {
+                    self.objects.insert(dd_id, WlObject::DataDevice);
+                    self.data_device_id = Some(dd_id);
+                    self.push_clipboard_selection_offer();
+                }
+            }
+            // wl_data_source::offer(mime_type)
+            (WlObject::DataSource, 0) => {
+                if let Some(mime) = wl_get_str(payload, &mut off) {
+                    if let Some(ds) = self.data_sources.get_mut(&obj_id) {
+                        ds.mimes.push(mime);
+                    }
+                }
+            }
+            // wl_data_device::set_selection(source, serial)
+            (WlObject::DataDevice, 1) => {
+                if let Some(src_id) = wl_get_u32(payload, &mut off) {
+                    if let (Some(cw_h), Some(ds)) =
+                        (self.aether_clip_write, self.data_sources.get(&src_id))
+                    {
+                        if let Some(mime) = ds.mimes.first() {
+                            let _ = self.aether_cc.set_clipboard(
+                                cw_h,
+                                mime.clone(),
+                                format!("wl-selection:{mime}").into_bytes(),
+                            );
+                        }
+                    }
+                }
+            }
+            // wl_data_offer::receive(mime_type) + 1 pipe fd -> write Aether clipboard bytes!
+            (WlObject::DataOffer, 1) => {
+                let _mime = wl_get_str(payload, &mut off);
+                if let Some(fd) = self.rx_fds.pop_front() {
+                    if let Some(offer) = self.data_offers.get(&obj_id) {
+                        let _ = offer.mime.len();
+                        let mut file = File::from(fd);
+                        let _ = file.write_all(&offer.data);
+                    }
                 }
             }
             _ => {}
         }
     }
 
+    fn finalize_dmabuf_params(
+        &mut self,
+        params_id: u32,
+        buf_id: u32,
+        width: i32,
+        height: i32,
+        fourcc_code: u32,
+    ) -> bool {
+        let Some(params) = self.dmabuf_params.remove(&params_id) else {
+            return false;
+        };
+        if width <= 0 || height <= 0 {
+            return false;
+        }
+        let Some(fd) = params.plane0_fd else {
+            return false;
+        };
+        let w = width as u32;
+        let h = height as u32;
+        let needed = (params.plane0_offset as usize)
+            .saturating_add((params.plane0_stride as usize).saturating_mul(h as usize));
+        let Ok(shm) = ShmMemfd::from_owned_fd(fd, needed) else {
+            return false;
+        };
+        let desc = DmaBufDesc {
+            fourcc: fourcc_code,
+            modifier: params.modifier,
+            width: w,
+            height: h,
+            planes: vec![DmaBufPlane {
+                offset: u64::from(params.plane0_offset),
+                stride: params.plane0_stride,
+                size_bytes: (params.plane0_stride as u64).saturating_mul(h as u64),
+            }],
+            heap: DmaBufHeap::System,
+            provenance_identity: self.aether_identity,
+        };
+        if validate_dmabuf_import(&desc, &Self::supported_dmabuf_caps()).is_err() {
+            return false;
+        }
+        self.objects.insert(buf_id, WlObject::Buffer);
+        self.buffers
+            .insert(buf_id, BufferBacking::DmaBuf { shm, desc });
+        true
+    }
+
     fn commit_wl_surface(&mut self, wl_sid: u32) {
         let Some(buf_id) = self.surfaces.get(&wl_sid).and_then(|s| s.pending_buffer) else {
             return;
         };
-        let Some(buf) = self.buffers.get(&buf_id) else {
-            return;
-        };
-        let Some(pool) = self.pools.get(&buf.pool_id) else {
-            return;
-        };
-        let total_bytes = (buf.stride as usize).saturating_mul(buf.height as usize);
-        if buf.offset.saturating_add(total_bytes) > pool.shm.len() {
-            return;
-        }
-
-        // Copy wl_shm buffer into an isolated Aether ShmMemfd (normalizing XRGB8888 alpha to 0xFF).
-        let Ok(aether_shm) = ShmMemfd::create(total_bytes) else {
-            return;
-        };
-        {
-            let Ok(src_map) = pool.shm.map_read_only() else {
-                return;
-            };
-            let Ok(mut dst_map) = aether_shm.map_mut() else {
-                return;
-            };
-            let src = &src_map.as_slice()[buf.offset..buf.offset + total_bytes];
-            let dst = dst_map.as_mut_slice();
-            if buf.format == WL_SHM_FORMAT_XRGB8888 {
-                for (sc, dc) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
-                    dc[0] = sc[0];
-                    dc[1] = sc[1];
-                    dc[2] = sc[2];
-                    dc[3] = 0xFF;
+        let (aether_shm, width, height, stride, fmt_meta) = match self.buffers.get(&buf_id) {
+            Some(BufferBacking::Shm {
+                pool_id,
+                offset,
+                width,
+                height,
+                stride,
+                format,
+            }) => {
+                let Some(pool) = self.pools.get(pool_id) else {
+                    return;
+                };
+                let total_bytes = (*stride as usize).saturating_mul(*height as usize);
+                if offset.saturating_add(total_bytes) > pool.shm.len() {
+                    return;
                 }
-            } else {
-                dst.copy_from_slice(src);
+                let Ok(copy_shm) = ShmMemfd::create(total_bytes) else {
+                    return;
+                };
+                {
+                    let Ok(src_map) = pool.shm.map_read_only() else {
+                        return;
+                    };
+                    let Ok(mut dst_map) = copy_shm.map_mut() else {
+                        return;
+                    };
+                    dst_map
+                        .as_mut_slice()
+                        .copy_from_slice(&src_map.as_slice()[*offset..*offset + total_bytes]);
+                }
+                let fourcc_code = if *format == WL_SHM_FORMAT_XRGB8888 {
+                    fourcc::XRGB8888
+                } else {
+                    fourcc::ARGB8888
+                };
+                (
+                    copy_shm,
+                    *width,
+                    *height,
+                    *stride,
+                    BufferFormatMeta {
+                        fourcc: fourcc_code,
+                        modifier: modifier::LINEAR,
+                        offset: 0,
+                    },
+                )
             }
-        }
+            Some(BufferBacking::DmaBuf { shm, desc }) => {
+                let Ok(dup_fd) = shm.as_fd().try_clone_to_owned() else {
+                    return;
+                };
+                let Ok(dup_shm) = ShmMemfd::from_owned_fd(dup_fd, shm.len()) else {
+                    return;
+                };
+                let plane0 = desc.planes[0];
+                (
+                    dup_shm,
+                    desc.width,
+                    desc.height,
+                    plane0.stride,
+                    BufferFormatMeta {
+                        fourcc: desc.fourcc,
+                        modifier: desc.modifier,
+                        offset: plane0.offset as u32,
+                    },
+                )
+            }
+            None => return,
+        };
 
         let Ok(acq) = SyncFence::create() else { return };
         let Ok(rel) = SyncFence::create() else { return };
@@ -532,29 +941,32 @@ impl WaylandClientSession {
             let dmg = s.pending_damage.take().unwrap_or(Rect {
                 x: 0,
                 y: 0,
-                width: buf.width,
-                height: buf.height,
+                width,
+                height,
             });
             (s.aether_handle, dmg, s.pending_frame_cb.take())
         };
 
-        let _ = self.aether_cc.commit_surface(CommitParams {
-            surface_handle: aether_handle,
-            width: buf.width,
-            height: buf.height,
-            stride: buf.stride,
-            pos_x: 0,
-            pos_y: 0,
-            damage,
-            clip: None,
-            transform: Transform2D::default(),
-            color: ColorMeta::default(),
-            protection: ProtectionFlags::default(),
-            semantics: Vec::new(),
-            buffer: Some(&aether_shm),
-            acquire_fence: Some(&acq),
-            release_fence: Some(&rel),
-        });
+        let _ = self.aether_cc.commit_surface_with_format(
+            CommitParams {
+                surface_handle: aether_handle,
+                width,
+                height,
+                stride,
+                pos_x: 0,
+                pos_y: 0,
+                damage,
+                clip: None,
+                transform: Transform2D::default(),
+                color: ColorMeta::default(),
+                protection: ProtectionFlags::default(),
+                semantics: Vec::new(),
+                buffer: Some(&aether_shm),
+                acquire_fence: Some(&acq),
+                release_fence: Some(&rel),
+            },
+            fmt_meta,
+        );
 
         if let Some(s) = self.surfaces.get_mut(&wl_sid) {
             s.inflight_releases.push((buf_id, rel));
@@ -564,7 +976,7 @@ impl WaylandClientSession {
         if let Some(cb_id) = frame_cb {
             let mut args = Vec::new();
             wl_put_u32(&mut args, 0);
-            self.send_event(cb_id, 0, &args); // wl_callback::done
+            self.send_event(cb_id, 0, &args);
             let mut del = Vec::new();
             wl_put_u32(&mut del, cb_id);
             self.send_event(WL_DISPLAY_ID, 1, &del);
@@ -573,9 +985,6 @@ impl WaylandClientSession {
 }
 
 /// Rootless Wayland-to-Aether bridge server.
-///
-/// Authenticates once as a bridge parent with `aether-brokerd` and delegates an attenuated
-/// `Normal`-only Aether sub-identity for every incoming Wayland client.
 pub struct WaylandBridgeServer {
     listener: UnixStreamListener,
     broker_path: PathBuf,
@@ -640,15 +1049,17 @@ impl WaylandBridgeServer {
     }
 
     fn create_isolated_session(&mut self, stream: UnixStreamFd) -> io::Result<WaylandClientSession> {
-        // Delegate an attenuated Normal-only sub-identity so legacy Wayland clients
-        // cannot capture host output, claim SecurePrompt, or mutate WM layout.
-        let (_, sub_token) = self
+        let (sub_id, sub_token) = self
             .parent_broker
             .delegate_sub_identity(
                 "legacy-wayland-client",
-                vec![CapabilityScope::CreateSurface {
-                    max_stratum: Stratum::Normal,
-                }],
+                vec![
+                    CapabilityScope::CreateSurface {
+                        max_stratum: Stratum::Normal,
+                    },
+                    CapabilityScope::ClipboardRead,
+                    CapabilityScope::ClipboardWrite,
+                ],
             )
             .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, format!("{e:?}")))?;
 
@@ -664,37 +1075,48 @@ impl WaylandBridgeServer {
                 0,
             )
             .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, format!("{e:?}")))?;
+        let cr_tok = sub_broker
+            .request_capability(CapabilityScope::ClipboardRead, 0)
+            .ok()
+            .map(|(_, _, t)| t);
+        let cw_tok = sub_broker
+            .request_capability(CapabilityScope::ClipboardWrite, 0)
+            .ok()
+            .map(|(_, _, t)| t);
 
-        // Give compositord a brief moment if needed, retrying Hello/Activate cleanly.
         let mut cc = CompositorClient::connect(&self.compositor_path)?;
-        let mut hello_ok = false;
+        let mut welcome = None;
         for _ in 0..20 {
-            if cc.hello(sub_token).is_ok() {
-                hello_ok = true;
+            if let Ok(w) = cc.hello(sub_token) {
+                welcome = Some(w);
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        if !hello_ok {
-            return Err(io::Error::new(
+        let (_, output_width, output_height) = welcome.ok_or_else(|| {
+            io::Error::new(
                 io::ErrorKind::TimedOut,
                 "compositor did not ingest delegated Wayland sub-identity",
-            ));
-        }
-        let mut cap_h = None;
-        for _ in 0..20 {
-            if let Ok(h) = cc.activate_capability(cap_token) {
-                cap_h = Some(h);
-                break;
+            )
+        })?;
+
+        let mut activate_retry = |tok| -> Option<Handle> {
+            for _ in 0..20 {
+                if let Ok(h) = cc.activate_capability(tok) {
+                    return Some(h);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
             }
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        let aether_surf_cap = cap_h.ok_or_else(|| {
+            None
+        };
+        let aether_surf_cap = activate_retry(cap_token).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::TimedOut,
                 "compositor did not ingest delegated Wayland capability",
             )
         })?;
+        let aether_clip_read = cr_tok.and_then(&mut activate_retry);
+        let aether_clip_write = cw_tok.and_then(&mut activate_retry);
 
         let mut objects = HashMap::new();
         objects.insert(WL_DISPLAY_ID, WlObject::Display);
@@ -705,13 +1127,23 @@ impl WaylandBridgeServer {
             objects,
             pools: HashMap::new(),
             buffers: HashMap::new(),
+            dmabuf_params: HashMap::new(),
+            data_sources: HashMap::new(),
+            data_offers: HashMap::new(),
             surfaces: HashMap::new(),
             aether_to_wl_surface: HashMap::new(),
             pointer_id: None,
             keyboard_id: None,
+            data_device_id: None,
             serial: 1,
+            next_server_id: 0xFF00_0001,
+            output_width,
+            output_height,
             aether_cc: cc,
+            aether_identity: sub_id,
             aether_surf_cap,
+            aether_clip_read,
+            aether_clip_write,
         })
     }
 }

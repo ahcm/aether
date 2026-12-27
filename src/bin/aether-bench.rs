@@ -8,6 +8,7 @@ use std::time::Instant;
 use aether_broker::{PolicyBroker, PolicyConfig};
 use aether_client::{BrokerClient, CommitParams, CompositorClient, solid_shm_buffer};
 use aether_compositor::{CompositorConfig, HeadlessCompositor};
+use aether_gpu::{CompositeLayer, FrameRenderer, HybridRenderer, SoftwareRenderer};
 use aether_input::{EV_REL, EV_SYN, EvdevTranslator, REL_X, REL_Y, RawEvdevEvent};
 use aether_kms::{
     ColorPipeline, DisplayColorCaps, DmaBufDesc, DmaBufHeap, DmaBufPlane, FormatModifierPair,
@@ -480,6 +481,55 @@ fn bench_desktop_input_and_tiler() {
     );
 }
 
+fn bench_gpu_and_damage_clipped_renderer() {
+    let mut hybrid = HybridRenderer::auto();
+    let caps = hybrid.capabilities();
+    let mut sw = SoftwareRenderer;
+
+    let (w, h) = (1280u32, 720u32);
+    let win_pixels = vec![0xFF33_66AAu32; 640 * 360];
+    let layers = [CompositeLayer {
+        dst_x: 100,
+        dst_y: 80,
+        dst_w: 640,
+        dst_h: 360,
+        src_w: 640,
+        src_h: 360,
+        pixels: &win_pixels,
+        color: ColorMeta::default(),
+        redact: false,
+    }];
+    let mut fb = vec![0u32; (w * h) as usize];
+    let full_iters = 200usize;
+    let t0 = Instant::now();
+    for _ in 0..full_iters {
+        hybrid
+            .render_frame(w, h, 0xFF10_1418, DisplayColorCaps::sdr_srgb(), &layers, None, &mut fb)
+            .unwrap();
+    }
+    let full_us = t0.elapsed().as_micros() as f64 / full_iters as f64;
+
+    let dmg = Some(Rect {
+        x: 100,
+        y: 80,
+        width: 128,
+        height: 64,
+    });
+    let dmg_iters = 2_000usize;
+    let t1 = Instant::now();
+    for _ in 0..dmg_iters {
+        sw.render_frame(w, h, 0xFF10_1418, DisplayColorCaps::sdr_srgb(), &layers, dmg, &mut fb)
+            .unwrap();
+    }
+    let dmg_us = t1.elapsed().as_micros() as f64 / dmg_iters as f64;
+    println!(
+        "[bench] renderer_1280x720 (backend={}): full_frame={full_us:.1} us ({:.0} fps) | damage_128x64={dmg_us:.1} us ({:.0} fps)",
+        caps.backend_name,
+        1e6 / full_us,
+        1e6 / dmg_us
+    );
+}
+
 fn main() {
     bench_shm_ring_vs_seqpacket(50_000);
     bench_compositor_frame_and_input(500);
@@ -488,4 +538,5 @@ fn main() {
     bench_profile_b_boundary_broker();
     bench_profile_c_and_d();
     bench_desktop_input_and_tiler();
+    bench_gpu_and_damage_clipped_renderer();
 }
