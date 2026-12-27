@@ -43,6 +43,7 @@ fn main() -> std::io::Result<()> {
     let mut evdev_auto = false;
     let mut use_gpu = false;
     let mut evdev_devs: Vec<String> = Vec::new();
+    let mut exec_cmds: Vec<String> = Vec::new();
     let mut width = "1280".to_owned();
     let mut height = "720".to_owned();
 
@@ -60,6 +61,11 @@ fn main() -> std::io::Result<()> {
             "--evdev" => {
                 if let Some(v) = args.next() {
                     evdev_devs.push(v);
+                }
+            }
+            "--exec" => {
+                if let Some(v) = args.next() {
+                    exec_cmds.push(v);
                 }
             }
             "--width" => {
@@ -131,14 +137,18 @@ fn main() -> std::io::Result<()> {
     wait_for_socket(&broker_sock, Duration::from_secs(3))?;
     wait_for_socket(&trusted_sock, Duration::from_secs(3))?;
 
-    // 3. Trusted Shell + Master-Stack Tiling WM.
+    // 3. Trusted Shell + Master-Stack Tiling WM + Hotkey Launcher (Alt+Enter / Super+Enter).
     children.push(
         Command::new(sibling_bin("aether-shelld"))
             .args([
                 "--broker-socket",
                 trusted_sock.to_str().unwrap(),
+                "--client-broker-socket",
+                broker_sock.to_str().unwrap(),
                 "--compositor-socket",
                 comp_sock.to_str().unwrap(),
+                "--runtime-dir",
+                runtime_dir.to_str().unwrap(),
             ])
             .spawn()?,
     );
@@ -163,6 +173,31 @@ fn main() -> std::io::Result<()> {
     println!("  AETHER_COMPOSITOR_SOCKET={}", comp_sock.display());
     println!("  XDG_RUNTIME_DIR={}", runtime_dir.display());
     println!("  WAYLAND_DISPLAY=wayland-0");
+    println!("  Hotkeys: Alt+Enter or Super+Enter to launch terminal / aether-demo-app");
+
+    // Launch any user-specified startup applications (--exec <cmd>).
+    for cmd in &exec_cmds {
+        let mut parts = cmd.split_whitespace();
+        if let Some(prog) = parts.next() {
+            let bin = if prog == "aether-demo-app" {
+                sibling_bin("aether-demo-app").to_string_lossy().into_owned()
+            } else {
+                prog.to_owned()
+            };
+            let rest: Vec<&str> = parts.collect();
+            match Command::new(&bin)
+                .args(&rest)
+                .env("XDG_RUNTIME_DIR", &runtime_dir)
+                .env("WAYLAND_DISPLAY", "wayland-0")
+                .env("AETHER_BROKER_SOCKET", &broker_sock)
+                .env("AETHER_COMPOSITOR_SOCKET", &comp_sock)
+                .spawn()
+            {
+                Ok(child) => children.push(child),
+                Err(e) => eprintln!("aether-session: failed to launch '{cmd}': {e}"),
+            }
+        }
+    }
 
     while !terminate.load(Ordering::Acquire) {
         thread::sleep(Duration::from_millis(50));

@@ -105,10 +105,19 @@ fn main() -> std::io::Result<()> {
 
     let mut evdev = EvdevHub::new(args.width, args.height);
     if args.evdev_auto {
-        let _ = evdev.add_all_readable();
+        let (opened, denied) = evdev.add_all_readable();
+        eprintln!("aether-compositord: evdev opened={opened} permission_denied={denied}");
+        if opened == 0 && denied > 0 {
+            eprintln!(
+                "aether-compositord: WARNING no input devices readable; add user to 'input' group (sudo usermod -aG input $USER) or run with sudo"
+            );
+        }
     }
     for path in &args.evdev_paths {
-        let _ = evdev.add_device(path);
+        match evdev.add_device(path) {
+            Ok(()) => eprintln!("aether-compositord: opened input {}", path.display()),
+            Err(e) => eprintln!("aether-compositord: failed input {}: {e}", path.display()),
+        }
     }
 
     let mut cfg = CompositorConfig::headless(args.width, args.height);

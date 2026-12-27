@@ -1,27 +1,41 @@
 #![forbid(unsafe_code)]
 
-//! `aether-shelld`: Trusted Shell status bar + Master-Stack Tiling Window Manager daemon.
+//! `aether-shelld`: Trusted Shell status bar + Master-Stack Tiling WM + scoped hotkey launcher.
 //!
-//! Usage:
-//!   aether-shelld --broker-socket <path> --compositor-socket <path>
+//! Hotkeys (registered via `CapabilityScope::RegisterHotkey`):
+//! - `Alt+Enter` or `Super+Enter`: launches terminal (`$TERMINAL`, `foot`, `alacritty`, `kitty`,
+//!   `weston-terminal`) or falls back to native `aether-demo-app`.
 
 use std::collections::HashMap;
 use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::Duration;
 
 use aether_client::{BrokerClient, CommitParams, CompositorClient};
+use aether_input::{MOD_ALT, MOD_SUPER};
 use aether_shell::{MasterStackTiler, render_status_bar};
 use aether_wire::{
-    CapabilityScope, ColorMeta, ProtectionFlags, Rect, ShmMemfd, Stratum, Transform2D,
+    CapabilityScope, ColorMeta, InputEvent, ProtectionFlags, Rect, ShmMemfd, Stratum, Transform2D,
     install_termination_handler,
 };
 
-fn parse_args() -> (PathBuf, PathBuf) {
+const KEY_ENTER: u32 = 28;
+
+struct ShellArgs {
+    broker_sock: PathBuf,
+    client_broker_sock: PathBuf,
+    comp_sock: PathBuf,
+    runtime_dir: PathBuf,
+}
+
+fn parse_args() -> ShellArgs {
     let mut broker_sock = PathBuf::from("/tmp/aether-trusted.sock");
+    let mut client_broker_sock: Option<PathBuf> = None;
     let mut comp_sock = PathBuf::from("/tmp/aether-compositor.sock");
+    let mut runtime_dir: Option<PathBuf> = None;
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -30,26 +44,82 @@ fn parse_args() -> (PathBuf, PathBuf) {
                     broker_sock = PathBuf::from(v);
                 }
             }
+            "--client-broker-socket" => {
+                if let Some(v) = args.next() {
+                    client_broker_sock = Some(PathBuf::from(v));
+                }
+            }
             "--compositor-socket" => {
                 if let Some(v) = args.next() {
                     comp_sock = PathBuf::from(v);
                 }
             }
+            "--runtime-dir" => {
+                if let Some(v) = args.next() {
+                    runtime_dir = Some(PathBuf::from(v));
+                }
+            }
             _ => {}
         }
     }
-    (broker_sock, comp_sock)
+    let runtime_dir = runtime_dir.unwrap_or_else(|| {
+        comp_sock
+            .parent()
+            .unwrap_or_else(|| Path::new("/tmp"))
+            .to_path_buf()
+    });
+    let client_broker_sock = client_broker_sock.unwrap_or_else(|| broker_sock.clone());
+    ShellArgs {
+        broker_sock,
+        client_broker_sock,
+        comp_sock,
+        runtime_dir,
+    }
+}
+
+fn sibling_bin(name: &str) -> PathBuf {
+    let exe = env::current_exe().unwrap_or_else(|_| PathBuf::from(name));
+    exe.parent()
+        .map(|d| d.join(name))
+        .unwrap_or_else(|| PathBuf::from(name))
+}
+
+fn launch_app_from_shell(args: &ShellArgs) {
+    let mut candidates: Vec<String> = Vec::new();
+    if let Ok(term) = env::var("TERMINAL") {
+        if !term.is_empty() {
+            candidates.push(term);
+        }
+    }
+    for bin in ["foot", "alacritty", "kitty", "weston-terminal"] {
+        candidates.push(bin.to_owned());
+    }
+    candidates.push(sibling_bin("aether-demo-app").to_string_lossy().into_owned());
+
+    for bin in candidates {
+        let res = Command::new(&bin)
+            .env("XDG_RUNTIME_DIR", &args.runtime_dir)
+            .env("WAYLAND_DISPLAY", "wayland-0")
+            .env("AETHER_BROKER_SOCKET", &args.client_broker_sock)
+            .env("AETHER_COMPOSITOR_SOCKET", &args.comp_sock)
+            .spawn();
+        if res.is_ok() {
+            eprintln!("aether-shelld: launched {bin}");
+            return;
+        }
+    }
+    eprintln!("aether-shelld: no terminal or aether-demo-app binary found");
 }
 
 fn main() -> std::io::Result<()> {
-    let (broker_sock, comp_sock) = parse_args();
+    let args = parse_args();
     let terminate = install_termination_handler();
 
     let mut bc = loop {
         if terminate.load(Ordering::Acquire) {
             return Ok(());
         }
-        match BrokerClient::connect(&broker_sock) {
+        match BrokerClient::connect(&args.broker_sock) {
             Ok(c) => break c,
             Err(_) => thread::sleep(Duration::from_millis(10)),
         }
@@ -58,14 +128,13 @@ fn main() -> std::io::Result<()> {
         if terminate.load(Ordering::Acquire) {
             return Ok(());
         }
-        match CompositorClient::connect(&comp_sock) {
+        match CompositorClient::connect(&args.comp_sock) {
             Ok(c) => break c,
             Err(_) => thread::sleep(Duration::from_millis(10)),
         }
     };
 
     let (_, session_token) = bc.authenticate().expect("shell auth");
-    // Request Overlay for status bar (works on both trusted and elevated policy) + LayoutControl.
     let bar_stratum = match bc.request_capability(
         CapabilityScope::CreateSurface {
             max_stratum: Stratum::Overlay,
@@ -88,11 +157,39 @@ fn main() -> std::io::Result<()> {
     let (_, _, lay_tok) = bc
         .request_capability(CapabilityScope::LayoutControl, 0)
         .expect("shell layout cap");
+    // Register scoped global launcher hotkeys: Alt+Enter and Super+Enter.
+    let hk_alt = bc
+        .request_capability(
+            CapabilityScope::RegisterHotkey {
+                keycode: KEY_ENTER,
+                modifiers: MOD_ALT,
+            },
+            0,
+        )
+        .ok()
+        .map(|(_, _, t)| t);
+    let hk_super = bc
+        .request_capability(
+            CapabilityScope::RegisterHotkey {
+                keycode: KEY_ENTER,
+                modifiers: MOD_SUPER,
+            },
+            0,
+        )
+        .ok()
+        .map(|(_, _, t)| t);
 
     thread::sleep(Duration::from_millis(15));
     let (_, out_w, out_h) = cc.hello(session_token).expect("shell hello");
     let surf_cap_h = cc.activate_capability(bar_stratum.1).expect("activate bar cap");
     let lay_cap_h = cc.activate_capability(lay_tok).expect("activate layout cap");
+    if let Some(t) = hk_alt {
+        let _ = cc.activate_capability(t);
+    }
+    if let Some(t) = hk_super {
+        let _ = cc.activate_capability(t);
+    }
+
     let (bar_handle, _bar_sid) = cc
         .create_surface(surf_cap_h, bar_stratum.0)
         .expect("create status bar");
@@ -103,6 +200,20 @@ fn main() -> std::io::Result<()> {
     let mut last_win_count: usize = usize::MAX;
 
     while !terminate.load(Ordering::Acquire) {
+        // Poll scoped launcher hotkeys.
+        while let Ok(Some(deliv)) = cc.poll_input() {
+            if deliv.hotkey_cap_handle.is_some() {
+                if let InputEvent::Key {
+                    keycode: KEY_ENTER,
+                    pressed: true,
+                    ..
+                } = deliv.event
+                {
+                    launch_app_from_shell(&args);
+                }
+            }
+        }
+
         if let Ok(surfaces) = cc.list_surfaces(lay_cap_h) {
             let plan = tiler.compute_layout(&surfaces);
             if plan.len() != last_win_count {

@@ -23,10 +23,14 @@ pub const REL_X: u16 = 0x00;
 pub const REL_Y: u16 = 0x01;
 pub const ABS_X: u16 = 0x00;
 pub const ABS_Y: u16 = 0x01;
+pub const ABS_MT_POSITION_X: u16 = 0x35;
+pub const ABS_MT_POSITION_Y: u16 = 0x36;
+pub const ABS_MT_TRACKING_ID: u16 = 0x39;
 
 pub const BTN_LEFT: u16 = 0x110;
 pub const BTN_RIGHT: u16 = 0x111;
 pub const BTN_MIDDLE: u16 = 0x112;
+pub const BTN_TOUCH: u16 = 0x14A;
 
 pub const KEY_LEFTSHIFT: u16 = 42;
 pub const KEY_RIGHTSHIFT: u16 = 54;
@@ -92,6 +96,9 @@ pub struct EvdevTranslator {
     pending_dy: i32,
     abs_max_x: i32,
     abs_max_y: i32,
+    touch_active: bool,
+    mt_last_x: Option<i32>,
+    mt_last_y: Option<i32>,
     modifiers: u16,
 }
 
@@ -106,6 +113,9 @@ impl EvdevTranslator {
             pending_dy: 0,
             abs_max_x: 32767,
             abs_max_y: 32767,
+            touch_active: false,
+            mt_last_x: None,
+            mt_last_y: None,
             modifiers: 0,
         }
     }
@@ -126,7 +136,31 @@ impl EvdevTranslator {
                 _ => {}
             },
             EV_ABS => match ev.code {
-                ABS_X => {
+                ABS_MT_TRACKING_ID => {
+                    if ev.value < 0 {
+                        self.touch_active = false;
+                        self.mt_last_x = None;
+                        self.mt_last_y = None;
+                    } else {
+                        self.touch_active = true;
+                        self.mt_last_x = None;
+                        self.mt_last_y = None;
+                    }
+                }
+                ABS_MT_POSITION_X => {
+                    if let Some(prev) = self.mt_last_x {
+                        // Relative touchpad movement with gentle divisor for smooth cursor motion.
+                        self.pending_dx = self.pending_dx.saturating_add((ev.value - prev) / 2);
+                    }
+                    self.mt_last_x = Some(ev.value);
+                }
+                ABS_MT_POSITION_Y => {
+                    if let Some(prev) = self.mt_last_y {
+                        self.pending_dy = self.pending_dy.saturating_add((ev.value - prev) / 2);
+                    }
+                    self.mt_last_y = Some(ev.value);
+                }
+                ABS_X if !self.touch_active => {
                     let scaled = ((ev.value.max(0) as i64) * (self.output_width as i64))
                         / (self.abs_max_x.max(1) as i64);
                     self.pointer_x = (scaled as i32).clamp(0, self.output_width - 1);
@@ -135,7 +169,7 @@ impl EvdevTranslator {
                         y: self.pointer_y,
                     }));
                 }
-                ABS_Y => {
+                ABS_Y if !self.touch_active => {
                     let scaled = ((ev.value.max(0) as i64) * (self.output_height as i64))
                         / (self.abs_max_y.max(1) as i64);
                     self.pointer_y = (scaled as i32).clamp(0, self.output_height - 1);
@@ -161,6 +195,14 @@ impl EvdevTranslator {
             EV_KEY => {
                 // value: 0 = release, 1 = press, 2 = repeat (treat press & repeat as pressed=true).
                 let pressed = ev.value != 0;
+                if ev.code == BTN_TOUCH {
+                    self.touch_active = pressed;
+                    if !pressed {
+                        self.mt_last_x = None;
+                        self.mt_last_y = None;
+                    }
+                    return;
+                }
                 if matches!(ev.code, BTN_LEFT | BTN_RIGHT | BTN_MIDDLE) {
                     out.push(InputAction::Compositor(InputEvent::PointerButton {
                         button: u32::from(ev.code),
@@ -224,6 +266,8 @@ fn fn_key_to_vt(code: u16) -> Option<u8> {
 /// Manages a set of non-blocking `/dev/input/event*` devices for `epoll` integration.
 pub struct EvdevHub {
     devices: Vec<File>,
+    mice_fallback: Option<File>,
+    mice_prev_buttons: u8,
     translator: EvdevTranslator,
 }
 
@@ -231,6 +275,8 @@ impl EvdevHub {
     pub fn new(output_width: u32, output_height: u32) -> Self {
         Self {
             devices: Vec::new(),
+            mice_fallback: None,
+            mice_prev_buttons: 0,
             translator: EvdevTranslator::new(output_width, output_height),
         }
     }
@@ -245,22 +291,41 @@ impl EvdevHub {
     }
 
     /// Scans `/dev/input/event*` and attaches all readable input devices.
-    pub fn add_all_readable(&mut self) -> usize {
+    /// Falls back to `/dev/input/mice` if no `event*` devices are readable.
+    pub fn add_all_readable(&mut self) -> (usize, usize) {
         let mut added = 0usize;
+        let mut denied = 0usize;
         if let Ok(entries) = std::fs::read_dir("/dev/input") {
             for entry in entries.flatten() {
                 let name = entry.file_name();
-                if name.to_string_lossy().starts_with("event") && self.add_device(&entry.path()).is_ok()
-                {
-                    added += 1;
+                if name.to_string_lossy().starts_with("event") {
+                    match self.add_device(&entry.path()) {
+                        Ok(()) => added += 1,
+                        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => denied += 1,
+                        Err(_) => {}
+                    }
                 }
             }
         }
-        added
+        if added == 0 {
+            if let Ok(f) = OpenOptions::new()
+                .read(true)
+                .custom_flags(O_NONBLOCK)
+                .open("/dev/input/mice")
+            {
+                self.mice_fallback = Some(f);
+                added += 1;
+            }
+        }
+        (added, denied)
     }
 
     pub fn fds(&self) -> Vec<BorrowedFd<'_>> {
-        self.devices.iter().map(|f| f.as_fd()).collect()
+        let mut out: Vec<BorrowedFd<'_>> = self.devices.iter().map(|f| f.as_fd()).collect();
+        if let Some(ref m) = self.mice_fallback {
+            out.push(m.as_fd());
+        }
+        out
     }
 
     pub fn poll_actions(&mut self) -> Vec<InputAction> {
@@ -273,6 +338,69 @@ impl EvdevHub {
                     Ok(n) => {
                         let parsed = self.translator.feed_bytes(&buf[..n]);
                         actions.extend(parsed);
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(_) => break,
+                }
+            }
+        }
+        if let Some(ref mut mice) = self.mice_fallback {
+            let mut pkt = [0u8; 3 * 16];
+            loop {
+                match mice.read(&mut pkt) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        for chunk in pkt[..n].chunks_exact(3) {
+                            let btns = chunk[0] & 0x07;
+                            let dx = chunk[1] as i8 as i32;
+                            // PS/2 Y axis is inverted relative to screen coordinates.
+                            let dy = -(chunk[2] as i8 as i32);
+                            if dx != 0 || dy != 0 {
+                                self.translator.feed_event(
+                                    RawEvdevEvent {
+                                        tv_sec: 0,
+                                        tv_usec: 0,
+                                        ev_type: EV_REL,
+                                        code: REL_X,
+                                        value: dx,
+                                    },
+                                    &mut actions,
+                                );
+                                self.translator.feed_event(
+                                    RawEvdevEvent {
+                                        tv_sec: 0,
+                                        tv_usec: 0,
+                                        ev_type: EV_REL,
+                                        code: REL_Y,
+                                        value: dy,
+                                    },
+                                    &mut actions,
+                                );
+                                self.translator.feed_event(
+                                    RawEvdevEvent {
+                                        tv_sec: 0,
+                                        tv_usec: 0,
+                                        ev_type: EV_SYN,
+                                        code: 0,
+                                        value: 0,
+                                    },
+                                    &mut actions,
+                                );
+                            }
+                            for (bit, code) in [(1u8, BTN_LEFT), (2, BTN_RIGHT), (4, BTN_MIDDLE)] {
+                                let was = (self.mice_prev_buttons & bit) != 0;
+                                let now = (btns & bit) != 0;
+                                if was != now {
+                                    actions.push(InputAction::Compositor(
+                                        InputEvent::PointerButton {
+                                            button: u32::from(code),
+                                            pressed: now,
+                                        },
+                                    ));
+                                }
+                            }
+                            self.mice_prev_buttons = btns;
+                        }
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                     Err(_) => break,
@@ -411,5 +539,74 @@ mod tests {
 
         assert_eq!(evdev_to_char(30, 0), Some('a'));
         assert_eq!(evdev_to_char(30, MOD_SHIFT), Some('A'));
+    }
+
+    #[test]
+    fn evdev_multitouch_touchpad_moves_cursor_relatively() {
+        let mut tr = EvdevTranslator::new(800, 600);
+        let events = [
+            RawEvdevEvent {
+                tv_sec: 1,
+                tv_usec: 0,
+                ev_type: EV_ABS,
+                code: ABS_MT_TRACKING_ID,
+                value: 1,
+            },
+            RawEvdevEvent {
+                tv_sec: 1,
+                tv_usec: 0,
+                ev_type: EV_ABS,
+                code: ABS_MT_POSITION_X,
+                value: 100,
+            },
+            RawEvdevEvent {
+                tv_sec: 1,
+                tv_usec: 0,
+                ev_type: EV_ABS,
+                code: ABS_MT_POSITION_Y,
+                value: 200,
+            },
+            RawEvdevEvent {
+                tv_sec: 1,
+                tv_usec: 0,
+                ev_type: EV_SYN,
+                code: 0,
+                value: 0,
+            },
+            // Slide finger +40 in X, -20 in Y -> cursor shifts (+20, -10) from center (400, 300).
+            RawEvdevEvent {
+                tv_sec: 1,
+                tv_usec: 1,
+                ev_type: EV_ABS,
+                code: ABS_MT_POSITION_X,
+                value: 140,
+            },
+            RawEvdevEvent {
+                tv_sec: 1,
+                tv_usec: 1,
+                ev_type: EV_ABS,
+                code: ABS_MT_POSITION_Y,
+                value: 180,
+            },
+            RawEvdevEvent {
+                tv_sec: 1,
+                tv_usec: 1,
+                ev_type: EV_SYN,
+                code: 0,
+                value: 0,
+            },
+        ];
+        let mut raw = Vec::new();
+        for ev in events {
+            raw.extend_from_slice(&ev.to_bytes());
+        }
+        let actions = tr.feed_bytes(&raw);
+        assert_eq!(
+            actions,
+            vec![InputAction::Compositor(InputEvent::PointerMove {
+                x: 420,
+                y: 290
+            })]
+        );
     }
 }

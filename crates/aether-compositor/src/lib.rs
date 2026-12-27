@@ -204,6 +204,8 @@ impl HeadlessCompositor {
         }
         let pixel_count = (config.width as usize) * (config.height as usize);
         let clear = config.clear_color;
+        let init_px = (config.width / 2) as i32;
+        let init_py = (config.height / 2) as i32;
         let gpu_renderer = if config.use_gpu_renderer {
             Some(HybridRenderer::auto())
         } else {
@@ -230,8 +232,8 @@ impl HeadlessCompositor {
             capture_output_redacted: false,
             capture_indicator_active: false,
             focused_surface_id: None,
-            pointer_x: 0,
-            pointer_y: 0,
+            pointer_x: init_px,
+            pointer_y: init_py,
             clipboard: None,
             gpu_renderer,
         })
