@@ -18,9 +18,9 @@ use aether_kms::{fourcc, modifier};
 use aether_shell::{STATUS_BAR_ACCENT, STATUS_BAR_BG};
 use aether_wayland_bridge::{
     GLOBAL_WL_COMPOSITOR, GLOBAL_WL_DATA_DEVICE_MANAGER, GLOBAL_WL_OUTPUT, GLOBAL_WL_SEAT,
-    GLOBAL_XDG_WM_BASE, GLOBAL_ZWP_LINUX_DMABUF, GLOBAL_ZXDG_DECORATION_MANAGER, WL_DISPLAY_ID,
-    WL_SHM_FORMAT_ARGB8888, ZXDG_DECORATION_MODE_SERVER_SIDE, wl_encode_msg, wl_put_i32,
-    wl_put_str, wl_put_u32,
+    GLOBAL_WL_SUBCOMPOSITOR, GLOBAL_XDG_WM_BASE, GLOBAL_ZWP_LINUX_DMABUF,
+    GLOBAL_ZXDG_DECORATION_MANAGER, WL_DISPLAY_ID, WL_SHM_FORMAT_ARGB8888,
+    ZXDG_DECORATION_MODE_SERVER_SIDE, wl_encode_msg, wl_put_i32, wl_put_str, wl_put_u32,
 };
 use aether_wire::{
     CapabilityScope, ColorMeta, ProtectionFlags, Rect, ShmMemfd, Stratum, SyncFence, Transform2D,
@@ -391,6 +391,7 @@ fn extended_wayland_protocols_dmabuf_xkb_output_decoration_clipboard() {
         ),
         (GLOBAL_ZWP_LINUX_DMABUF, "zwp_linux_dmabuf_v1", 3, 8),
         (GLOBAL_WL_DATA_DEVICE_MANAGER, "wl_data_device_manager", 3, 9),
+        (GLOBAL_WL_SUBCOMPOSITOR, "wl_subcompositor", 1, 19),
     ] {
         let mut a = Vec::new();
         wl_put_u32(&mut a, name);
@@ -451,11 +452,24 @@ fn extended_wayland_protocols_dmabuf_xkb_output_decoration_clipboard() {
     wl.send_bytes(&wl_encode_msg(11, 1, &a), &[]).unwrap();
     wl.send_bytes(&wl_encode_msg(11, 6, &[]), &[]).unwrap();
 
-    // 4. wl_data_device_manager::get_data_device(id=17, seat=5) -> triggers selection offer from Aether clipboard!
+    // 4. wl_data_device_manager::get_data_device(id=17, seat=5) + wl_subcompositor::get_subsurface(21, surf=20, parent=11)
     let mut a = Vec::new();
     wl_put_u32(&mut a, 17);
     wl_put_u32(&mut a, 5);
     wl.send_bytes(&wl_encode_msg(9, 1, &a), &[]).unwrap();
+
+    let mut a = Vec::new();
+    wl_put_u32(&mut a, 20);
+    wl.send_bytes(&wl_encode_msg(3, 0, &a), &[]).unwrap();
+    let mut a = Vec::new();
+    wl_put_u32(&mut a, 21);
+    wl_put_u32(&mut a, 20);
+    wl_put_u32(&mut a, 11);
+    wl.send_bytes(&wl_encode_msg(19, 1, &a), &[]).unwrap();
+    let mut a = Vec::new();
+    wl_put_i32(&mut a, 4);
+    wl_put_i32(&mut a, 4);
+    wl.send_bytes(&wl_encode_msg(21, 1, &a), &[]).unwrap();
 
     // 5. wl_display::sync(cb=18) barrier so we know all prior replies have been flushed.
     let mut a = Vec::new();

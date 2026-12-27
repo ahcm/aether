@@ -3,9 +3,11 @@
 //! Isolated Wayland-to-Aether Rootless Compatibility Bridge.
 //!
 //! Speaks the native Wayland binary wire protocol (`AF_UNIX` `SOCK_STREAM` + `SCM_RIGHTS`) for:
-//! - Core: `wl_display`, `wl_registry`, `wl_compositor`, `wl_shm`/`wl_shm_pool`/`wl_buffer`,
-//!   `wl_surface`, `wl_output` (v4), `wl_seat` (v5, `wl_pointer`, `wl_keyboard` + XKB v1 memfd).
-//! - Shell & Decorations: `xdg_wm_base`/`xdg_surface`/`xdg_toplevel`, `zxdg_decoration_manager_v1`.
+//! - Core: `wl_display`, `wl_registry`, `wl_compositor`, `wl_subcompositor`/`wl_subsurface`,
+//!   `wl_shm`/`wl_shm_pool`/`wl_buffer`, `wl_surface`, `wl_output` (v4), `wl_seat` (v5,
+//!   `wl_pointer`, `wl_keyboard` + XKB v1 memfd + modifiers).
+//! - Shell & Decorations: `xdg_wm_base`/`xdg_surface`/`xdg_toplevel`/`xdg_positioner`,
+//!   `zxdg_decoration_manager_v1`.
 //! - Zero-Copy Buffers: `zwp_linux_dmabuf_v1` (v3) validated via `aether-kms`.
 //! - Clipboard: `wl_data_device_manager` (v3) bridged to Aether capability-gated clipboard.
 //!
@@ -18,6 +20,8 @@ use std::fs::File;
 use std::io::{self, Write};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Instant;
 
 use aether_client::{BrokerClient, CommitParams, CompositorClient};
 use aether_kms::{
@@ -42,16 +46,61 @@ pub const GLOBAL_WL_OUTPUT: u32 = 5;
 pub const GLOBAL_ZXDG_DECORATION_MANAGER: u32 = 6;
 pub const GLOBAL_ZWP_LINUX_DMABUF: u32 = 7;
 pub const GLOBAL_WL_DATA_DEVICE_MANAGER: u32 = 8;
+pub const GLOBAL_WL_SUBCOMPOSITOR: u32 = 9;
 
-/// Minimal valid XKB v1 US QWERTY keymap delivered over `wl_keyboard::keymap`.
-const MINIMAL_XKB_KEYMAP: &str = concat!(
+/// Fallback compact XKB v1 US QWERTY keymap when `xkbcli` is unavailable.
+const FALLBACK_XKB_KEYMAP: &str = concat!(
     "xkb_keymap {\n",
-    "xkb_keycodes \"evdev\" { minimum = 8; maximum = 255; <ESC> = 9; <AD01> = 24; <AC01> = 38; <RTRN> = 36; <SPCE> = 65; <LFSH> = 50; <LCTL> = 37; <LALT> = 64; };\n",
-    "xkb_types \"basic\" { virtual_modifiers NumLock; type \"ONE_LEVEL\" { modifiers = none; }; type \"ALPHABETIC\" { modifiers = Shift; map[Shift] = Level2; }; };\n",
-    "xkb_compatibility \"basic\" { interpret Any+AnyOf(all) { action= SetMods(modifiers=modMapMods,clearLocks); }; };\n",
-    "xkb_symbols \"us\" { key <ESC> { [ Escape ] }; key <AD01> { [ q, Q ] }; key <AC01> { [ a, A ] }; key <RTRN> { [ Return ] }; key <SPCE> { [ space ] }; key <LFSH> { [ Shift_L ] }; key <LCTL> { [ Control_L ] }; key <LALT> { [ Alt_L ] }; modifier_map Shift { <LFSH> }; modifier_map Control { <LCTL> }; modifier_map Mod1 { <LALT> }; };\n",
+    "xkb_keycodes \"evdev\" { minimum = 8; maximum = 255; ",
+    "<ESC> = 9; <AE01> = 10; <AE02> = 11; <AE03> = 12; <AE04> = 13; <AE05> = 14; <AE06> = 15; ",
+    "<AE07> = 16; <AE08> = 17; <AE09> = 18; <AE10> = 19; <AE11> = 20; <AE12> = 21; <BKSP> = 22; ",
+    "<TAB> = 23; <AD01> = 24; <AD02> = 25; <AD03> = 26; <AD04> = 27; <AD05> = 28; <AD06> = 29; ",
+    "<AD07> = 30; <AD08> = 31; <AD09> = 32; <AD10> = 33; <AD11> = 34; <AD12> = 35; <RTRN> = 36; ",
+    "<LCTL> = 37; <AC01> = 38; <AC02> = 39; <AC03> = 40; <AC04> = 41; <AC05> = 42; <AC06> = 43; ",
+    "<AC07> = 44; <AC08> = 45; <AC09> = 46; <AC10> = 47; <AC11> = 48; <TLDE> = 49; <LFSH> = 50; ",
+    "<BKSL> = 51; <AB01> = 52; <AB02> = 53; <AB03> = 54; <AB04> = 55; <AB05> = 56; <AB06> = 57; ",
+    "<AB07> = 58; <AB08> = 59; <AB09> = 60; <AB10> = 61; <RTSH> = 62; <LALT> = 64; <SPCE> = 65; ",
+    "<UP> = 111; <LEFT> = 113; <RGHT> = 114; <DOWN> = 116; <LWIN> = 133; };\n",
+    "xkb_types \"basic\" { virtual_modifiers NumLock; ",
+    "type \"ONE_LEVEL\" { modifiers = none; }; ",
+    "type \"ALPHABETIC\" { modifiers = Shift; map[Shift] = Level2; }; ",
+    "type \"TWO_LEVEL\" { modifiers = Shift; map[Shift] = Level2; }; };\n",
+    "xkb_compatibility \"basic\" { interpret Any+AnyOf(all) { action = SetMods(modifiers=modMapMods,clearLocks); }; };\n",
+    "xkb_symbols \"us\" { ",
+    "key <ESC> { [ Escape ] }; key <BKSP> { [ BackSpace ] }; key <TAB> { [ Tab ] }; key <RTRN> { [ Return ] }; key <SPCE> { [ space ] }; ",
+    "key <UP> { [ Up ] }; key <DOWN> { [ Down ] }; key <LEFT> { [ Left ] }; key <RGHT> { [ Right ] }; ",
+    "key <TLDE> { [ grave, asciitilde ] }; key <AE01> { [ 1, exclam ] }; key <AE02> { [ 2, at ] }; ",
+    "key <AE03> { [ 3, numbersign ] }; key <AE04> { [ 4, dollar ] }; key <AE05> { [ 5, percent ] }; ",
+    "key <AE06> { [ 6, asciicircum ] }; key <AE07> { [ 7, ampersand ] }; key <AE08> { [ 8, asterisk ] }; ",
+    "key <AE09> { [ 9, parenleft ] }; key <AE10> { [ 0, parenright ] }; key <AE11> { [ minus, underscore ] }; key <AE12> { [ equal, plus ] }; ",
+    "key <AD01> { [ q, Q ] }; key <AD02> { [ w, W ] }; key <AD03> { [ e, E ] }; key <AD04> { [ r, R ] }; key <AD05> { [ t, T ] }; ",
+    "key <AD06> { [ y, Y ] }; key <AD07> { [ u, U ] }; key <AD08> { [ i, I ] }; key <AD09> { [ o, O ] }; key <AD10> { [ p, P ] }; ",
+    "key <AD11> { [ bracketleft, braceleft ] }; key <AD12> { [ bracketright, braceright ] }; key <BKSL> { [ backslash, bar ] }; ",
+    "key <AC01> { [ a, A ] }; key <AC02> { [ s, S ] }; key <AC03> { [ d, D ] }; key <AC04> { [ f, F ] }; key <AC05> { [ g, G ] }; ",
+    "key <AC06> { [ h, H ] }; key <AC07> { [ j, J ] }; key <AC08> { [ k, K ] }; key <AC09> { [ l, L ] }; ",
+    "key <AC10> { [ semicolon, colon ] }; key <AC11> { [ apostrophe, quotedbl ] }; ",
+    "key <AB01> { [ z, Z ] }; key <AB02> { [ x, X ] }; key <AB03> { [ c, C ] }; key <AB04> { [ v, V ] }; key <AB05> { [ b, B ] }; ",
+    "key <AB06> { [ n, N ] }; key <AB07> { [ m, M ] }; key <AB08> { [ comma, less ] }; key <AB09> { [ period, greater ] }; key <AB10> { [ slash, question ] }; ",
+    "key <LFSH> { [ Shift_L ] }; key <RTSH> { [ Shift_R ] }; key <LCTL> { [ Control_L ] }; key <LALT> { [ Alt_L ] }; key <LWIN> { [ Super_L ] }; ",
+    "modifier_map Shift { <LFSH>, <RTSH> }; modifier_map Control { <LCTL> }; modifier_map Mod1 { <LALT> }; modifier_map Mod4 { <LWIN> }; };\n",
     "};\n\0"
 );
+
+fn load_xkb_keymap_bytes() -> Vec<u8> {
+    if let Ok(out) = Command::new("xkbcli")
+        .args(["compile-keymap", "--rules", "evdev", "--model", "pc105", "--layout", "us"])
+        .output()
+    {
+        if out.status.success() && out.stdout.starts_with(b"xkb_keymap") {
+            let mut bytes = out.stdout;
+            if bytes.last() != Some(&0) {
+                bytes.push(0);
+            }
+            return bytes;
+        }
+    }
+    FALLBACK_XKB_KEYMAP.as_bytes().to_vec()
+}
 
 /// Encodes one Wayland wire message: `[obj_id: u32][size: u16 << 16 | opcode: u16][args...]`.
 pub fn wl_encode_msg(obj_id: u32, opcode: u16, args: &[u8]) -> Vec<u8> {
@@ -123,14 +172,17 @@ enum WlObject {
     Display,
     Registry,
     Compositor,
+    Subcompositor,
+    Subsurface { wl_surface_id: u32 },
     Shm,
     ShmPool,
     Buffer,
     Surface,
     Region,
     XdgWmBase,
+    XdgPositioner,
     XdgSurface { wl_surface_id: u32 },
-    XdgToplevel { xdg_surface_id: u32 },
+    XdgToplevel { xdg_surface_id: u32, wl_surface_id: u32 },
     Seat,
     Pointer,
     Keyboard,
@@ -181,8 +233,17 @@ struct DataOfferState {
 }
 
 struct WlSurfaceState {
-    aether_handle: Handle,
-    aether_surface_id: u64,
+    aether_handle: Option<Handle>,
+    aether_surface_id: Option<u64>,
+    parent_wl_surface: Option<u32>,
+    sub_pos_x: i32,
+    sub_pos_y: i32,
+    is_cursor: bool,
+    xdg_surface_id: Option<u32>,
+    xdg_toplevel_id: Option<u32>,
+    initial_configure_sent: bool,
+    entered_output: bool,
+    keyboard_entered: bool,
     pending_buffer: Option<u32>,
     pending_damage: Option<Rect>,
     pending_frame_cb: Option<u32>,
@@ -191,6 +252,7 @@ struct WlSurfaceState {
 
 struct WaylandClientSession {
     stream: UnixStreamFd,
+    started_at: Instant,
     rx_buf: Vec<u8>,
     rx_fds: VecDeque<OwnedFd>,
     objects: HashMap<u32, WlObject>,
@@ -203,11 +265,14 @@ struct WaylandClientSession {
     aether_to_wl_surface: HashMap<u64, u32>,
     pointer_id: Option<u32>,
     keyboard_id: Option<u32>,
+    output_id: Option<u32>,
     data_device_id: Option<u32>,
+    last_xkb_mods: u32,
     serial: u32,
     next_server_id: u32,
     output_width: u32,
     output_height: u32,
+    xkb_keymap: Vec<u8>,
     aether_cc: CompositorClient,
     aether_identity: IdentityId,
     aether_surf_cap: Handle,
@@ -219,6 +284,10 @@ impl WaylandClientSession {
     fn next_serial(&mut self) -> u32 {
         self.serial = self.serial.wrapping_add(1).max(1);
         self.serial
+    }
+
+    fn time_ms(&self) -> u32 {
+        self.started_at.elapsed().as_millis().max(1) as u32
     }
 
     fn alloc_server_id(&mut self) -> u32 {
@@ -263,6 +332,110 @@ impl WaylandClientSession {
         }
     }
 
+    fn ensure_aether_surface(&mut self, wl_sid: u32) -> Option<Handle> {
+        if let Some(h) = self.surfaces.get(&wl_sid).and_then(|s| s.aether_handle) {
+            return Some(h);
+        }
+        let parent_wl = self.surfaces.get(&wl_sid)?.parent_wl_surface;
+        if let Some(parent_id) = parent_wl {
+            let parent_handle = self.ensure_aether_surface(parent_id)?;
+            if let Ok((h, sid)) =
+                self.aether_cc
+                    .create_subsurface(self.aether_surf_cap, parent_handle, 1, false)
+            {
+                if let Some(s) = self.surfaces.get_mut(&wl_sid) {
+                    s.aether_handle = Some(h);
+                    s.aether_surface_id = Some(sid);
+                }
+                self.aether_to_wl_surface.insert(sid, wl_sid);
+                return Some(h);
+            }
+            return None;
+        }
+        if let Ok((h, sid)) = self
+            .aether_cc
+            .create_surface(self.aether_surf_cap, Stratum::Normal)
+        {
+            if let Some(s) = self.surfaces.get_mut(&wl_sid) {
+                s.aether_handle = Some(h);
+                s.aether_surface_id = Some(sid);
+            }
+            self.aether_to_wl_surface.insert(sid, wl_sid);
+            return Some(h);
+        }
+        None
+    }
+
+    fn send_toplevel_configure(&mut self, wl_sid: u32) {
+        let Some((xdg_id, top_id)) = self
+            .surfaces
+            .get(&wl_sid)
+            .and_then(|s| Some((s.xdg_surface_id?, s.xdg_toplevel_id?)))
+        else {
+            return;
+        };
+        let init_w = self.output_width.saturating_sub(16).min(800).max(320) as i32;
+        let init_h = self.output_height.saturating_sub(40).min(600).max(200) as i32;
+        let mut top_args = Vec::new();
+        wl_put_i32(&mut top_args, init_w);
+        wl_put_i32(&mut top_args, init_h);
+        // XDG_TOPLEVEL_STATE_ACTIVATED = 4
+        let activated = 4u32.to_le_bytes();
+        wl_put_array(&mut top_args, &activated);
+        self.send_event(top_id, 0, &top_args);
+
+        let serial = self.next_serial();
+        let mut cfg = Vec::new();
+        wl_put_u32(&mut cfg, serial);
+        self.send_event(xdg_id, 0, &cfg);
+
+        if let Some(s) = self.surfaces.get_mut(&wl_sid) {
+            s.initial_configure_sent = true;
+        }
+    }
+
+    fn maybe_send_enter_events(&mut self, wl_sid: u32) {
+        if let Some(out_id) = self.output_id {
+            let need_out = self
+                .surfaces
+                .get(&wl_sid)
+                .is_some_and(|s| !s.entered_output && !s.is_cursor);
+            if need_out {
+                let mut args = Vec::new();
+                wl_put_u32(&mut args, out_id);
+                self.send_event(wl_sid, 0, &args); // wl_surface::enter(output)
+                if let Some(s) = self.surfaces.get_mut(&wl_sid) {
+                    s.entered_output = true;
+                }
+            }
+        }
+        if let Some(kid) = self.keyboard_id {
+            let need_kbd = self
+                .surfaces
+                .get(&wl_sid)
+                .is_some_and(|s| !s.keyboard_entered && s.xdg_toplevel_id.is_some());
+            if need_kbd {
+                let serial = self.next_serial();
+                let mut args = Vec::new();
+                wl_put_u32(&mut args, serial);
+                wl_put_u32(&mut args, wl_sid);
+                wl_put_array(&mut args, &[]);
+                self.send_event(kid, 1, &args); // wl_keyboard::enter
+                let mser = self.next_serial();
+                let mut mods = Vec::new();
+                wl_put_u32(&mut mods, mser);
+                wl_put_u32(&mut mods, self.last_xkb_mods);
+                wl_put_u32(&mut mods, 0);
+                wl_put_u32(&mut mods, 0);
+                wl_put_u32(&mut mods, 0);
+                self.send_event(kid, 4, &mods); // wl_keyboard::modifiers
+                if let Some(s) = self.surfaces.get_mut(&wl_sid) {
+                    s.keyboard_entered = true;
+                }
+            }
+        }
+    }
+
     fn push_clipboard_selection_offer(&mut self) {
         let (Some(dd_id), Some(cr_h)) = (self.data_device_id, self.aether_clip_read) else {
             return;
@@ -279,20 +452,19 @@ impl WaylandClientSession {
             );
             let mut a1 = Vec::new();
             wl_put_u32(&mut a1, offer_id);
-            self.send_event(dd_id, 0, &a1); // wl_data_device::data_offer
+            self.send_event(dd_id, 0, &a1);
 
             let mut a2 = Vec::new();
             wl_put_str(&mut a2, &mime);
-            self.send_event(offer_id, 0, &a2); // wl_data_offer::offer
+            self.send_event(offer_id, 0, &a2);
 
             let mut a3 = Vec::new();
             wl_put_u32(&mut a3, offer_id);
-            self.send_event(dd_id, 5, &a3); // wl_data_device::selection
+            self.send_event(dd_id, 5, &a3);
         }
     }
 
     fn poll_aether_feedback_and_input(&mut self) {
-        // Release Wayland buffers whose Aether explicit release_fence has signaled.
         let mut to_release = Vec::new();
         for surf in self.surfaces.values_mut() {
             surf.inflight_releases.retain(|(buf_id, fence)| {
@@ -308,7 +480,7 @@ impl WaylandClientSession {
             self.send_event(buf_id, 0, &[]); // wl_buffer::release
         }
 
-        // Forward Aether input events to wl_pointer / wl_keyboard.
+        let now_ms = self.time_ms();
         for _ in 0..16 {
             let Ok(Some(deliv)) = self.aether_cc.poll_input() else {
                 break;
@@ -317,11 +489,11 @@ impl WaylandClientSession {
                 InputEvent::PointerMove { x, y } => {
                     if let Some(pid) = self.pointer_id {
                         let mut args = Vec::new();
-                        wl_put_u32(&mut args, 0);
+                        wl_put_u32(&mut args, now_ms);
                         wl_put_i32(&mut args, x << 8);
                         wl_put_i32(&mut args, y << 8);
-                        self.send_event(pid, 2, &args); // wl_pointer::motion
-                        self.send_event(pid, 5, &[]); // wl_pointer::frame
+                        self.send_event(pid, 2, &args);
+                        self.send_event(pid, 5, &[]);
                     }
                 }
                 InputEvent::PointerButton { button, pressed } => {
@@ -329,7 +501,7 @@ impl WaylandClientSession {
                         let serial = self.next_serial();
                         let mut args = Vec::new();
                         wl_put_u32(&mut args, serial);
-                        wl_put_u32(&mut args, 0);
+                        wl_put_u32(&mut args, now_ms);
                         wl_put_u32(&mut args, button);
                         wl_put_u32(&mut args, u32::from(pressed));
                         self.send_event(pid, 3, &args);
@@ -337,13 +509,31 @@ impl WaylandClientSession {
                     }
                 }
                 InputEvent::Key {
-                    keycode, pressed, ..
+                    keycode,
+                    modifiers,
+                    pressed,
                 } => {
                     if let Some(kid) = self.keyboard_id {
+                        // Translate Aether modifier bits -> XKB modifier mask (Shift=1, Ctrl=4, Mod1=8, Mod4=64).
+                        let xkb_mods = (if (modifiers & 1) != 0 { 1 } else { 0 })
+                            | (if (modifiers & 2) != 0 { 4 } else { 0 })
+                            | (if (modifiers & 4) != 0 { 8 } else { 0 })
+                            | (if (modifiers & 8) != 0 { 64 } else { 0 });
+                        if xkb_mods != self.last_xkb_mods {
+                            self.last_xkb_mods = xkb_mods;
+                            let mser = self.next_serial();
+                            let mut m = Vec::new();
+                            wl_put_u32(&mut m, mser);
+                            wl_put_u32(&mut m, xkb_mods);
+                            wl_put_u32(&mut m, 0);
+                            wl_put_u32(&mut m, 0);
+                            wl_put_u32(&mut m, 0);
+                            self.send_event(kid, 4, &m);
+                        }
                         let serial = self.next_serial();
                         let mut args = Vec::new();
                         wl_put_u32(&mut args, serial);
-                        wl_put_u32(&mut args, 0);
+                        wl_put_u32(&mut args, now_ms);
                         wl_put_u32(&mut args, keycode);
                         wl_put_u32(&mut args, u32::from(pressed));
                         self.send_event(kid, 3, &args);
@@ -409,6 +599,7 @@ impl WaylandClientSession {
                     self.objects.insert(reg_id, WlObject::Registry);
                     for (name, iface, ver) in [
                         (GLOBAL_WL_COMPOSITOR, "wl_compositor", 4u32),
+                        (GLOBAL_WL_SUBCOMPOSITOR, "wl_subcompositor", 1u32),
                         (GLOBAL_WL_SHM, "wl_shm", 1u32),
                         (GLOBAL_XDG_WM_BASE, "xdg_wm_base", 2u32),
                         (GLOBAL_WL_SEAT, "wl_seat", 5u32),
@@ -439,6 +630,9 @@ impl WaylandClientSession {
                     GLOBAL_WL_COMPOSITOR => {
                         self.objects.insert(new_id, WlObject::Compositor);
                     }
+                    GLOBAL_WL_SUBCOMPOSITOR => {
+                        self.objects.insert(new_id, WlObject::Subcompositor);
+                    }
                     GLOBAL_WL_SHM => {
                         self.objects.insert(new_id, WlObject::Shm);
                         for fmt in [WL_SHM_FORMAT_ARGB8888, WL_SHM_FORMAT_XRGB8888] {
@@ -461,7 +655,7 @@ impl WaylandClientSession {
                     }
                     GLOBAL_WL_OUTPUT => {
                         self.objects.insert(new_id, WlObject::Output);
-                        // wl_output::geometry (opcode 0)
+                        self.output_id = Some(new_id);
                         let mut g = Vec::new();
                         wl_put_i32(&mut g, 0);
                         wl_put_i32(&mut g, 0);
@@ -472,14 +666,14 @@ impl WaylandClientSession {
                         wl_put_str(&mut g, "Aether-Display");
                         wl_put_i32(&mut g, 0);
                         self.send_event(new_id, 0, &g);
-                        // wl_output::mode (opcode 1)
+
                         let mut m = Vec::new();
-                        wl_put_u32(&mut m, 3); // CURRENT | PREFERRED
+                        wl_put_u32(&mut m, 3);
                         wl_put_i32(&mut m, self.output_width as i32);
                         wl_put_i32(&mut m, self.output_height as i32);
                         wl_put_i32(&mut m, 60_000);
                         self.send_event(new_id, 1, &m);
-                        // wl_output::scale (opcode 3), name (opcode 4), description (opcode 5), done (opcode 2)
+
                         let mut sc = Vec::new();
                         wl_put_i32(&mut sc, 1);
                         self.send_event(new_id, 3, &sc);
@@ -500,12 +694,12 @@ impl WaylandClientSession {
                         for pair in caps.supported {
                             let mut f = Vec::new();
                             wl_put_u32(&mut f, pair.fourcc);
-                            self.send_event(new_id, 0, &f); // format
+                            self.send_event(new_id, 0, &f);
                             let mut m = Vec::new();
                             wl_put_u32(&mut m, pair.fourcc);
                             wl_put_u32(&mut m, (pair.modifier >> 32) as u32);
                             wl_put_u32(&mut m, pair.modifier as u32);
-                            self.send_event(new_id, 1, &m); // modifier
+                            self.send_event(new_id, 1, &m);
                         }
                     }
                     GLOBAL_WL_DATA_DEVICE_MANAGER => {
@@ -514,33 +708,63 @@ impl WaylandClientSession {
                     _ => {}
                 }
             }
-            // wl_compositor::create_surface(id)
+            // wl_compositor::create_surface(id) — lazily bound to Aether on role assignment or commit.
             (WlObject::Compositor, 0) => {
                 if let Some(wl_sid) = wl_get_u32(payload, &mut off) {
-                    if let Ok((aether_handle, aether_surface_id)) = self
-                        .aether_cc
-                        .create_surface(self.aether_surf_cap, Stratum::Normal)
-                    {
-                        self.objects.insert(wl_sid, WlObject::Surface);
-                        self.aether_to_wl_surface.insert(aether_surface_id, wl_sid);
-                        self.surfaces.insert(
-                            wl_sid,
-                            WlSurfaceState {
-                                aether_handle,
-                                aether_surface_id,
-                                pending_buffer: None,
-                                pending_damage: None,
-                                pending_frame_cb: None,
-                                inflight_releases: Vec::new(),
-                            },
-                        );
-                    }
+                    self.objects.insert(wl_sid, WlObject::Surface);
+                    self.surfaces.insert(
+                        wl_sid,
+                        WlSurfaceState {
+                            aether_handle: None,
+                            aether_surface_id: None,
+                            parent_wl_surface: None,
+                            sub_pos_x: 0,
+                            sub_pos_y: 0,
+                            is_cursor: false,
+                            xdg_surface_id: None,
+                            xdg_toplevel_id: None,
+                            initial_configure_sent: false,
+                            entered_output: false,
+                            keyboard_entered: false,
+                            pending_buffer: None,
+                            pending_damage: None,
+                            pending_frame_cb: None,
+                            inflight_releases: Vec::new(),
+                        },
+                    );
                 }
             }
             // wl_compositor::create_region(id)
             (WlObject::Compositor, 1) => {
                 if let Some(rid) = wl_get_u32(payload, &mut off) {
                     self.objects.insert(rid, WlObject::Region);
+                }
+            }
+            // wl_subcompositor::get_subsurface(id, surface, parent)
+            (WlObject::Subcompositor, 1) => {
+                let Some(sub_id) = wl_get_u32(payload, &mut off) else { return };
+                let Some(wl_sid) = wl_get_u32(payload, &mut off) else { return };
+                let Some(parent_wl_sid) = wl_get_u32(payload, &mut off) else { return };
+                self.objects
+                    .insert(sub_id, WlObject::Subsurface { wl_surface_id: wl_sid });
+                if let Some(s) = self.surfaces.get_mut(&wl_sid) {
+                    s.parent_wl_surface = Some(parent_wl_sid);
+                }
+                let _ = self.ensure_aether_surface(wl_sid);
+            }
+            // wl_subsurface::destroy()
+            (WlObject::Subsurface { .. }, 0) => {
+                self.objects.remove(&obj_id);
+            }
+            // wl_subsurface::set_position(x, y)
+            (WlObject::Subsurface { wl_surface_id }, 1) => {
+                if let (Some(x), Some(y)) =
+                    (wl_get_i32(payload, &mut off), wl_get_i32(payload, &mut off))
+                {
+                    if let Some(s) = self.surfaces.get_mut(&wl_surface_id) {
+                        s.sub_pos_x = x;
+                        s.sub_pos_y = y;
+                    }
                 }
             }
             // wl_shm::create_pool(id, size) + 1 fd
@@ -581,12 +805,40 @@ impl WaylandClientSession {
                     },
                 );
             }
+            // wl_shm_pool::destroy()
             (WlObject::ShmPool, 1) => {
                 self.pools.remove(&obj_id);
                 self.objects.remove(&obj_id);
             }
+            // wl_shm_pool::resize(size)
+            (WlObject::ShmPool, 2) => {
+                if let Some(new_size) = wl_get_i32(payload, &mut off) {
+                    if new_size > 0 {
+                        if let Some(pool) = self.pools.get_mut(&obj_id) {
+                            if let Ok(dup) = pool.shm.as_fd().try_clone_to_owned() {
+                                if let Ok(resized) = ShmMemfd::from_owned_fd(dup, new_size as usize)
+                                {
+                                    pool.shm = resized;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             (WlObject::Buffer, 0) => {
                 self.buffers.remove(&obj_id);
+                self.objects.remove(&obj_id);
+            }
+            // wl_surface::destroy()
+            (WlObject::Surface, 0) => {
+                if let Some(surf) = self.surfaces.remove(&obj_id) {
+                    if let Some(h) = surf.aether_handle {
+                        let _ = self.aether_cc.destroy_surface(h);
+                    }
+                    if let Some(sid) = surf.aether_surface_id {
+                        self.aether_to_wl_surface.remove(&sid);
+                    }
+                }
                 self.objects.remove(&obj_id);
             }
             // wl_surface::attach(buffer, x, y)
@@ -627,6 +879,12 @@ impl WaylandClientSession {
             (WlObject::Surface, 6) => {
                 self.commit_wl_surface(obj_id);
             }
+            // xdg_wm_base::create_positioner(id)
+            (WlObject::XdgWmBase, 1) => {
+                if let Some(pid) = wl_get_u32(payload, &mut off) {
+                    self.objects.insert(pid, WlObject::XdgPositioner);
+                }
+            }
             // xdg_wm_base::get_xdg_surface(id, surface)
             (WlObject::XdgWmBase, 2) => {
                 if let (Some(xdg_id), Some(wl_sid)) =
@@ -634,23 +892,26 @@ impl WaylandClientSession {
                 {
                     self.objects
                         .insert(xdg_id, WlObject::XdgSurface { wl_surface_id: wl_sid });
+                    if let Some(s) = self.surfaces.get_mut(&wl_sid) {
+                        s.xdg_surface_id = Some(xdg_id);
+                    }
                 }
             }
             // xdg_surface::get_toplevel(id)
-            (WlObject::XdgSurface { .. }, 1) => {
+            (WlObject::XdgSurface { wl_surface_id }, 1) => {
                 if let Some(top_id) = wl_get_u32(payload, &mut off) {
-                    self.objects
-                        .insert(top_id, WlObject::XdgToplevel { xdg_surface_id: obj_id });
-                    let mut top_args = Vec::new();
-                    wl_put_i32(&mut top_args, 0);
-                    wl_put_i32(&mut top_args, 0);
-                    wl_put_array(&mut top_args, &[]);
-                    self.send_event(top_id, 0, &top_args);
-
-                    let serial = self.next_serial();
-                    let mut cfg = Vec::new();
-                    wl_put_u32(&mut cfg, serial);
-                    self.send_event(obj_id, 0, &cfg);
+                    self.objects.insert(
+                        top_id,
+                        WlObject::XdgToplevel {
+                            xdg_surface_id: obj_id,
+                            wl_surface_id,
+                        },
+                    );
+                    if let Some(s) = self.surfaces.get_mut(&wl_surface_id) {
+                        s.xdg_toplevel_id = Some(top_id);
+                    }
+                    let _ = self.ensure_aether_surface(wl_surface_id);
+                    self.send_toplevel_configure(wl_surface_id);
                 }
             }
             // zxdg_decoration_manager_v1::get_toplevel_decoration(id, toplevel)
@@ -661,10 +922,9 @@ impl WaylandClientSession {
                     self.objects.insert(dec_id, WlObject::ToplevelDecoration);
                     let mut args = Vec::new();
                     wl_put_u32(&mut args, ZXDG_DECORATION_MODE_SERVER_SIDE);
-                    self.send_event(dec_id, 0, &args); // configure(SERVER_SIDE)
+                    self.send_event(dec_id, 0, &args);
                 }
             }
-            // zxdg_toplevel_decoration_v1::set_mode / unset_mode -> confirm SERVER_SIDE
             (WlObject::ToplevelDecoration, 1 | 2) => {
                 let mut args = Vec::new();
                 wl_put_u32(&mut args, ZXDG_DECORATION_MODE_SERVER_SIDE);
@@ -703,7 +963,6 @@ impl WaylandClientSession {
                     }
                 }
             }
-            // zwp_linux_buffer_params_v1::create(width, height, format, flags)
             (WlObject::LinuxBufferParams, 2) => {
                 let Some(width) = wl_get_i32(payload, &mut off) else { return };
                 let Some(height) = wl_get_i32(payload, &mut off) else { return };
@@ -713,12 +972,11 @@ impl WaylandClientSession {
                 if self.finalize_dmabuf_params(obj_id, new_buf_id, width, height, fmt) {
                     let mut args = Vec::new();
                     wl_put_u32(&mut args, new_buf_id);
-                    self.send_event(obj_id, 0, &args); // created(buffer_id)
+                    self.send_event(obj_id, 0, &args);
                 } else {
-                    self.send_event(obj_id, 1, &[]); // failed()
+                    self.send_event(obj_id, 1, &[]);
                 }
             }
-            // zwp_linux_buffer_params_v1::create_immed(buffer_id, width, height, format, flags)
             (WlObject::LinuxBufferParams, 3) => {
                 let Some(buf_id) = wl_get_u32(payload, &mut off) else { return };
                 let Some(width) = wl_get_i32(payload, &mut off) else { return };
@@ -734,25 +992,35 @@ impl WaylandClientSession {
                     self.pointer_id = Some(pid);
                 }
             }
+            // wl_pointer::set_cursor(serial, surface, hot_x, hot_y) -> mark cursor surface so it isn't tiled
+            (WlObject::Pointer, 0) => {
+                let _serial = wl_get_u32(payload, &mut off);
+                if let Some(surf_id) = wl_get_u32(payload, &mut off) {
+                    if surf_id != 0 {
+                        if let Some(s) = self.surfaces.get_mut(&surf_id) {
+                            s.is_cursor = true;
+                        }
+                    }
+                }
+            }
             // wl_seat::get_keyboard(id) -> send XKB v1 keymap memfd + repeat_info
             (WlObject::Seat, 1) => {
                 if let Some(kid) = wl_get_u32(payload, &mut off) {
                     self.objects.insert(kid, WlObject::Keyboard);
                     self.keyboard_id = Some(kid);
-                    let km_bytes = MINIMAL_XKB_KEYMAP.as_bytes();
-                    if let Ok(shm) = ShmMemfd::create(km_bytes.len()) {
+                    if let Ok(shm) = ShmMemfd::create(self.xkb_keymap.len()) {
                         if let Ok(mut map) = shm.map_mut() {
-                            map.as_mut_slice().copy_from_slice(km_bytes);
+                            map.as_mut_slice().copy_from_slice(&self.xkb_keymap);
                         }
                         let mut args = Vec::new();
                         wl_put_u32(&mut args, 1); // WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1
-                        wl_put_u32(&mut args, km_bytes.len() as u32);
+                        wl_put_u32(&mut args, self.xkb_keymap.len() as u32);
                         self.send_event_with_fd(kid, 0, &args, shm.as_fd());
                     }
                     let mut rep = Vec::new();
-                    wl_put_i32(&mut rep, 25); // rate (keys/sec)
-                    wl_put_i32(&mut rep, 400); // delay (ms)
-                    self.send_event(kid, 5, &rep); // wl_keyboard::repeat_info
+                    wl_put_i32(&mut rep, 25);
+                    wl_put_i32(&mut rep, 400);
+                    self.send_event(kid, 5, &rep);
                 }
             }
             // wl_data_device_manager::create_data_source(id)
@@ -797,7 +1065,7 @@ impl WaylandClientSession {
                     }
                 }
             }
-            // wl_data_offer::receive(mime_type) + 1 pipe fd -> write Aether clipboard bytes!
+            // wl_data_offer::receive(mime_type) + 1 fd
             (WlObject::DataOffer, 1) => {
                 let _mime = wl_get_str(payload, &mut off);
                 if let Some(fd) = self.rx_fds.pop_front() {
@@ -859,9 +1127,41 @@ impl WaylandClientSession {
     }
 
     fn commit_wl_surface(&mut self, wl_sid: u32) {
-        let Some(buf_id) = self.surfaces.get(&wl_sid).and_then(|s| s.pending_buffer) else {
+        let Some(is_cursor) = self.surfaces.get(&wl_sid).map(|s| s.is_cursor) else {
             return;
         };
+        if is_cursor {
+            if let Some(cb_id) = self
+                .surfaces
+                .get_mut(&wl_sid)
+                .and_then(|s| s.pending_frame_cb.take())
+            {
+                let mut args = Vec::new();
+                wl_put_u32(&mut args, self.time_ms());
+                self.send_event(cb_id, 0, &args);
+                let mut del = Vec::new();
+                wl_put_u32(&mut del, cb_id);
+                self.send_event(WL_DISPLAY_ID, 1, &del);
+            }
+            return;
+        }
+
+        let Some(buf_id) = self.surfaces.get(&wl_sid).and_then(|s| s.pending_buffer) else {
+            // Initial buffer-less xdg_surface commit: send configure after client finished role/decoration setup.
+            if self
+                .surfaces
+                .get(&wl_sid)
+                .is_some_and(|s| s.xdg_toplevel_id.is_some())
+            {
+                self.send_toplevel_configure(wl_sid);
+            }
+            return;
+        };
+
+        let Some(aether_handle) = self.ensure_aether_surface(wl_sid) else {
+            return;
+        };
+
         let (aether_shm, width, height, stride, fmt_meta) = match self.buffers.get(&buf_id) {
             Some(BufferBacking::Shm {
                 pool_id,
@@ -936,7 +1236,7 @@ impl WaylandClientSession {
         let Ok(rel) = SyncFence::create() else { return };
         let _ = acq.signal();
 
-        let (aether_handle, damage, frame_cb) = {
+        let (pos_x, pos_y, damage, frame_cb) = {
             let s = self.surfaces.get_mut(&wl_sid).unwrap();
             let dmg = s.pending_damage.take().unwrap_or(Rect {
                 x: 0,
@@ -944,7 +1244,7 @@ impl WaylandClientSession {
                 width,
                 height,
             });
-            (s.aether_handle, dmg, s.pending_frame_cb.take())
+            (s.sub_pos_x, s.sub_pos_y, dmg, s.pending_frame_cb.take())
         };
 
         let _ = self.aether_cc.commit_surface_with_format(
@@ -953,8 +1253,8 @@ impl WaylandClientSession {
                 width,
                 height,
                 stride,
-                pos_x: 0,
-                pos_y: 0,
+                pos_x,
+                pos_y,
                 damage,
                 clip: None,
                 transform: Transform2D::default(),
@@ -970,12 +1270,13 @@ impl WaylandClientSession {
 
         if let Some(s) = self.surfaces.get_mut(&wl_sid) {
             s.inflight_releases.push((buf_id, rel));
-            let _ = s.aether_surface_id;
         }
+
+        self.maybe_send_enter_events(wl_sid);
 
         if let Some(cb_id) = frame_cb {
             let mut args = Vec::new();
-            wl_put_u32(&mut args, 0);
+            wl_put_u32(&mut args, self.time_ms());
             self.send_event(cb_id, 0, &args);
             let mut del = Vec::new();
             wl_put_u32(&mut del, cb_id);
@@ -990,6 +1291,7 @@ pub struct WaylandBridgeServer {
     broker_path: PathBuf,
     compositor_path: PathBuf,
     parent_broker: BrokerClient,
+    xkb_keymap: Vec<u8>,
     sessions: Vec<WaylandClientSession>,
 }
 
@@ -1011,6 +1313,7 @@ impl WaylandBridgeServer {
             broker_path: broker_socket_path.to_path_buf(),
             compositor_path: compositor_socket_path.to_path_buf(),
             parent_broker,
+            xkb_keymap: load_xkb_keymap_bytes(),
             sessions: Vec::new(),
         })
     }
@@ -1122,6 +1425,7 @@ impl WaylandBridgeServer {
         objects.insert(WL_DISPLAY_ID, WlObject::Display);
         Ok(WaylandClientSession {
             stream,
+            started_at: Instant::now(),
             rx_buf: Vec::new(),
             rx_fds: VecDeque::new(),
             objects,
@@ -1134,11 +1438,14 @@ impl WaylandBridgeServer {
             aether_to_wl_surface: HashMap::new(),
             pointer_id: None,
             keyboard_id: None,
+            output_id: None,
             data_device_id: None,
+            last_xkb_mods: 0,
             serial: 1,
             next_server_id: 0xFF00_0001,
             output_width,
             output_height,
+            xkb_keymap: self.xkb_keymap.clone(),
             aether_cc: cc,
             aether_identity: sub_id,
             aether_surf_cap,

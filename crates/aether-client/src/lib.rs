@@ -395,6 +395,20 @@ impl CompositorClient {
         }
     }
 
+    pub fn destroy_surface(&mut self, surface_handle: Handle) -> Result<(), ClientError> {
+        match self
+            .roundtrip(&CompositorMsg::DestroySurface { surface_handle }, &[])?
+            .0
+        {
+            CompositorMsg::Ok => Ok(()),
+            CompositorMsg::Error { code, message } => Err(ClientError::Denied {
+                code,
+                reason: message,
+            }),
+            _ => Err(ClientError::UnexpectedReply("DestroySurface")),
+        }
+    }
+
     pub fn commit_surface(&mut self, params: CommitParams<'_>) -> Result<u64, ClientError> {
         let mut fds = Vec::new();
         if let Some(b) = params.buffer {
