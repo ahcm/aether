@@ -443,14 +443,6 @@ impl WaylandClientSession {
                     fourcc: fourcc::XRGB8888,
                     modifier: modifier::LINEAR,
                 },
-                FormatModifierPair {
-                    fourcc: fourcc::ARGB8888,
-                    modifier: modifier::AMD_GFX11_DCC,
-                },
-                FormatModifierPair {
-                    fourcc: fourcc::XRGB8888,
-                    modifier: modifier::I915_Y_TILED,
-                },
             ],
             allow_protected_heap: false,
             max_width: 4096,
@@ -1595,8 +1587,9 @@ impl WaylandBridgeServer {
             match self.listener.accept() {
                 Ok(stream) => {
                     stream.set_nonblocking(true)?;
-                    if let Ok(sess) = self.create_isolated_session(stream) {
-                        self.sessions.push(sess);
+                    match self.create_isolated_session(stream) {
+                        Ok(sess) => self.sessions.push(sess),
+                        Err(e) => eprintln!("aether-wayland-bridge: client session failed: {e}"),
                     }
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,

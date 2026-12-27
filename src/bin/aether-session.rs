@@ -38,7 +38,10 @@ fn sibling_bin(name: &str) -> PathBuf {
 }
 
 fn main() -> std::io::Result<()> {
-    let mut runtime_dir = PathBuf::from("/tmp/aether-session");
+    let mut runtime_dir = env::var_os("XDG_RUNTIME_DIR")
+        .filter(|v| !v.is_empty())
+        .map(|v| PathBuf::from(v).join("aether"))
+        .unwrap_or_else(|| PathBuf::from("/tmp/aether-session"));
     let mut kms_dev: Option<String> = None;
     let mut evdev_auto = false;
     let mut use_gpu = false;
@@ -88,6 +91,10 @@ fn main() -> std::io::Result<()> {
     let broker_sock = runtime_dir.join("broker.sock");
     let trusted_sock = runtime_dir.join("trusted.sock");
     let wayland_sock = runtime_dir.join("wayland-0");
+    // Remove stale sockets before spawning daemons so wait_for_socket observes fresh binds.
+    for stale in [&comp_sock, &ctrl_sock, &broker_sock, &trusted_sock, &wayland_sock] {
+        let _ = fs::remove_file(stale);
+    }
 
     let terminate = install_termination_handler();
     let mut children: Vec<Child> = Vec::new();
@@ -200,9 +207,23 @@ fn main() -> std::io::Result<()> {
         }
     }
 
+    let core_daemons = [
+        (0usize, "aether-compositord"),
+        (1usize, "aether-brokerd"),
+        (3usize, "aether-wayland-bridge"),
+    ];
     while !terminate.load(Ordering::Acquire) {
-        // Exit cleanly if the compositor daemon terminates (e.g. via Ctrl+Alt+Backspace).
-        if let Ok(Some(_)) = children[0].try_wait() {
+        let mut core_exited = false;
+        for (idx, name) in core_daemons {
+            if let Ok(Some(status)) = children[idx].try_wait() {
+                if !status.success() {
+                    eprintln!("aether-session: {name} exited with {status}");
+                }
+                core_exited = true;
+                break;
+            }
+        }
+        if core_exited {
             break;
         }
         thread::sleep(Duration::from_millis(50));

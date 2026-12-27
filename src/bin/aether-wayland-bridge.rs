@@ -61,10 +61,14 @@ fn main() -> std::io::Result<()> {
     while !terminate.load(Ordering::Acquire) {
         {
             let watched = server.watched_fds();
-            epoll.sync_fds(&watched)?;
+            if let Err(e) = epoll.sync_fds(&watched) {
+                eprintln!("aether-wayland-bridge: epoll sync_fds error: {e}");
+            }
         }
-        let _ = epoll.wait(4)?;
-        let _ = server.poll_once()?;
+        let _ = epoll.wait(4);
+        if let Err(e) = server.poll_once() {
+            eprintln!("aether-wayland-bridge: poll_once error: {e}");
+        }
     }
 
     let _ = fs::remove_file(&wl_sock);

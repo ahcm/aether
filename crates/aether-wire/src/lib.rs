@@ -23,6 +23,6 @@ pub use ring::{
 };
 pub use sys::{
     Epoll, MmapMut, MmapReadOnly, PeerCred, SeqPacketListener, SeqPacketStream, ShmMemfd,
-    SyncFence, UnixStreamFd, UnixStreamListener, install_termination_handler, random_token,
-    send_sigterm, switch_vt,
+    SyncFence, UnixStreamFd, UnixStreamListener, active_vt, install_termination_handler,
+    random_token, send_sigterm, switch_vt,
 };

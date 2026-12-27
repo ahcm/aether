@@ -290,6 +290,8 @@ pub struct DrmModeCrtcPageFlip {
     pub user_data: u64,
 }
 
+pub const DRM_IOCTL_SET_MASTER: u64 = ioc(0, DRM_IOCTL_BASE, 0x1E, 0);
+pub const DRM_IOCTL_DROP_MASTER: u64 = ioc(0, DRM_IOCTL_BASE, 0x1F, 0);
 pub const DRM_IOCTL_SET_CLIENT_CAP: u64 = drm_iow::<DrmSetClientCap>(0x0D);
 pub const DRM_IOCTL_MODE_GETRESOURCES: u64 = drm_iowr::<DrmModeCardRes>(0xA0);
 pub const DRM_IOCTL_MODE_GETCRTC: u64 = drm_iowr::<DrmModeCrtc>(0xA1);
@@ -410,6 +412,22 @@ impl DrmNode {
             }
             return Ok(());
         }
+    }
+
+    pub fn set_master(&self) -> io::Result<()> {
+        let rc = unsafe { ioctl(self.fd.as_raw_fd(), DRM_IOCTL_SET_MASTER, 0usize) };
+        if rc < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    pub fn drop_master(&self) -> io::Result<()> {
+        let rc = unsafe { ioctl(self.fd.as_raw_fd(), DRM_IOCTL_DROP_MASTER, 0usize) };
+        if rc < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
     }
 
     pub fn syncobj_create(&self, flags: u32) -> io::Result<u32> {

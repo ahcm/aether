@@ -128,6 +128,8 @@ fn main() -> std::io::Result<()> {
     let mut epoll = Epoll::create()?;
     let frame_period = Duration::from_millis(args.tick_ms.max(1));
     let mut next_frame = Instant::now() + frame_period;
+    let mut session_vt = aether_wire::active_vt();
+    let mut vt_suspended = false;
 
     while !terminate.load(Ordering::Acquire) {
         {
@@ -136,7 +138,9 @@ fn main() -> std::io::Result<()> {
             epoll.sync_fds(&watched)?;
         }
         // Poll shorter timeout when clients have active zero-syscall shm rings.
-        let wait_ms = if compositor.has_registered_shm_rings() {
+        let wait_ms = if vt_suspended {
+            50
+        } else if compositor.has_registered_shm_rings() {
             1
         } else {
             next_frame
@@ -145,12 +149,52 @@ fn main() -> std::io::Result<()> {
                 .clamp(1, 50) as i32
         };
         let _ = epoll.wait(wait_ms)?;
+
+        if vt_suspended {
+            // Drain evdev while inactive so keystrokes on other VTs do not queue into Aether.
+            let _ = evdev.poll_actions();
+            let _ = compositor.poll_once()?;
+            if session_vt.is_some() && aether_wire::active_vt() == session_vt {
+                if let Some(ref mut sink) = kms_sink {
+                    if sink.resume_from_vt_switch().is_ok() {
+                        vt_suspended = false;
+                        compositor.mark_dirty();
+                        let _ = sink.present_argb8888(compositor.framebuffer());
+                    }
+                } else {
+                    vt_suspended = false;
+                }
+            }
+            next_frame = Instant::now() + frame_period;
+            continue;
+        }
+
         for action in evdev.poll_actions() {
             match action {
                 InputAction::Compositor(ev) => compositor.inject_hardware_input(ev),
                 InputAction::SwitchVt(vt) => {
-                    if let Err(e) = aether_wire::switch_vt(vt) {
-                        eprintln!("aether-compositord: switch_vt({vt}) failed: {e}");
+                    let current = aether_wire::active_vt();
+                    if session_vt.is_none() {
+                        session_vt = current;
+                    }
+                    if current == Some(vt) {
+                        continue;
+                    }
+                    if let Some(ref mut sink) = kms_sink {
+                        sink.suspend_for_vt_switch();
+                    }
+                    match aether_wire::switch_vt(vt) {
+                        Ok(()) => {
+                            vt_suspended = true;
+                            break;
+                        }
+                        Err(e) => {
+                            eprintln!("aether-compositord: switch_vt({vt}) failed: {e}");
+                            if let Some(ref mut sink) = kms_sink {
+                                let _ = sink.resume_from_vt_switch();
+                                compositor.mark_dirty();
+                            }
+                        }
                     }
                 }
                 InputAction::TerminateSession => {
@@ -158,6 +202,9 @@ fn main() -> std::io::Result<()> {
                     break;
                 }
             }
+        }
+        if vt_suspended {
+            continue;
         }
         let _ = compositor.poll_once()?;
 

@@ -43,7 +43,15 @@ const SIGINT: i32 = 2;
 const SIGTERM: i32 = 15;
 const O_RDWR: i32 = 2;
 const O_CLOEXEC: i32 = 0o2000000;
+const VT_GETSTATE: u64 = 0x5603;
 const VT_ACTIVATE: u64 = 0x5606;
+
+#[repr(C)]
+struct VtStat {
+    v_active: u16,
+    v_signal: u16,
+    v_state: u16,
+}
 
 #[repr(C)]
 struct SockAddrUn {
@@ -764,7 +772,44 @@ pub fn send_sigterm(pid: u32) -> io::Result<()> {
     Ok(())
 }
 
-/// Switches the active Linux virtual terminal (`VT_ACTIVATE`).
+/// Returns the currently active Linux virtual terminal number (1..=63), if detectable.
+pub fn active_vt() -> Option<u8> {
+    // Sysfs `/sys/class/tty/tty0/active` is world-readable even without TTY device permissions.
+    if let Ok(text) = std::fs::read_to_string("/sys/class/tty/tty0/active") {
+        let trimmed = text.trim();
+        if let Some(rest) = trimmed.strip_prefix("tty") {
+            if let Ok(n) = rest.parse::<u8>() {
+                if (1..=63).contains(&n) {
+                    return Some(n);
+                }
+            }
+        }
+    }
+    let mut st = VtStat {
+        v_active: 0,
+        v_signal: 0,
+        v_state: 0,
+    };
+    for path in [b"/dev/tty\0".as_slice(), b"/dev/tty0\0".as_slice()] {
+        let raw = unsafe { open(path.as_ptr().cast::<i8>(), O_RDWR | O_CLOEXEC) };
+        if raw >= 0 {
+            let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+            let rc = unsafe { ioctl(fd.as_raw_fd(), VT_GETSTATE, &mut st as *mut VtStat) };
+            if rc == 0 && st.v_active > 0 && st.v_active <= 63 {
+                return Some(st.v_active as u8);
+            }
+        }
+    }
+    if unsafe { ioctl(0, VT_GETSTATE, &mut st as *mut VtStat) } == 0
+        && st.v_active > 0
+        && st.v_active <= 63
+    {
+        return Some(st.v_active as u8);
+    }
+    None
+}
+
+/// Switches the active Linux virtual terminal (`VT_ACTIVATE`, with `systemd-logind` D-Bus and `chvt` fallbacks).
 pub fn switch_vt(vt: u8) -> io::Result<()> {
     if vt == 0 || vt > 63 {
         return Err(io::Error::new(
@@ -772,7 +817,11 @@ pub fn switch_vt(vt: u8) -> io::Result<()> {
             "VT number out of range",
         ));
     }
-    for path in [b"/dev/tty0\0".as_slice(), b"/dev/tty\0".as_slice()] {
+    for path in [
+        b"/dev/tty\0".as_slice(),
+        b"/dev/tty0\0".as_slice(),
+        b"/dev/console\0".as_slice(),
+    ] {
         let raw = unsafe { open(path.as_ptr().cast::<i8>(), O_RDWR | O_CLOEXEC) };
         if raw >= 0 {
             let fd = unsafe { OwnedFd::from_raw_fd(raw) };
@@ -782,12 +831,35 @@ pub fn switch_vt(vt: u8) -> io::Result<()> {
             }
         }
     }
-    // Fallback to stdin fd 0 if running directly on a VT.
-    let rc = unsafe { ioctl(0, VT_ACTIVATE, vt as i32) };
-    if rc == 0 {
+    if unsafe { ioctl(0, VT_ACTIVATE, vt as i32) } == 0 {
         return Ok(());
     }
-    Err(io::Error::last_os_error())
+    let last_err = io::Error::last_os_error();
+
+    // Unprivileged fallback via systemd-logind (`org.freedesktop.login1.Seat.SwitchTo`).
+    let vt_str = vt.to_string();
+    if let Ok(status) = std::process::Command::new("busctl")
+        .args([
+            "call",
+            "org.freedesktop.login1",
+            "/org/freedesktop/login1/seat/seat0",
+            "org.freedesktop.login1.Seat",
+            "SwitchTo",
+            "u",
+            &vt_str,
+        ])
+        .status()
+    {
+        if status.success() {
+            return Ok(());
+        }
+    }
+    if let Ok(status) = std::process::Command::new("chvt").arg(&vt_str).status() {
+        if status.success() {
+            return Ok(());
+        }
+    }
+    Err(last_err)
 }
 
 /// `AF_UNIX` `SOCK_STREAM` listener with `SCM_RIGHTS` support (used by the Wayland bridge).

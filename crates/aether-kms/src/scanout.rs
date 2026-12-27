@@ -110,6 +110,27 @@ impl KmsScanoutSink {
             modeset_done: false,
         })
     }
+
+    /// Restores the saved console CRTC and drops DRM master so another VT can take over display.
+    pub fn suspend_for_vt_switch(&mut self) {
+        if self.modeset_done && self.saved_crtc.mode_valid != 0 {
+            let _ = self.node.set_crtc(
+                self.saved_crtc.crtc_id,
+                self.saved_crtc.fb_id,
+                &[self.connector_id],
+                Some(self.saved_crtc.mode),
+            );
+        }
+        self.modeset_done = false;
+        let _ = self.node.drop_master();
+    }
+
+    /// Re-acquires DRM master and marks modeset pending when switching back to this VT.
+    pub fn resume_from_vt_switch(&mut self) -> io::Result<()> {
+        self.node.set_master()?;
+        self.modeset_done = false;
+        Ok(())
+    }
 }
 
 fn alloc_dumb_fb(node: &DrmNode, width: u32, height: u32) -> io::Result<DumbFb> {

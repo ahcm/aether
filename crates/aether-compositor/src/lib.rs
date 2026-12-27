@@ -297,6 +297,10 @@ impl HeadlessCompositor {
         self.dirty
     }
 
+    pub fn mark_dirty(&mut self) {
+        self.dirty = true;
+    }
+
     pub fn has_pending_commits(&self) -> bool {
         self.surfaces.values().any(|s| !s.pending.is_empty())
     }
