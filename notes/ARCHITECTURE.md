@@ -2,3 +2,4 @@
 
 - [wire-and-ocap.md](architecture/wire-and-ocap.md): Binary framing, SOCK_SEQPACKET/SCM_RIGHTS transport, HandleTable invariants, and capability revocation semantics.
 - [control-data-plane.md](architecture/control-data-plane.md): Broker-Compositor epoch push causality, disconnect resilience, explicit-sync commit lifecycle, and headless strata enforcement.
+- [kms-and-color.md](architecture/kms-and-color.md): GBM-free DRM/KMS atomic test-only plane promotion, drm-syncobj timeline ioctls, DMA-BUF validation, and color pipeline fallback.

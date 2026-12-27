@@ -5,6 +5,7 @@ members = [
     "crates/aether-broker",
     "crates/aether-compositor",
     "crates/aether-client",
+    "crates/aether-kms",
 ]
 
 [package]
@@ -17,3 +18,4 @@ aether-wire = { path = "crates/aether-wire" }
 aether-broker = { path = "crates/aether-broker" }
 aether-compositor = { path = "crates/aether-compositor" }
 aether-client = { path = "crates/aether-client" }
+aether-kms = { path = "crates/aether-kms" }

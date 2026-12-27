@@ -8,9 +8,14 @@ use std::time::Instant;
 use aether_broker::{PolicyBroker, PolicyConfig};
 use aether_client::{BrokerClient, CommitParams, CompositorClient, solid_shm_buffer};
 use aether_compositor::{CompositorConfig, HeadlessCompositor};
+use aether_kms::{
+    ColorPipeline, DisplayColorCaps, DmaBufDesc, DmaBufHeap, DmaBufPlane, FormatModifierPair,
+    KmsOutput, KmsPlane, MockKmsBackend, PlanePromoter, PlaneType, ScanoutCandidate, fourcc,
+    modifier,
+};
 use aether_wire::{
-    CapabilityScope, ColorMeta, CompositorMsg, Handle, InputEvent, ProtectionFlags, Rect,
-    SeqPacketStream, ShmRingConsumer, ShmRingProducer, Stratum, Transform2D,
+    CapabilityScope, ColorMeta, ColorSpace, CompositorMsg, Handle, IdentityId, InputEvent,
+    ProtectionFlags, Rect, SeqPacketStream, ShmRingConsumer, ShmRingProducer, Stratum, Transform2D,
 };
 
 fn bench_compositor_frame_and_input(frames: usize) {
@@ -170,7 +175,94 @@ fn bench_shm_ring_vs_seqpacket(iters: usize) {
     );
 }
 
+fn bench_kms_color_and_plane_promotion() {
+    let pipe = ColorPipeline::build(
+        ColorMeta {
+            color_space: ColorSpace::Bt2020Pq,
+            max_luminance_nits: 1000,
+            sdr_white_nits: 203,
+        },
+        DisplayColorCaps::sdr_srgb(),
+    );
+    let n = 640 * 480;
+    let src = vec![0xFFA0_8060u32; n];
+    let mut dst = vec![0u32; n];
+    let iters = 10;
+    let t0 = Instant::now();
+    for _ in 0..iters {
+        pipe.apply_argb8888(&src, &mut dst);
+    }
+    let ms_per_frame = t0.elapsed().as_secs_f64() * 1e3 / iters as f64;
+    let mpix_per_s = (n as f64 / 1e6) / (ms_per_frame / 1e3);
+
+    let fmt = FormatModifierPair {
+        fourcc: fourcc::XRGB8888,
+        modifier: modifier::LINEAR,
+    };
+    let output = KmsOutput {
+        crtc_id: 1,
+        connector_id: 2,
+        width: 1920,
+        height: 1080,
+        refresh_mhz: 120_000,
+        vrr_capable: true,
+        planes: (10..14)
+            .map(|id| KmsPlane {
+                plane_id: id,
+                kind: if id == 10 {
+                    PlaneType::Primary
+                } else {
+                    PlaneType::Overlay
+                },
+                supported_formats: vec![fmt],
+                supports_protected: id == 11,
+                supports_scaling: true,
+            })
+            .collect(),
+    };
+    let cands: Vec<ScanoutCandidate> = (1..=4u64)
+        .map(|sid| ScanoutCandidate {
+            surface_id: sid,
+            stratum: Stratum::Normal,
+            dst_rect: Rect {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
+            buffer: DmaBufDesc {
+                fourcc: fourcc::XRGB8888,
+                modifier: modifier::LINEAR,
+                width: 1920,
+                height: 1080,
+                planes: vec![DmaBufPlane {
+                    offset: 0,
+                    stride: 1920 * 4,
+                    size_bytes: 1920 * 1080 * 4,
+                }],
+                heap: if sid == 2 {
+                    DmaBufHeap::ProtectedSecure
+                } else {
+                    DmaBufHeap::DeviceLocal
+                },
+                provenance_identity: IdentityId(sid),
+            },
+        })
+        .collect();
+    let mut backend = MockKmsBackend::new(3);
+    let plan_iters = 10_000;
+    let t1 = Instant::now();
+    for _ in 0..plan_iters {
+        let _ = PlanePromoter::plan_frame(&output, &cands, &mut backend);
+    }
+    let plan_ns = t1.elapsed().as_nanos() as f64 / plan_iters as f64;
+    println!(
+        "[bench] kms_color_pq_to_sdr (640x480): {ms_per_frame:.2} ms/frame ({mpix_per_s:.1} Mpix/s) | plane_promote={plan_ns:.1} ns/frame"
+    );
+}
+
 fn main() {
     bench_shm_ring_vs_seqpacket(50_000);
     bench_compositor_frame_and_input(500);
+    bench_kms_color_and_plane_promotion();
 }
