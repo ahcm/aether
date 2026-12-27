@@ -13,7 +13,10 @@ use aether_kms::{
     KmsOutput, KmsPlane, MockKmsBackend, PlanePromoter, PlaneType, ScanoutCandidate, fourcc,
     modifier,
 };
-use aether_profiles::{CaptureInput, DeltaStreamDecoder, DeltaStreamEncoder, VideoEncoder};
+use aether_profiles::{
+    BoundaryBroker, CaptureInput, DeltaStreamDecoder, DeltaStreamEncoder, HopMetadata,
+    VideoEncoder, VirtioSceneFragment, VmBoundaryPolicy, VmId,
+};
 use aether_wire::{
     CapabilityScope, ColorMeta, ColorSpace, CompositorMsg, Handle, IdentityId, InputEvent,
     ProtectionFlags, Rect, SeqPacketStream, ShmRingConsumer, ShmRingProducer, Stratum, Transform2D,
@@ -321,9 +324,59 @@ fn bench_profile_a_delta_capture() {
     );
 }
 
+fn bench_profile_b_boundary_broker() {
+    let mut bb = BoundaryBroker::new();
+    let vm = VmId(1);
+    bb.register_vm(vm, VmBoundaryPolicy::default());
+    bb.bind_guest_surface(vm, 1).unwrap();
+
+    let frag = VirtioSceneFragment {
+        vm_id: vm,
+        guest_surface_id: 1,
+        resource_id: 7,
+        acquire_point: 1,
+        release_point: 2,
+        rect: Rect {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        },
+        color: ColorMeta::default(),
+        protection: ProtectionFlags::default(),
+        hop: HopMetadata {
+            hop_depth: 0,
+            max_hops: 3,
+            remaining_budget_ns: 16_000_000,
+            direct_passthrough_preferred: false,
+        },
+    };
+    let iters = 50_000usize;
+    let t0 = Instant::now();
+    for i in 0..iters {
+        let wire = frag.encode();
+        let dec = VirtioSceneFragment::decode(&wire).unwrap();
+        let _ = dec.hop.advance(1_000_000).unwrap();
+        let cap_id = aether_wire::CapabilityId((i + 1) as u64);
+        let _ = bb
+            .translate_guest_capability(
+                vm,
+                cap_id,
+                CapabilityScope::CaptureSurface {
+                    target_surface_id: 1,
+                },
+            )
+            .unwrap();
+        let _ = bb.revoke_guest_capability(vm, cap_id).unwrap();
+    }
+    let ns_per_op = t0.elapsed().as_nanos() as f64 / iters as f64;
+    println!("[bench] profile_b_virtio_boundary ({iters} iters): {ns_per_op:.1} ns/op");
+}
+
 fn main() {
     bench_shm_ring_vs_seqpacket(50_000);
     bench_compositor_frame_and_input(500);
     bench_kms_color_and_plane_promotion();
     bench_profile_a_delta_capture();
+    bench_profile_b_boundary_broker();
 }
