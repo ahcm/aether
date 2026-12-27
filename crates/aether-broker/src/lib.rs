@@ -185,7 +185,6 @@ impl PolicyBroker {
         }
         let now = self.now_ms();
         let window = self.policy.rate_limit_window_ms.max(1);
-        let cutoff = now.saturating_sub(window);
         let identity = self.conns[conn_idx].identity;
         let pid = self.conns[conn_idx].peer_cred.pid.max(0) as u32;
 
@@ -194,7 +193,7 @@ impl PolicyBroker {
             None => &mut self.conns[conn_idx].unauth_timestamps_ms,
         };
         while let Some(&ts) = queue.front() {
-            if ts <= cutoff {
+            if now.saturating_sub(ts) >= window {
                 queue.pop_front();
             } else {
                 break;
