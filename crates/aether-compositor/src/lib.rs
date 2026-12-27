@@ -38,6 +38,8 @@ pub struct CompositorConfig {
     pub clear_color: u32,
     pub indicator_rect: Rect,
     pub indicator_color: u32,
+    /// When true, renders a software pointer cursor over the display framebuffer.
+    pub cursor_visible: bool,
 }
 
 impl CompositorConfig {
@@ -58,6 +60,7 @@ impl CompositorConfig {
                 height: ind_h,
             },
             indicator_color: DEFAULT_INDICATOR_COLOR,
+            cursor_visible: false,
         }
     }
 }
@@ -970,6 +973,10 @@ impl HeadlessCompositor {
                 self.config.indicator_rect,
                 self.config.indicator_color,
             );
+        }
+
+        if self.config.cursor_visible {
+            draw_cursor(&mut self.framebuffer, out_w, out_h, self.pointer_x, self.pointer_y);
         }
 
         FrameStats {
@@ -2063,4 +2070,40 @@ fn blend_src_over(src: u32, dst: u32) -> u32 {
     let g = (((src >> 8) & 0xFF) * sa + ((dst >> 8) & 0xFF) * inv) / 255;
     let b = ((src & 0xFF) * sa + (dst & 0xFF) * inv) / 255;
     (0xFF << 24) | (r << 16) | (g << 8) | b
+}
+
+/// Draws a crisp 9x12 black-outlined white pointer cursor at `(px, py)`.
+fn draw_cursor(fb: &mut [u32], fb_w: u32, fb_h: u32, px: i32, py: i32) {
+    const SPRITE: [&[u8; 9]; 12] = [
+        b"X........",
+        b"XX.......",
+        b"XWX......",
+        b"XWWX.....",
+        b"XWWWX....",
+        b"XWWWWX...",
+        b"XWWWWWX..",
+        b"XWWWWWWX.",
+        b"XWWWXXXX.",
+        b"XWWX.....",
+        b"XWX......",
+        b"XX.......",
+    ];
+    for (dy, row) in SPRITE.iter().enumerate() {
+        let y = py + dy as i32;
+        if y < 0 || y >= fb_h as i32 {
+            continue;
+        }
+        let off = (y as usize) * (fb_w as usize);
+        for (dx, &ch) in row.iter().enumerate() {
+            let x = px + dx as i32;
+            if x < 0 || x >= fb_w as i32 {
+                continue;
+            }
+            match ch {
+                b'X' => fb[off + x as usize] = 0xFF00_0000,
+                b'W' => fb[off + x as usize] = 0xFFFF_FFFF,
+                _ => {}
+            }
+        }
+    }
 }

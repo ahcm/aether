@@ -13,80 +13,113 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use aether_compositor::{CompositorConfig, HeadlessCompositor};
+use aether_input::{EvdevHub, InputAction};
 use aether_kms::{DisplaySink, KmsScanoutSink};
 use aether_wire::{Epoll, install_termination_handler};
 
-fn parse_args() -> (PathBuf, PathBuf, Option<PathBuf>, u32, u32, u64) {
-    let mut comp_sock = PathBuf::from("/tmp/aether-compositor.sock");
-    let mut control_sock = PathBuf::from("/tmp/aether-control.sock");
-    let mut kms_device: Option<PathBuf> = None;
-    let mut width = 320u32;
-    let mut height = 240u32;
-    let mut tick_ms = 16u64;
+struct DaemonArgs {
+    comp_sock: PathBuf,
+    control_sock: PathBuf,
+    kms_device: Option<PathBuf>,
+    evdev_paths: Vec<PathBuf>,
+    evdev_auto: bool,
+    width: u32,
+    height: u32,
+    tick_ms: u64,
+}
+
+fn parse_args() -> DaemonArgs {
+    let mut cfg = DaemonArgs {
+        comp_sock: PathBuf::from("/tmp/aether-compositor.sock"),
+        control_sock: PathBuf::from("/tmp/aether-control.sock"),
+        kms_device: None,
+        evdev_paths: Vec::new(),
+        evdev_auto: false,
+        width: 320,
+        height: 240,
+        tick_ms: 16,
+    };
 
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--compositor-socket" => {
                 if let Some(v) = args.next() {
-                    comp_sock = PathBuf::from(v);
+                    cfg.comp_sock = PathBuf::from(v);
                 }
             }
             "--control-socket" => {
                 if let Some(v) = args.next() {
-                    control_sock = PathBuf::from(v);
+                    cfg.control_sock = PathBuf::from(v);
                 }
             }
             "--kms" => {
                 if let Some(v) = args.next() {
-                    kms_device = Some(PathBuf::from(v));
+                    cfg.kms_device = Some(PathBuf::from(v));
                 }
             }
+            "--evdev" => {
+                if let Some(v) = args.next() {
+                    cfg.evdev_paths.push(PathBuf::from(v));
+                }
+            }
+            "--evdev-auto" => cfg.evdev_auto = true,
             "--width" => {
                 if let Some(v) = args.next().and_then(|s| s.parse().ok()) {
-                    width = v;
+                    cfg.width = v;
                 }
             }
             "--height" => {
                 if let Some(v) = args.next().and_then(|s| s.parse().ok()) {
-                    height = v;
+                    cfg.height = v;
                 }
             }
             "--tick-ms" => {
                 if let Some(v) = args.next().and_then(|s| s.parse().ok()) {
-                    tick_ms = v;
+                    cfg.tick_ms = v;
                 }
             }
             _ => {}
         }
     }
-    (comp_sock, control_sock, kms_device, width, height, tick_ms)
+    cfg
 }
 
 fn main() -> std::io::Result<()> {
-    let (comp_sock, control_sock, kms_device, mut width, mut height, mut tick_ms) = parse_args();
+    let mut args = parse_args();
     let terminate = install_termination_handler();
 
-    let mut kms_sink: Option<KmsScanoutSink> = match kms_device {
+    let mut kms_sink: Option<KmsScanoutSink> = match args.kms_device {
         Some(ref path) => {
             let sink = KmsScanoutSink::open(path)?;
-            width = sink.width();
-            height = sink.height();
-            tick_ms = (1000 / sink.refresh_hz().max(1)).max(1) as u64;
+            args.width = sink.width();
+            args.height = sink.height();
+            args.tick_ms = (1000 / sink.refresh_hz().max(1)).max(1) as u64;
             Some(sink)
         }
         None => None,
     };
 
-    let cfg = CompositorConfig::headless(width, height);
-    let mut compositor = HeadlessCompositor::bind_daemons(cfg, &comp_sock, &control_sock)?;
+    let mut evdev = EvdevHub::new(args.width, args.height);
+    if args.evdev_auto {
+        let _ = evdev.add_all_readable();
+    }
+    for path in &args.evdev_paths {
+        let _ = evdev.add_device(path);
+    }
+
+    let mut cfg = CompositorConfig::headless(args.width, args.height);
+    cfg.cursor_visible = kms_sink.is_some() || !evdev.fds().is_empty();
+    let mut compositor =
+        HeadlessCompositor::bind_daemons(cfg, &args.comp_sock, &args.control_sock)?;
     let mut epoll = Epoll::create()?;
-    let frame_period = Duration::from_millis(tick_ms.max(1));
+    let frame_period = Duration::from_millis(args.tick_ms.max(1));
     let mut next_frame = Instant::now() + frame_period;
 
     while !terminate.load(Ordering::Acquire) {
         {
-            let watched = compositor.watched_fds();
+            let mut watched = compositor.watched_fds();
+            watched.extend(evdev.fds());
             epoll.sync_fds(&watched)?;
         }
         // Poll shorter timeout when clients have active zero-syscall shm rings.
@@ -99,6 +132,11 @@ fn main() -> std::io::Result<()> {
                 .clamp(1, 50) as i32
         };
         let _ = epoll.wait(wait_ms)?;
+        for action in evdev.poll_actions() {
+            if let InputAction::Compositor(ev) = action {
+                compositor.inject_hardware_input(ev);
+            }
+        }
         let _ = compositor.poll_once()?;
 
         let now = Instant::now();
@@ -111,7 +149,7 @@ fn main() -> std::io::Result<()> {
         }
     }
 
-    let _ = fs::remove_file(&comp_sock);
-    let _ = fs::remove_file(&control_sock);
+    let _ = fs::remove_file(&args.comp_sock);
+    let _ = fs::remove_file(&args.control_sock);
     Ok(())
 }
