@@ -13,6 +13,7 @@ use aether_kms::{
     KmsOutput, KmsPlane, MockKmsBackend, PlanePromoter, PlaneType, ScanoutCandidate, fourcc,
     modifier,
 };
+use aether_profiles::{CaptureInput, DeltaStreamDecoder, DeltaStreamEncoder, VideoEncoder};
 use aether_wire::{
     CapabilityScope, ColorMeta, ColorSpace, CompositorMsg, Handle, IdentityId, InputEvent,
     ProtectionFlags, Rect, SeqPacketStream, ShmRingConsumer, ShmRingProducer, Stratum, Transform2D,
@@ -261,8 +262,68 @@ fn bench_kms_color_and_plane_promotion() {
     );
 }
 
+fn bench_profile_a_delta_capture() {
+    let (w, h) = (640u32, 480u32);
+    let mut enc = DeltaStreamEncoder::new(w, h);
+    let mut dec = DeltaStreamDecoder::new(w, h);
+    let mut frame = vec![0xFF18_2028u32; (w * h) as usize];
+    let key = enc
+        .encode_frame(&CaptureInput {
+            frame_seq: 1,
+            pts_ns: 0,
+            width: w,
+            height: h,
+            pixels: &frame,
+            damage: &[],
+            redacted: false,
+            force_keyframe: true,
+        })
+        .unwrap();
+    dec.decode_packet(&key).unwrap();
+
+    let dmg = [Rect {
+        x: 64,
+        y: 64,
+        width: 128,
+        height: 64,
+    }];
+    let iters = 1_000usize;
+    let mut total_bytes = 0usize;
+    let t0 = Instant::now();
+    for i in 0..iters {
+        let color = 0xFF00_0000 | ((i as u32) << 8) | 0x55;
+        for y in 64..128 {
+            for x in 64..192 {
+                frame[y * w as usize + x] = color;
+            }
+        }
+        let pkt = enc
+            .encode_frame(&CaptureInput {
+                frame_seq: (i + 2) as u64,
+                pts_ns: ((i + 2) as u64) * 16_666_666,
+                width: w,
+                height: h,
+                pixels: &frame,
+                damage: &dmg,
+                redacted: false,
+                force_keyframe: false,
+            })
+            .unwrap();
+        total_bytes += pkt.payload.len();
+        dec.decode_packet(&pkt).unwrap();
+    }
+    let us_per_frame = t0.elapsed().as_micros() as f64 / iters as f64;
+    let avg_bytes = total_bytes as f64 / iters as f64;
+    let raw_bytes = (w * h * 4) as f64;
+    println!(
+        "[bench] profile_a_delta_640x480 ({iters} frames): {us_per_frame:.1} us/frame | avg_payload={avg_bytes:.0} B (ratio {:.0}x)",
+        raw_bytes / avg_bytes.max(1.0)
+    );
+}
+
 fn main() {
     bench_shm_ring_vs_seqpacket(50_000);
     bench_compositor_frame_and_input(500);
     bench_kms_color_and_plane_promotion();
+    bench_profile_a_delta_capture();
 }
