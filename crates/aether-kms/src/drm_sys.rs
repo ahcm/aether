@@ -14,6 +14,9 @@ use std::path::Path;
 
 const O_RDWR: i32 = 2;
 const O_CLOEXEC: i32 = 0o2000000;
+const PROT_READ: i32 = 0x1;
+const PROT_WRITE: i32 = 0x2;
+const MAP_SHARED: i32 = 0x01;
 
 const DRM_IOCTL_BASE: u32 = b'd' as u32;
 const IOC_WRITE: u32 = 1;
@@ -23,9 +26,19 @@ const fn ioc(dir: u32, ty: u32, nr: u32, size: usize) -> u64 {
     ((dir as u64) << 30) | ((size as u64) << 16) | ((ty as u64) << 8) | (nr as u64)
 }
 
+const fn drm_iow<T>(nr: u32) -> u64 {
+    ioc(IOC_WRITE, DRM_IOCTL_BASE, nr, size_of::<T>())
+}
+
 const fn drm_iowr<T>(nr: u32) -> u64 {
     ioc(IOC_READ | IOC_WRITE, DRM_IOCTL_BASE, nr, size_of::<T>())
 }
+
+pub const DRM_CLIENT_CAP_UNIVERSAL_PLANES: u64 = 2;
+pub const DRM_CLIENT_CAP_ATOMIC: u64 = 3;
+pub const DRM_MODE_CONNECTED: u32 = 1;
+pub const DRM_MODE_TYPE_PREFERRED: u32 = 1 << 3;
+pub const DRM_MODE_PAGE_FLIP_EVENT: u32 = 0x01;
 
 pub const DRM_MODE_ATOMIC_TEST_ONLY: u32 = 0x0100;
 pub const DRM_MODE_ATOMIC_NONBLOCK: u32 = 0x0200;
@@ -116,6 +129,179 @@ pub struct DrmModeRevokeLease {
     pub lessee_id: u32,
 }
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DrmSetClientCap {
+    pub capability: u64,
+    pub value: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct DrmModeModeInfo {
+    pub clock: u32,
+    pub hdisplay: u16,
+    pub hsync_start: u16,
+    pub hsync_end: u16,
+    pub htotal: u16,
+    pub hskew: u16,
+    pub vdisplay: u16,
+    pub vsync_start: u16,
+    pub vsync_end: u16,
+    pub vtotal: u16,
+    pub vscan: u16,
+    pub vrefresh: u32,
+    pub flags: u32,
+    pub ty: u32,
+    pub name: [u8; 32],
+}
+
+impl Default for DrmModeModeInfo {
+    fn default() -> Self {
+        Self {
+            clock: 0,
+            hdisplay: 0,
+            hsync_start: 0,
+            hsync_end: 0,
+            htotal: 0,
+            hskew: 0,
+            vdisplay: 0,
+            vsync_start: 0,
+            vsync_end: 0,
+            vtotal: 0,
+            vscan: 0,
+            vrefresh: 0,
+            flags: 0,
+            ty: 0,
+            name: [0u8; 32],
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DrmModeCardRes {
+    pub fb_id_ptr: u64,
+    pub crtc_id_ptr: u64,
+    pub connector_id_ptr: u64,
+    pub encoder_id_ptr: u64,
+    pub count_fbs: u32,
+    pub count_crtcs: u32,
+    pub count_connectors: u32,
+    pub count_encoders: u32,
+    pub min_width: u32,
+    pub max_width: u32,
+    pub min_height: u32,
+    pub max_height: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DrmModeCrtc {
+    pub set_connectors_ptr: u64,
+    pub count_connectors: u32,
+    pub crtc_id: u32,
+    pub fb_id: u32,
+    pub x: u32,
+    pub y: u32,
+    pub gamma_size: u32,
+    pub mode_valid: u32,
+    pub mode: DrmModeModeInfo,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DrmModeGetEncoder {
+    pub encoder_id: u32,
+    pub encoder_type: u32,
+    pub crtc_id: u32,
+    pub possible_crtcs: u32,
+    pub possible_clones: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DrmModeGetConnector {
+    pub encoders_ptr: u64,
+    pub modes_ptr: u64,
+    pub props_ptr: u64,
+    pub prop_values_ptr: u64,
+    pub count_modes: u32,
+    pub count_props: u32,
+    pub count_encoders: u32,
+    pub encoder_id: u32,
+    pub connector_id: u32,
+    pub connector_type: u32,
+    pub connector_type_id: u32,
+    pub connection: u32,
+    pub mm_width: u32,
+    pub mm_height: u32,
+    pub subpixel: u32,
+    pub pad: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DrmModeFbCmd2 {
+    pub fb_id: u32,
+    pub width: u32,
+    pub height: u32,
+    pub pixel_format: u32,
+    pub flags: u32,
+    pub handles: [u32; 4],
+    pub pitches: [u32; 4],
+    pub offsets: [u32; 4],
+    pub modifier: [u64; 4],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DrmModeCreateDumb {
+    pub height: u32,
+    pub width: u32,
+    pub bpp: u32,
+    pub flags: u32,
+    pub handle: u32,
+    pub pitch: u32,
+    pub size: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DrmModeMapDumb {
+    pub handle: u32,
+    pub pad: u32,
+    pub offset: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DrmModeDestroyDumb {
+    pub handle: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DrmModeCrtcPageFlip {
+    pub crtc_id: u32,
+    pub fb_id: u32,
+    pub flags: u32,
+    pub reserved: u32,
+    pub user_data: u64,
+}
+
+pub const DRM_IOCTL_SET_CLIENT_CAP: u64 = drm_iow::<DrmSetClientCap>(0x0D);
+pub const DRM_IOCTL_MODE_GETRESOURCES: u64 = drm_iowr::<DrmModeCardRes>(0xA0);
+pub const DRM_IOCTL_MODE_GETCRTC: u64 = drm_iowr::<DrmModeCrtc>(0xA1);
+pub const DRM_IOCTL_MODE_SETCRTC: u64 = drm_iowr::<DrmModeCrtc>(0xA2);
+pub const DRM_IOCTL_MODE_GETENCODER: u64 = drm_iowr::<DrmModeGetEncoder>(0xA6);
+pub const DRM_IOCTL_MODE_GETCONNECTOR: u64 = drm_iowr::<DrmModeGetConnector>(0xA7);
+pub const DRM_IOCTL_MODE_RMFB: u64 = drm_iowr::<u32>(0xAF);
+pub const DRM_IOCTL_MODE_PAGE_FLIP: u64 = drm_iowr::<DrmModeCrtcPageFlip>(0xB0);
+pub const DRM_IOCTL_MODE_CREATE_DUMB: u64 = drm_iowr::<DrmModeCreateDumb>(0xB2);
+pub const DRM_IOCTL_MODE_MAP_DUMB: u64 = drm_iowr::<DrmModeMapDumb>(0xB3);
+pub const DRM_IOCTL_MODE_DESTROY_DUMB: u64 = drm_iowr::<DrmModeDestroyDumb>(0xB4);
+pub const DRM_IOCTL_MODE_ADDFB2: u64 = drm_iowr::<DrmModeFbCmd2>(0xB8);
 pub const DRM_IOCTL_MODE_ATOMIC: u64 = drm_iowr::<DrmModeAtomic>(0xBC);
 pub const DRM_IOCTL_SYNCOBJ_CREATE: u64 = drm_iowr::<DrmSyncobjCreate>(0xBF);
 pub const DRM_IOCTL_SYNCOBJ_DESTROY: u64 = drm_iowr::<DrmSyncobjDestroy>(0xC0);
@@ -130,6 +316,35 @@ pub const DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL: u64 = drm_iowr::<DrmSyncobjTimeline
 unsafe extern "C" {
     fn open(path: *const i8, oflag: i32, ...) -> i32;
     fn ioctl(fd: i32, request: u64, ...) -> i32;
+    fn mmap(
+        addr: *mut std::ffi::c_void,
+        length: usize,
+        prot: i32,
+        flags: i32,
+        fd: i32,
+        offset: i64,
+    ) -> *mut std::ffi::c_void;
+    fn munmap(addr: *mut std::ffi::c_void, length: usize) -> i32;
+}
+
+/// Owned read/write mapping of a KMS dumb scanout buffer.
+pub struct DumbBufferMap {
+    ptr: *mut u8,
+    len: usize,
+}
+
+impl DumbBufferMap {
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
+    }
+}
+
+impl Drop for DumbBufferMap {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = munmap(self.ptr.cast::<std::ffi::c_void>(), self.len);
+        }
+    }
 }
 
 /// Owned handle to a Linux DRM device node (`/dev/dri/card*` or `/dev/dri/renderD*`).
@@ -308,6 +523,174 @@ impl DrmNode {
     pub fn mode_revoke_lease(&self, lessee_id: u32) -> io::Result<()> {
         let mut arg = DrmModeRevokeLease { lessee_id };
         self.do_ioctl(DRM_IOCTL_MODE_REVOKE_LEASE, &mut arg)
+    }
+
+    pub fn set_client_cap(&self, capability: u64, value: u64) -> io::Result<()> {
+        let mut arg = DrmSetClientCap { capability, value };
+        self.do_ioctl(DRM_IOCTL_SET_CLIENT_CAP, &mut arg)
+    }
+
+    pub fn get_resources(&self) -> io::Result<(Vec<u32>, Vec<u32>, Vec<u32>)> {
+        let mut res = DrmModeCardRes::default();
+        self.do_ioctl(DRM_IOCTL_MODE_GETRESOURCES, &mut res)?;
+        let mut crtcs = vec![0u32; res.count_crtcs as usize];
+        let mut conns = vec![0u32; res.count_connectors as usize];
+        let mut encs = vec![0u32; res.count_encoders as usize];
+        let mut fbs = vec![0u32; res.count_fbs as usize];
+        res.crtc_id_ptr = crtcs.as_mut_ptr() as u64;
+        res.connector_id_ptr = conns.as_mut_ptr() as u64;
+        res.encoder_id_ptr = encs.as_mut_ptr() as u64;
+        res.fb_id_ptr = fbs.as_mut_ptr() as u64;
+        self.do_ioctl(DRM_IOCTL_MODE_GETRESOURCES, &mut res)?;
+        crtcs.truncate(res.count_crtcs as usize);
+        conns.truncate(res.count_connectors as usize);
+        encs.truncate(res.count_encoders as usize);
+        Ok((crtcs, conns, encs))
+    }
+
+    pub fn get_connector(
+        &self,
+        connector_id: u32,
+    ) -> io::Result<(DrmModeGetConnector, Vec<DrmModeModeInfo>, Vec<u32>)> {
+        let mut conn = DrmModeGetConnector {
+            connector_id,
+            ..Default::default()
+        };
+        self.do_ioctl(DRM_IOCTL_MODE_GETCONNECTOR, &mut conn)?;
+        let mut modes = vec![DrmModeModeInfo::default(); conn.count_modes as usize];
+        let mut encoders = vec![0u32; conn.count_encoders as usize];
+        let mut props = vec![0u32; conn.count_props as usize];
+        let mut prop_vals = vec![0u64; conn.count_props as usize];
+        conn.modes_ptr = modes.as_mut_ptr() as u64;
+        conn.encoders_ptr = encoders.as_mut_ptr() as u64;
+        conn.props_ptr = props.as_mut_ptr() as u64;
+        conn.prop_values_ptr = prop_vals.as_mut_ptr() as u64;
+        self.do_ioctl(DRM_IOCTL_MODE_GETCONNECTOR, &mut conn)?;
+        modes.truncate(conn.count_modes as usize);
+        encoders.truncate(conn.count_encoders as usize);
+        Ok((conn, modes, encoders))
+    }
+
+    pub fn get_encoder(&self, encoder_id: u32) -> io::Result<DrmModeGetEncoder> {
+        let mut enc = DrmModeGetEncoder {
+            encoder_id,
+            ..Default::default()
+        };
+        self.do_ioctl(DRM_IOCTL_MODE_GETENCODER, &mut enc)?;
+        Ok(enc)
+    }
+
+    pub fn get_crtc(&self, crtc_id: u32) -> io::Result<DrmModeCrtc> {
+        let mut crtc = DrmModeCrtc {
+            crtc_id,
+            ..Default::default()
+        };
+        self.do_ioctl(DRM_IOCTL_MODE_GETCRTC, &mut crtc)?;
+        Ok(crtc)
+    }
+
+    pub fn set_crtc(
+        &self,
+        crtc_id: u32,
+        fb_id: u32,
+        connectors: &[u32],
+        mode: Option<DrmModeModeInfo>,
+    ) -> io::Result<()> {
+        let mut crtc = DrmModeCrtc {
+            set_connectors_ptr: connectors.as_ptr() as u64,
+            count_connectors: connectors.len() as u32,
+            crtc_id,
+            fb_id,
+            x: 0,
+            y: 0,
+            gamma_size: 0,
+            mode_valid: u32::from(mode.is_some()),
+            mode: mode.unwrap_or_default(),
+        };
+        self.do_ioctl(DRM_IOCTL_MODE_SETCRTC, &mut crtc)
+    }
+
+    pub fn page_flip(&self, crtc_id: u32, fb_id: u32, flags: u32) -> io::Result<()> {
+        let mut flip = DrmModeCrtcPageFlip {
+            crtc_id,
+            fb_id,
+            flags,
+            reserved: 0,
+            user_data: 0,
+        };
+        self.do_ioctl(DRM_IOCTL_MODE_PAGE_FLIP, &mut flip)
+    }
+
+    pub fn create_dumb(&self, width: u32, height: u32, bpp: u32) -> io::Result<DrmModeCreateDumb> {
+        let mut arg = DrmModeCreateDumb {
+            height,
+            width,
+            bpp,
+            flags: 0,
+            handle: 0,
+            pitch: 0,
+            size: 0,
+        };
+        self.do_ioctl(DRM_IOCTL_MODE_CREATE_DUMB, &mut arg)?;
+        Ok(arg)
+    }
+
+    pub fn map_dumb(&self, handle: u32, size: usize) -> io::Result<DumbBufferMap> {
+        let mut arg = DrmModeMapDumb {
+            handle,
+            pad: 0,
+            offset: 0,
+        };
+        self.do_ioctl(DRM_IOCTL_MODE_MAP_DUMB, &mut arg)?;
+        let ptr = unsafe {
+            mmap(
+                std::ptr::null_mut(),
+                size,
+                PROT_READ | PROT_WRITE,
+                MAP_SHARED,
+                self.fd.as_raw_fd(),
+                arg.offset as i64,
+            )
+        };
+        if ptr as usize == usize::MAX {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(DumbBufferMap {
+            ptr: ptr.cast::<u8>(),
+            len: size,
+        })
+    }
+
+    pub fn destroy_dumb(&self, handle: u32) -> io::Result<()> {
+        let mut arg = DrmModeDestroyDumb { handle };
+        self.do_ioctl(DRM_IOCTL_MODE_DESTROY_DUMB, &mut arg)
+    }
+
+    pub fn add_fb2(
+        &self,
+        width: u32,
+        height: u32,
+        pixel_format: u32,
+        handle: u32,
+        pitch: u32,
+    ) -> io::Result<u32> {
+        let mut cmd = DrmModeFbCmd2 {
+            fb_id: 0,
+            width,
+            height,
+            pixel_format,
+            flags: 0,
+            handles: [handle, 0, 0, 0],
+            pitches: [pitch, 0, 0, 0],
+            offsets: [0; 4],
+            modifier: [0; 4],
+        };
+        self.do_ioctl(DRM_IOCTL_MODE_ADDFB2, &mut cmd)?;
+        Ok(cmd.fb_id)
+    }
+
+    pub fn rm_fb(&self, mut fb_id: u32) -> io::Result<()> {
+        self.do_ioctl(DRM_IOCTL_MODE_RMFB, &mut fb_id)
     }
 }
 

@@ -2,6 +2,7 @@ pub mod atomic;
 pub mod color;
 pub mod dmabuf;
 pub mod drm_sys;
+pub mod scanout;
 pub mod sync;
 
 pub use atomic::{
@@ -14,4 +15,5 @@ pub use dmabuf::{
     FormatModifierPair, fourcc, modifier, validate_dmabuf_import,
 };
 pub use drm_sys::DrmNode;
+pub use scanout::{DisplaySink, KmsScanoutSink, MockScanoutSink};
 pub use sync::{DrmSyncobjTimeline, EventFdTimeline, TimelineSync};
