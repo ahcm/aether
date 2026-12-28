@@ -45,6 +45,7 @@ fn main() -> std::io::Result<()> {
     let mut kms_dev: Option<String> = None;
     let mut evdev_auto = false;
     let mut use_gpu = false;
+    let mut no_direct_scanout = false;
     let mut evdev_devs: Vec<String> = Vec::new();
     let mut exec_cmds: Vec<String> = Vec::new();
     let mut width = "1280".to_owned();
@@ -65,6 +66,7 @@ fn main() -> std::io::Result<()> {
             "--kms" => kms_dev = args.next(),
             "--evdev-auto" => evdev_auto = true,
             "--gpu" => use_gpu = true,
+            "--no-direct-scanout" => no_direct_scanout = true,
             "--evdev" => {
                 if let Some(v) = args.next() {
                     evdev_devs.push(v);
@@ -142,6 +144,9 @@ fn main() -> std::io::Result<()> {
     }
     if use_gpu {
         comp_cmd.arg("--gpu");
+    }
+    if no_direct_scanout {
+        comp_cmd.arg("--no-direct-scanout");
     }
     for dev in &evdev_devs {
         comp_cmd.args(["--evdev", dev]);

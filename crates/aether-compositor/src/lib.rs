@@ -151,6 +151,8 @@ struct LatchedSurface {
     pixels_valid: bool,
     /// Retained buffer fd for zero-copy KMS direct scanout or deferred fallback readback.
     scanout_buffer: Option<ShmMemfd>,
+    /// Deferred release fence held until KMS finishes scanning out this DMA-BUF.
+    pending_release_fence: Option<SyncFence>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -215,6 +217,8 @@ pub struct HeadlessCompositor {
     dmabuf_importer: Option<VulkanDevice>,
     dmabuf_importer_probed: bool,
     direct_scanout_sid: Option<u64>,
+    active_scanout_release: Option<SyncFence>,
+    retiring_scanout_release: Option<SyncFence>,
     framebuffer_composited: bool,
     dirty: bool,
     rx_buf: Vec<u8>,
@@ -270,6 +274,8 @@ impl HeadlessCompositor {
             dmabuf_importer: None,
             dmabuf_importer_probed: false,
             direct_scanout_sid: None,
+            active_scanout_release: None,
+            retiring_scanout_release: None,
             framebuffer_composited: false,
             dirty: true,
             rx_buf: vec![0u8; MAX_PAYLOAD_BYTES + FRAME_HEADER_LEN],
@@ -293,6 +299,36 @@ impl HeadlessCompositor {
             offset: l.buffer_format.offset,
             modifier: l.buffer_format.modifier,
         })
+    }
+
+    /// Confirms the result of `KmsScanoutSink::present_dmabuf` so `release_fence` is signaled
+    /// only after the buffer is retired from CRTC scanout (preventing client writes to active VRAM).
+    pub fn confirm_direct_scanout_flip(&mut self, flipped: bool) {
+        let next_fence = self
+            .direct_scanout_sid
+            .and_then(|sid| self.surfaces.get_mut(&sid))
+            .and_then(|s| s.committed.as_mut())
+            .and_then(|l| l.pending_release_fence.take());
+        if flipped {
+            if let Some(old) = self.retiring_scanout_release.take() {
+                let _ = old.signal();
+            }
+            self.retiring_scanout_release = self.active_scanout_release.take();
+            self.active_scanout_release = next_fence;
+        } else if let Some(unused) = next_fence {
+            // EBUSY: KMS kept the previous buffer scanning out; release the skipped commit immediately.
+            let _ = unused.signal();
+        }
+    }
+
+    /// Releases any held direct-scanout fences after flipping back to a composited dumb FB or VT switch.
+    pub fn release_scanout_fences(&mut self) {
+        if let Some(old) = self.retiring_scanout_release.take() {
+            let _ = old.signal();
+        }
+        if let Some(act) = self.active_scanout_release.take() {
+            let _ = act.signal();
+        }
     }
 
     /// Marks the active direct-scanout surface as incompatible with KMS PRIME scanout and
@@ -333,6 +369,9 @@ impl HeadlessCompositor {
                                 );
                                 l.pixels_valid = true;
                             }
+                        }
+                        if let Some(rel) = l.pending_release_fence.take() {
+                            let _ = rel.signal();
                         }
                     }
                 }
@@ -1153,6 +1192,9 @@ impl HeadlessCompositor {
                                 &mut self.dmabuf_importer_probed,
                             );
                             l.pixels_valid = true;
+                        }
+                        if let Some(rel) = l.pending_release_fence.take() {
+                            let _ = rel.signal();
                         }
                     }
                 }
@@ -2776,6 +2818,9 @@ fn latch_surface_pending(
             let prev = surface.committed.take();
             let (mut pixels, prev_same_dims, prev_opaque, prev_valid) = match prev {
                 Some(p) => {
+                    if let Some(rel) = p.pending_release_fence {
+                        let _ = rel.signal();
+                    }
                     let same = p.width == commit.width && p.height == commit.height;
                     (p.pixels, same, p.opaque, p.pixels_valid)
                 }
@@ -2830,6 +2875,15 @@ fn latch_surface_pending(
                 (false, true)
             };
 
+            let pending_release_fence = if skip_cpu {
+                commit.release_fence
+            } else {
+                if let Some(ref rel) = commit.release_fence {
+                    let _ = rel.signal();
+                }
+                None
+            };
+
             surface.committed = Some(LatchedSurface {
                 commit_seq: commit.commit_seq,
                 width: commit.width,
@@ -2847,10 +2901,8 @@ fn latch_surface_pending(
                 pixels,
                 pixels_valid,
                 scanout_buffer: commit.buffer,
+                pending_release_fence,
             });
-            if let Some(ref rel) = commit.release_fence {
-                let _ = rel.signal();
-            }
             surface.feedback.push_back(FeedbackEntry {
                 frame_seq,
                 timestamp_ns,

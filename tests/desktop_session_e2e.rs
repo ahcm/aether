@@ -1725,6 +1725,7 @@ fn direct_scanout_candidate_and_fallback_composite() {
         .unwrap();
 
         let game_shm = solid_shm_buffer(64, 64, 0xFF33_CC66).unwrap();
+        let rel_fence = SyncFence::create().unwrap();
         cc.commit_surface(CommitParams {
             surface_handle: game_h,
             width: 64,
@@ -1745,7 +1746,7 @@ fn direct_scanout_candidate_and_fallback_composite() {
             semantics: Vec::new(),
             buffer: Some(&game_shm),
             acquire_fence: None,
-            release_fence: None,
+            release_fence: Some(&rel_fence),
         })
         .unwrap();
 
@@ -1775,7 +1776,7 @@ fn direct_scanout_candidate_and_fallback_composite() {
         })
         .unwrap();
 
-        (bc, cc, bar_h, bar_shm)
+        (bc, cc, bar_h, bar_shm, rel_fence)
     });
 
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -1785,7 +1786,7 @@ fn direct_scanout_candidate_and_fallback_composite() {
         thread::sleep(Duration::from_millis(2));
     }
     assert!(th.is_finished(), "client setup thread timed out");
-    let (_bc, _cc, _bar_h, _bar_shm) = th.join().unwrap();
+    let (_bc, _cc, _bar_h, _bar_shm, rel_fence) = th.join().unwrap();
     let _ = broker.poll_once();
     let _ = comp.poll_once();
     comp.step_frame();
@@ -1795,10 +1796,13 @@ fn direct_scanout_candidate_and_fallback_composite() {
         .expect("fullscreen 1:1 surface with off-screen bar must be eligible for direct KMS scanout");
     assert_eq!((cand.width, cand.height), (64, 64));
     assert_eq!(cand.stride, 64 * 4);
+    // Direct scanout must NOT prematurely release the client buffer before CRTC retirement.
+    assert!(!rel_fence.is_signaled().unwrap());
 
-    // Fallback composition must materialize exact surface pixels into framebuffer.
+    // Fallback composition must materialize exact surface pixels and release the fence.
     comp.fallback_composite_framebuffer();
     assert!(comp.direct_scanout_candidate().is_none());
+    assert!(rel_fence.is_signaled().unwrap());
     assert_eq!(comp.pixel(32, 32), 0xFF33_CC66);
 }
 

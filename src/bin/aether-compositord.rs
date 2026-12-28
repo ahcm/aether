@@ -24,6 +24,7 @@ struct DaemonArgs {
     evdev_paths: Vec<PathBuf>,
     evdev_auto: bool,
     use_gpu: bool,
+    no_direct_scanout: bool,
     width: u32,
     height: u32,
     tick_ms: u64,
@@ -37,6 +38,7 @@ fn parse_args() -> DaemonArgs {
         evdev_paths: Vec::new(),
         evdev_auto: false,
         use_gpu: false,
+        no_direct_scanout: false,
         width: 320,
         height: 240,
         tick_ms: 16,
@@ -67,6 +69,7 @@ fn parse_args() -> DaemonArgs {
             }
             "--evdev-auto" => cfg.evdev_auto = true,
             "--gpu" => cfg.use_gpu = true,
+            "--no-direct-scanout" => cfg.no_direct_scanout = true,
             "--width" => {
                 if let Some(v) = args.next().and_then(|s| s.parse().ok()) {
                     cfg.width = v;
@@ -133,7 +136,8 @@ fn main() -> std::io::Result<()> {
     let mut cfg = CompositorConfig::headless(args.width, args.height);
     cfg.cursor_visible = kms_sink.is_some() || !evdev.fds().is_empty();
     cfg.use_gpu_renderer = args.use_gpu;
-    cfg.kms_direct_scanout = kms_sink.is_some();
+    cfg.kms_direct_scanout = kms_sink.is_some() && !args.no_direct_scanout;
+    let mut direct_scanout_active = false;
     let mut compositor =
         HeadlessCompositor::bind_daemons(cfg, &args.comp_sock, &args.control_sock)?;
     let mut epoll = Epoll::create()?;
@@ -231,6 +235,7 @@ fn main() -> std::io::Result<()> {
                     if let Some(ref mut sink) = kms_sink {
                         let _ = evdev.set_grab(false);
                         sink.suspend_for_vt_switch();
+                        compositor.release_scanout_fences();
                     }
                     match aether_wire::switch_vt(vt) {
                         Ok(()) => {
@@ -271,24 +276,43 @@ fn main() -> std::io::Result<()> {
                 if let Some(ref mut sink) = kms_sink {
                     let mut scanned_out = false;
                     if let Some(cand) = compositor.direct_scanout_candidate() {
-                        if sink
-                            .present_dmabuf(
-                                cand.fd,
-                                cand.width,
-                                cand.height,
-                                cand.fourcc,
-                                cand.stride,
-                                cand.offset,
-                                cand.modifier,
-                            )
-                            .is_ok()
-                        {
-                            scanned_out = true;
+                        let (cw, ch, cfmt, cmod) =
+                            (cand.width, cand.height, cand.fourcc, cand.modifier);
+                        let res = sink.present_dmabuf(
+                            cand.fd,
+                            cw,
+                            ch,
+                            cfmt,
+                            cand.stride,
+                            cand.offset,
+                            cmod,
+                        );
+                        match res {
+                            Ok(flipped) => {
+                                compositor.confirm_direct_scanout_flip(flipped);
+                                if !direct_scanout_active {
+                                    direct_scanout_active = true;
+                                    eprintln!(
+                                        "aether-compositord: direct-scanout active {cw}x{ch} fmt=0x{cfmt:x} mod=0x{cmod:x}"
+                                    );
+                                }
+                                scanned_out = true;
+                            }
+                            Err(e) => {
+                                eprintln!(
+                                    "aether-compositord: direct-scanout fallback ({e}) mod=0x{cmod:x}"
+                                );
+                            }
                         }
                     }
                     if !scanned_out {
+                        if direct_scanout_active {
+                            direct_scanout_active = false;
+                            eprintln!("aether-compositord: direct-scanout inactive");
+                        }
                         compositor.fallback_composite_framebuffer();
                         let _ = sink.present_argb8888(compositor.framebuffer());
+                        compositor.release_scanout_fences();
                     }
                 }
             }

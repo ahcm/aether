@@ -137,6 +137,8 @@ impl KmsScanoutSink {
 
     /// Zero-copy direct KMS scanout of an imported GPU DMA-BUF onto the active CRTC.
     ///
+    /// Returns `Ok(true)` when KMS accepted a new flip/modeset to this buffer, `Ok(false)` on
+    /// `EBUSY` (previous buffer still scanning out), or `Err` when direct scanout is unsupported.
     /// Keeps the previously scanning FB alive across one flip before releasing its DRM FB/GEM handle.
     #[allow(clippy::too_many_arguments)]
     pub fn present_dmabuf(
@@ -148,7 +150,7 @@ impl KmsScanoutSink {
         stride: u32,
         offset: u32,
         modifier: u64,
-    ) -> io::Result<()> {
+    ) -> io::Result<bool> {
         if width != self.width() || height != self.height() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -191,7 +193,7 @@ impl KmsScanoutSink {
                 Ok(()) => {
                     self.modeset_done = true;
                     self.rotate_dmabuf_fb(Some(imported));
-                    Ok(())
+                    Ok(true)
                 }
                 Err(e) => {
                     self.destroy_imported_fb(imported);
@@ -202,12 +204,12 @@ impl KmsScanoutSink {
             match self.node.page_flip(self.crtc_id, fb_id, 0) {
                 Ok(()) => {
                     self.rotate_dmabuf_fb(Some(imported));
-                    Ok(())
+                    Ok(true)
                 }
                 // EBUSY (16): previous flip pending vblank; drop new FB cleanly without stalling.
                 Err(e) if e.raw_os_error() == Some(16) => {
                     self.destroy_imported_fb(imported);
-                    Ok(())
+                    Ok(false)
                 }
                 Err(_) => match self.node.set_crtc(
                     self.crtc_id,
@@ -217,7 +219,7 @@ impl KmsScanoutSink {
                 ) {
                     Ok(()) => {
                         self.rotate_dmabuf_fb(Some(imported));
-                        Ok(())
+                        Ok(true)
                     }
                     Err(e) => {
                         self.destroy_imported_fb(imported);

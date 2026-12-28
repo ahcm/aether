@@ -289,8 +289,10 @@ struct WlSurfaceState {
     pending_buffer_changed: bool,
     pending_damage: Option<Rect>,
     pending_frame_cb: Option<u32>,
-    /// In-flight commits awaiting compositor latch: `(buf_id, optional frame_cb_id, release_fence)`.
-    inflight_releases: Vec<(u32, Option<u32>, SyncFence)>,
+    /// In-flight buffer releases awaiting compositor release_fence (held across KMS direct scanout).
+    inflight_releases: Vec<(u32, SyncFence)>,
+    /// In-flight `wl_surface::frame` callbacks paced to compositor presentation feedback (latch).
+    inflight_frame_cbs: Vec<u32>,
 }
 
 struct WaylandClientSession {
@@ -787,14 +789,10 @@ impl WaylandClientSession {
 
     fn poll_aether_feedback_and_input(&mut self) {
         let mut to_release = Vec::new();
-        let mut ready_frame_cbs = Vec::new();
         for surf in self.surfaces.values_mut() {
-            surf.inflight_releases.retain(|(buf_id, frame_cb, fence)| {
+            surf.inflight_releases.retain(|(buf_id, fence)| {
                 if fence.is_signaled().unwrap_or(false) {
                     to_release.push(*buf_id);
-                    if let Some(cb_id) = *frame_cb {
-                        ready_frame_cbs.push(cb_id);
-                    }
                     false
                 } else {
                     true
@@ -804,6 +802,32 @@ impl WaylandClientSession {
         for buf_id in to_release {
             if self.objects.contains_key(&buf_id) {
                 self.send_event(buf_id, 0, &[]); // wl_buffer::release
+            }
+        }
+
+        // Fire wl_surface::frame callbacks on compositor latch (presentation feedback) so
+        // swapchain clients keep rendering smoothly even while direct KMS scanout holds release_fence.
+        let cb_surfaces: Vec<(u32, Handle)> = self
+            .surfaces
+            .iter()
+            .filter_map(|(&wl_sid, s)| {
+                if s.inflight_frame_cbs.is_empty() {
+                    None
+                } else {
+                    s.aether_handle.map(|h| (wl_sid, h))
+                }
+            })
+            .collect();
+        let mut ready_frame_cbs = Vec::new();
+        for (wl_sid, handle) in cb_surfaces {
+            let mut latched = false;
+            while let Ok(Some(_)) = self.aether_cc.poll_feedback(handle) {
+                latched = true;
+            }
+            if latched {
+                if let Some(s) = self.surfaces.get_mut(&wl_sid) {
+                    ready_frame_cbs.extend(s.inflight_frame_cbs.drain(..));
+                }
             }
         }
         if !ready_frame_cbs.is_empty() {
@@ -1197,6 +1221,7 @@ impl WaylandClientSession {
                             pending_damage: None,
                             pending_frame_cb: None,
                             inflight_releases: Vec::new(),
+                            inflight_frame_cbs: Vec::new(),
                         },
                     );
                 }
@@ -2293,9 +2318,12 @@ impl WaylandClientSession {
 
         let parent_wl = if let Some(s) = self.surfaces.get_mut(&wl_sid) {
             s.mapped = true;
-            // Pace wl_surface::frame callbacks to compositor latch via release_fence so
-            // Wayland clients render at display refresh rate instead of spinning at 100% CPU.
-            s.inflight_releases.push((buf_id, frame_cb, rel));
+            // wl_buffer::release waits on release_fence (held while KMS scans out the buffer);
+            // wl_surface::frame fires on compositor latch via poll_feedback.
+            s.inflight_releases.push((buf_id, rel));
+            if let Some(cb_id) = frame_cb {
+                s.inflight_frame_cbs.push(cb_id);
+            }
             s.parent_wl_surface
         } else {
             None
