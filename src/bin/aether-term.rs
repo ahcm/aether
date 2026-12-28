@@ -6,7 +6,9 @@
 //! - Direct Aether OCap connection (zero Wayland overhead).
 //! - Real Linux PTY spawning `$SHELL` (`TERM=xterm-256color`, `COLORTERM=truecolor`).
 //! - Automatic 4K HiDPI scaling (`scale = 3` on >=2560px displays, `2` on 1080p) plus
-//!   runtime zoom (`Ctrl+=` zoom in, `Ctrl+-` zoom out, `Ctrl+0` reset).
+//!   runtime zoom (`Ctrl++`/`Ctrl+=`, `Ctrl+-`, `Ctrl+0`, numpad & German layout aware).
+//! - Mouse drag selection + double-click word selection, `Ctrl+Shift+C`/`Ctrl+Shift+V` &
+//!   middle-click paste via Aether capability-gated clipboard, and mouse wheel scrollback.
 //! - Dynamic tile resize tracking via `CompositorClient::get_surface_layout` + `TIOCSWINSZ`.
 
 use std::env;
@@ -17,7 +19,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use aether_client::{BrokerClient, ClientError, CommitParams, CompositorClient};
-use aether_input::MOD_CTRL;
+use aether_input::{MOD_CTRL, MOD_SHIFT};
 use aether_term::font::{GLYPH_H, GLYPH_W};
 use aether_term::{KeyboardLayout, PtyShell, TerminalGrid, evdev_key_to_ansi_layout};
 use aether_wire::{
@@ -28,6 +30,32 @@ use aether_wire::{
 const KEY_0: u32 = 11;
 const KEY_MINUS: u32 = 12;
 const KEY_EQUAL: u32 = 13;
+const KEY_RIGHTBRACE: u32 = 27; // '+' on German QWERTZ
+const KEY_C: u32 = 46;
+const KEY_V: u32 = 47;
+const KEY_SLASH: u32 = 53; // '-' on German QWERTZ
+const KEY_KPMINUS: u32 = 74;
+const KEY_KPPLUS: u32 = 78;
+const KEY_KP0: u32 = 82;
+const KEY_PAGEUP: u32 = 104;
+const KEY_PAGEDOWN: u32 = 109;
+const BTN_LEFT: u32 = 0x110;
+const BTN_MIDDLE: u32 = 0x112;
+
+fn pixel_to_cell(
+    x: i32,
+    y: i32,
+    scale: u32,
+    pad: u32,
+    cols: usize,
+    rows: usize,
+) -> (usize, usize) {
+    let cw = (GLYPH_W * scale).max(1) as i32;
+    let ch = (GLYPH_H * scale).max(1) as i32;
+    let col = ((x - pad as i32).max(0) / cw) as usize;
+    let row = ((y - pad as i32).max(0) / ch) as usize;
+    (col.min(cols.saturating_sub(1)), row.min(rows.saturating_sub(1)))
+}
 
 fn default_scale(out_w: u32, out_h: u32) -> u32 {
     if out_w >= 2560 || out_h >= 1600 {
@@ -75,6 +103,14 @@ fn main() -> std::io::Result<()> {
             0,
         )
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, format!("{e:?}")))?;
+    let clip_read_tok = bc
+        .request_capability(CapabilityScope::ClipboardRead, 0)
+        .ok()
+        .map(|(_, _, t)| t);
+    let clip_write_tok = bc
+        .request_capability(CapabilityScope::ClipboardWrite, 0)
+        .ok()
+        .map(|(_, _, t)| t);
 
     let mut welcome = None;
     for _ in 0..40 {
@@ -88,22 +124,26 @@ fn main() -> std::io::Result<()> {
         std::io::Error::new(std::io::ErrorKind::TimedOut, "compositor hello failed")
     })?;
 
-    let mut cap_h = None;
-    for _ in 0..40 {
-        if let Ok(h) = cc.activate_capability(surf_tok) {
-            cap_h = Some(h);
-            break;
+    let mut activate_retry = |tok| {
+        for _ in 0..40 {
+            if let Ok(h) = cc.activate_capability(tok) {
+                return Some(h);
+            }
+            thread::sleep(Duration::from_millis(5));
         }
-        thread::sleep(Duration::from_millis(5));
-    }
-    let surf_cap = cap_h.ok_or_else(|| {
+        None
+    };
+    let surf_cap = activate_retry(surf_tok).ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::TimedOut, "capability activation failed")
     })?;
+    let clip_read_h = clip_read_tok.and_then(&mut activate_retry);
+    let clip_write_h = clip_write_tok.and_then(&mut activate_retry);
     let (surf_h, _sid) = cc
         .create_surface(surf_cap, Stratum::Normal)
         .map_err(|e| std::io::Error::other(format!("{e:?}")))?;
 
     let kb_layout = KeyboardLayout::from_env();
+    let is_de_layout = matches!(kb_layout, KeyboardLayout::DeNodeadkeys);
     let base_scale = default_scale(out_w, out_h);
     let mut font_scale = base_scale;
     let pad = 6 * base_scale.min(2);
@@ -121,6 +161,12 @@ fn main() -> std::io::Result<()> {
     let mut dirty = true;
     let mut last_layout_check = Instant::now() - Duration::from_secs(1);
     let mut read_buf = [0u8; 8192];
+    let mut pointer_px: (i32, i32) = (0, 0);
+    let mut selecting = false;
+    let mut sel_anchor: (usize, usize) = (0, 0);
+    let mut sel_dragged = false;
+    let mut last_click: Option<(Instant, (usize, usize))> = None;
+    let mut local_clipboard = String::new();
 
     while !terminate.load(Ordering::Acquire) {
         let _ = epoll.wait(8);
@@ -148,37 +194,197 @@ fn main() -> std::io::Result<()> {
         // 2. Poll Aether keyboard/pointer input.
         let mut scale_changed = false;
         while let Ok(Some(deliv)) = cc.poll_input() {
-            if let InputEvent::Key {
-                keycode,
-                modifiers,
-                pressed: true,
-            } = deliv.event
-            {
-                if (modifiers & MOD_CTRL) != 0 {
-                    match keycode {
-                        KEY_EQUAL => {
-                            font_scale = (font_scale + 1).min(5);
+            match deliv.event {
+                InputEvent::PointerMove { x, y } => {
+                    pointer_px = (x, y);
+                    if selecting {
+                        let cell = pixel_to_cell(x, y, font_scale, pad, grid.cols, grid.rows);
+                        if cell != sel_anchor {
+                            sel_dragged = true;
+                        }
+                        grid.set_selection(sel_anchor, cell);
+                        dirty = true;
+                    }
+                }
+                InputEvent::PointerButton { button, pressed } => match (button, pressed) {
+                    (BTN_LEFT, true) => {
+                        let cell = pixel_to_cell(
+                            pointer_px.0,
+                            pointer_px.1,
+                            font_scale,
+                            pad,
+                            grid.cols,
+                            grid.rows,
+                        );
+                        let now = Instant::now();
+                        let is_double = last_click.is_some_and(|(t, c)| {
+                            c == cell && now.duration_since(t) <= Duration::from_millis(400)
+                        });
+                        last_click = Some((now, cell));
+                        if is_double {
+                            selecting = false;
+                            sel_dragged = false;
+                            grid.select_word_at(cell.0, cell.1);
+                            if let Some(text) = grid.selected_text() {
+                                local_clipboard = text.clone();
+                                if let Some(cw_h) = clip_write_h {
+                                    let _ = cc.set_clipboard(
+                                        cw_h,
+                                        "text/plain;charset=utf-8".to_owned(),
+                                        text.into_bytes(),
+                                    );
+                                }
+                            }
+                            dirty = true;
+                        } else {
+                            selecting = true;
+                            sel_anchor = cell;
+                            sel_dragged = false;
+                            grid.clear_selection();
+                            dirty = true;
+                        }
+                    }
+                    (BTN_LEFT, false) => {
+                        if selecting {
+                            selecting = false;
+                            if sel_dragged {
+                                if let Some(text) = grid.selected_text() {
+                                    local_clipboard = text.clone();
+                                    if let Some(cw_h) = clip_write_h {
+                                        let _ = cc.set_clipboard(
+                                            cw_h,
+                                            "text/plain;charset=utf-8".to_owned(),
+                                            text.into_bytes(),
+                                        );
+                                    }
+                                }
+                            } else {
+                                grid.clear_selection();
+                                dirty = true;
+                            }
+                        }
+                    }
+                    (BTN_MIDDLE, true) => {
+                        let pasted = clip_read_h
+                            .and_then(|cr_h| cc.get_clipboard(cr_h).ok().flatten())
+                            .map(|(_, data)| data)
+                            .filter(|d| !d.is_empty())
+                            .unwrap_or_else(|| local_clipboard.as_bytes().to_vec());
+                        if !pasted.is_empty() {
+                            grid.reset_scroll();
+                            let _ = pty.write_input(&pasted);
+                            dirty = true;
+                        }
+                    }
+                    _ => {}
+                },
+                InputEvent::PointerAxis { vertical, .. } => {
+                    if vertical != 0 {
+                        let notches = if vertical.abs() >= 120 {
+                            vertical / 120
+                        } else {
+                            vertical.signum()
+                        };
+                        if grid.is_alt_screen() {
+                            let seq: &[u8] = if notches < 0 { b"\x1b[A" } else { b"\x1b[B" };
+                            for _ in 0..notches.unsigned_abs().min(6) * 3 {
+                                let _ = pty.write_input(seq);
+                            }
+                        } else {
+                            // Wayland vertical < 0 = scroll up into history.
+                            grid.scroll_view(-notches * 3);
+                            dirty = true;
+                        }
+                    }
+                }
+                InputEvent::Key {
+                    keycode,
+                    modifiers,
+                    pressed: true,
+                } => {
+                    if (modifiers & MOD_CTRL) != 0 && (modifiers & MOD_SHIFT) != 0 {
+                        match keycode {
+                            KEY_C => {
+                                if let Some(text) = grid.selected_text() {
+                                    local_clipboard = text.clone();
+                                    if let Some(cw_h) = clip_write_h {
+                                        let _ = cc.set_clipboard(
+                                            cw_h,
+                                            "text/plain;charset=utf-8".to_owned(),
+                                            text.into_bytes(),
+                                        );
+                                    }
+                                }
+                                continue;
+                            }
+                            KEY_V => {
+                                let pasted = clip_read_h
+                                    .and_then(|cr_h| cc.get_clipboard(cr_h).ok().flatten())
+                                    .map(|(_, data)| data)
+                                    .filter(|d| !d.is_empty())
+                                    .unwrap_or_else(|| local_clipboard.as_bytes().to_vec());
+                                if !pasted.is_empty() {
+                                    grid.reset_scroll();
+                                    let _ = pty.write_input(&pasted);
+                                    dirty = true;
+                                }
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if (modifiers & MOD_CTRL) != 0 {
+                        let is_zoom_in = keycode == KEY_EQUAL
+                            || keycode == KEY_KPPLUS
+                            || (is_de_layout && keycode == KEY_RIGHTBRACE);
+                        let is_zoom_out = keycode == KEY_MINUS
+                            || keycode == KEY_KPMINUS
+                            || (is_de_layout && keycode == KEY_SLASH);
+                        let is_zoom_reset = keycode == KEY_0 || keycode == KEY_KP0;
+                        if is_zoom_in {
+                            font_scale = (font_scale + 1).min(6);
                             scale_changed = true;
                             continue;
-                        }
-                        KEY_MINUS => {
+                        } else if is_zoom_out {
                             font_scale = font_scale.saturating_sub(1).max(1);
                             scale_changed = true;
                             continue;
-                        }
-                        KEY_0 => {
+                        } else if is_zoom_reset {
                             font_scale = base_scale;
                             scale_changed = true;
                             continue;
                         }
-                        _ => {}
+                    }
+                    if (modifiers & MOD_SHIFT) != 0 && (modifiers & MOD_CTRL) == 0 {
+                        match keycode {
+                            KEY_PAGEUP => {
+                                grid.scroll_view((grid.rows / 2).max(1) as i32);
+                                dirty = true;
+                                continue;
+                            }
+                            KEY_PAGEDOWN => {
+                                grid.scroll_view(-((grid.rows / 2).max(1) as i32));
+                                dirty = true;
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if let Some(seq) =
+                        evdev_key_to_ansi_layout(keycode, modifiers, grid.app_cursor_keys, kb_layout)
+                    {
+                        if grid.scroll_offset > 0 {
+                            grid.reset_scroll();
+                            dirty = true;
+                        }
+                        if grid.selection.is_some() {
+                            grid.clear_selection();
+                            dirty = true;
+                        }
+                        let _ = pty.write_input(&seq);
                     }
                 }
-                if let Some(seq) =
-                    evdev_key_to_ansi_layout(keycode, modifiers, grid.app_cursor_keys, kb_layout)
-                {
-                    let _ = pty.write_input(&seq);
-                }
+                _ => {}
             }
         }
 

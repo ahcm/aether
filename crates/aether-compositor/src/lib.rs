@@ -228,6 +228,9 @@ pub struct HeadlessCompositor {
     retiring_scanout_release: Option<SyncFence>,
     framebuffer_composited: bool,
     dirty: bool,
+    full_damage: bool,
+    damage_rect: Option<Rect>,
+    last_composited_damage: Option<Rect>,
     rx_buf: Vec<u8>,
     ctrl_buf: Vec<u8>,
 }
@@ -286,6 +289,9 @@ impl HeadlessCompositor {
             retiring_scanout_release: None,
             framebuffer_composited: false,
             dirty: true,
+            full_damage: true,
+            damage_rect: None,
+            last_composited_damage: None,
             rx_buf: vec![0u8; MAX_PAYLOAD_BYTES + FRAME_HEADER_LEN],
             ctrl_buf: vec![0u8; MAX_PAYLOAD_BYTES + FRAME_HEADER_LEN],
         })
@@ -449,6 +455,120 @@ impl HeadlessCompositor {
 
     pub fn mark_dirty(&mut self) {
         self.dirty = true;
+        self.full_damage = true;
+    }
+
+    fn damage_all(&mut self) {
+        self.dirty = true;
+        self.full_damage = true;
+    }
+
+    fn damage_area(&mut self, rect: Rect) {
+        let out_rect = Rect {
+            x: 0,
+            y: 0,
+            width: self.config.width,
+            height: self.config.height,
+        };
+        let clipped = intersect_rects(rect, out_rect);
+        if clipped.width == 0 || clipped.height == 0 {
+            return;
+        }
+        self.dirty = true;
+        if self.full_damage {
+            return;
+        }
+        self.damage_rect = Some(match self.damage_rect {
+            None => clipped,
+            Some(prev) => {
+                let x0 = prev.x.min(clipped.x);
+                let y0 = prev.y.min(clipped.y);
+                let x1 = prev
+                    .x
+                    .saturating_add(prev.width as i32)
+                    .max(clipped.x.saturating_add(clipped.width as i32));
+                let y1 = prev
+                    .y
+                    .saturating_add(prev.height as i32)
+                    .max(clipped.y.saturating_add(clipped.height as i32));
+                Rect {
+                    x: x0,
+                    y: y0,
+                    width: (x1 - x0).max(0) as u32,
+                    height: (y1 - y0).max(0) as u32,
+                }
+            }
+        });
+    }
+
+    fn cursor_bbox(&self, x: i32, y: i32) -> Rect {
+        let ui_scale = if self.config.width >= 2560 || self.config.height >= 1600 {
+            2
+        } else {
+            1
+        };
+        Rect {
+            x: x.saturating_sub(2),
+            y: y.saturating_sub(2),
+            width: 9 * ui_scale + 4,
+            height: 12 * ui_scale + 4,
+        }
+    }
+
+    /// Returns the damage rectangle composited in the last `step_frame()`, or `None` when the
+    /// entire output must be copied (e.g., fast fullscreen present or first frame).
+    pub fn last_frame_damage(&self) -> Option<Rect> {
+        if self.fast_present_sid.is_some() {
+            return None;
+        }
+        self.last_composited_damage
+    }
+
+    /// Returns `true` when a single root `Normal` surface fills the entire output (borderless
+    /// fullscreen game/app), used to enable CRTC VRR automatically in `--vrr auto` mode.
+    pub fn is_single_fullscreen_surface(&self) -> bool {
+        if self.direct_scanout_sid.is_some() || self.fast_present_sid.is_some() {
+            return true;
+        }
+        let out_w = self.config.width;
+        let out_h = self.config.height;
+        let out_rect = Rect {
+            x: 0,
+            y: 0,
+            width: out_w,
+            height: out_h,
+        };
+        let mut visible_root_normal = 0usize;
+        let mut covers_output = false;
+        for (&sid, s) in &self.surfaces {
+            let Some(ref l) = s.committed else {
+                continue;
+            };
+            let (ox, oy) = self.effective_origin(sid);
+            let (dw, dh) = transformed_dims(l.width, l.height, l.transform);
+            let inter = intersect_rects(
+                Rect {
+                    x: ox,
+                    y: oy,
+                    width: dw,
+                    height: dh,
+                },
+                out_rect,
+            );
+            if inter.width == 0 || inter.height == 0 {
+                continue;
+            }
+            if s.stratum != Stratum::Normal {
+                return false;
+            }
+            if s.parent.is_none() {
+                visible_root_normal += 1;
+                if ox <= 0 && oy <= 0 && dw >= out_w && dh >= out_h {
+                    covers_output = true;
+                }
+            }
+        }
+        visible_root_normal == 1 && covers_output
     }
 
     pub fn has_pending_commits(&self) -> bool {
@@ -569,7 +689,10 @@ impl HeadlessCompositor {
     pub fn inject_hardware_input(&mut self, event: InputEvent) {
         if let InputEvent::PointerMove { x, y } = event {
             if self.config.cursor_visible && (self.pointer_x != x || self.pointer_y != y) {
-                self.dirty = true;
+                let old_box = self.cursor_bbox(self.pointer_x, self.pointer_y);
+                let new_box = self.cursor_bbox(x, y);
+                self.damage_area(old_box);
+                self.damage_area(new_box);
             }
             self.pointer_x = x;
             self.pointer_y = y;
@@ -612,7 +735,7 @@ impl HeadlessCompositor {
                         if self.focused_surface_id != Some(root) {
                             self.focused_surface_id = Some(root);
                             if self.config.cursor_visible {
-                                self.dirty = true;
+                                self.damage_all();
                             }
                         }
                     }
@@ -942,7 +1065,7 @@ impl HeadlessCompositor {
                 let before = self.surfaces.len();
                 self.surfaces.retain(|_, s| s.owner != id);
                 if self.surfaces.len() != before {
-                    self.dirty = true;
+                    self.damage_all();
                     if self
                         .focused_surface_id
                         .is_some_and(|f| !self.surfaces.contains_key(&f))
@@ -1033,7 +1156,7 @@ impl HeadlessCompositor {
                 self.activation_tokens
                     .insert(grant.activation_token, grant.cap_id);
                 self.grants.insert(grant.cap_id, grant);
-                self.dirty = true;
+                self.damage_all();
             }
             ControlMsg::EpochRevoke { epoch, cap_id } => {
                 if epoch >= self.epoch {
@@ -1043,7 +1166,7 @@ impl HeadlessCompositor {
                     self.activation_tokens.remove(&old.activation_token);
                 }
                 self.revoked_caps.insert(cap_id);
-                self.dirty = true;
+                self.damage_all();
             }
             ControlMsg::EpochSync {
                 epoch,
@@ -1064,7 +1187,7 @@ impl HeadlessCompositor {
                         .insert(grant.activation_token, grant.cap_id);
                     self.grants.insert(grant.cap_id, grant);
                 }
-                self.dirty = true;
+                self.damage_all();
             }
             ControlMsg::Ack { .. } => {}
         }
@@ -1157,6 +1280,7 @@ impl HeadlessCompositor {
         if let Some(sid) = newly_mapped_normal {
             if self.exclusive_grab_surface().is_none() {
                 self.focused_surface_id = Some(sid);
+                self.full_damage = true;
             }
         } else if self.focused_surface_id.is_none() && self.exclusive_grab_surface().is_none() {
             self.focused_surface_id = self
@@ -1167,6 +1291,9 @@ impl HeadlessCompositor {
                 })
                 .map(|s| s.id)
                 .max();
+            if self.focused_surface_id.is_some() {
+                self.full_damage = true;
+            }
         }
 
         // Phase 2b: synchronized child subsurfaces latch atomically when their parent latches.
@@ -1204,7 +1331,49 @@ impl HeadlessCompositor {
             }
         }
 
+        // Accumulate screen-space damage for every surface that latched a new commit.
+        if !self.full_damage && !latched_parents.is_empty() {
+            let ui_scale = if out_w >= 2560 || out_h >= 1600 { 2 } else { 1 };
+            let margin = (2 * ui_scale) as i32;
+            for &sid in &latched_parents {
+                if let Some(s) = self.surfaces.get(&sid) {
+                    if let Some(ref l) = s.committed {
+                        let (ox, oy) = self.effective_origin(sid);
+                        let (dw, dh) = transformed_dims(l.width, l.height, l.transform);
+                        let mut rect = Rect {
+                            x: ox.saturating_sub(margin),
+                            y: oy.saturating_sub(margin),
+                            width: dw.saturating_add((margin * 2) as u32),
+                            height: dh.saturating_add((margin * 2) as u32),
+                        };
+                        if let Some(lo) = s.layout_override {
+                            let rx0 = rect.x.min(lo.x.saturating_sub(margin));
+                            let ry0 = rect.y.min(lo.y.saturating_sub(margin));
+                            let rx1 = rect
+                                .x
+                                .saturating_add(rect.width as i32)
+                                .max(lo.x.saturating_add(lo.width as i32).saturating_add(margin));
+                            let ry1 = rect
+                                .y
+                                .saturating_add(rect.height as i32)
+                                .max(lo.y.saturating_add(lo.height as i32).saturating_add(margin));
+                            rect = Rect {
+                                x: rx0,
+                                y: ry0,
+                                width: (rx1 - rx0).max(0) as u32,
+                                height: (ry1 - ry0).max(0) as u32,
+                            };
+                        }
+                        self.damage_area(rect);
+                    }
+                }
+            }
+        }
+
         // 3. Check zero-copy KMS direct scanout eligibility (single full-output 1:1 Normal surface).
+        if self.capture_indicator_active != capture_active {
+            self.full_damage = true;
+        }
         self.capture_indicator_active = capture_active;
         self.direct_scanout_sid = None;
         self.framebuffer_composited = false;
@@ -1392,11 +1561,31 @@ impl HeadlessCompositor {
                     && l.clip.is_none()
                 {
                     self.fast_present_sid = Some(sid);
+                    self.last_composited_damage = None;
+                    self.damage_rect = None;
+                    self.full_damage = false;
                     self.framebuffer_composited = true;
                     return;
                 }
             }
         }
+
+        let out_rect = Rect {
+            x: 0,
+            y: 0,
+            width: out_w,
+            height: out_h,
+        };
+        let frame_dmg = if self.full_damage
+            || capture_active
+            || self.gpu_renderer.is_some()
+            || self.last_composited_damage.is_none()
+        {
+            out_rect
+        } else {
+            self.damage_rect.unwrap_or(out_rect)
+        };
+        let is_full_frame = frame_dmg == out_rect;
 
         let full_opaque_cover = order.iter().any(|&(_, sid)| {
             let s = &self.surfaces[&sid];
@@ -1415,7 +1604,17 @@ impl HeadlessCompositor {
                 && l.clip.is_none()
         });
         if !full_opaque_cover {
-            self.framebuffer.fill(self.config.clear_color);
+            if is_full_frame {
+                self.framebuffer.fill(self.config.clear_color);
+            } else {
+                fill_rect(
+                    &mut self.framebuffer,
+                    out_w,
+                    out_h,
+                    frame_dmg,
+                    self.config.clear_color,
+                );
+            }
         }
         if capture_active {
             self.capture_framebuffer.fill(self.config.clear_color);
@@ -1489,20 +1688,27 @@ impl HeadlessCompositor {
             let latched = surface.committed.as_ref().unwrap();
 
             if !can_use_gpu {
-                blit_surface_transformed(
-                    &mut self.framebuffer,
-                    out_w,
-                    out_h,
-                    dst_x,
-                    dst_y,
-                    clip,
-                    latched.transform,
-                    latched.width,
-                    latched.height,
-                    &latched.pixels,
-                    latched.opaque,
-                    false,
-                );
+                let blit_clip = if is_full_frame {
+                    clip
+                } else {
+                    intersect_rects(clip, frame_dmg)
+                };
+                if blit_clip.width > 0 && blit_clip.height > 0 {
+                    blit_surface_transformed(
+                        &mut self.framebuffer,
+                        out_w,
+                        out_h,
+                        dst_x,
+                        dst_y,
+                        blit_clip,
+                        latched.transform,
+                        latched.width,
+                        latched.height,
+                        &latched.pixels,
+                        latched.opaque,
+                        false,
+                    );
+                }
             }
 
             if self.config.cursor_visible && surface.parent.is_none() && stratum == Stratum::Normal {
@@ -1518,7 +1724,17 @@ impl HeadlessCompositor {
                     && frame_rect.y <= 0
                     && frame_rect.width >= out_w
                     && frame_rect.height >= out_h;
-                if !is_borderless_fullscreen {
+                let outer = Rect {
+                    x: frame_rect.x.saturating_sub(border_w as i32),
+                    y: frame_rect.y.saturating_sub(border_w as i32),
+                    width: frame_rect.width.saturating_add(border_w * 2),
+                    height: frame_rect.height.saturating_add(border_w * 2),
+                };
+                let border_hits = is_full_frame || {
+                    let inter = intersect_rects(outer, frame_dmg);
+                    inter.width > 0 && inter.height > 0
+                };
+                if !is_borderless_fullscreen && border_hits {
                     let border_color = if self.focused_surface_id == Some(sid) {
                         0xFF38_BDF8
                     } else {
@@ -1587,6 +1803,9 @@ impl HeadlessCompositor {
             );
         }
 
+        self.last_composited_damage = Some(frame_dmg);
+        self.damage_rect = None;
+        self.full_damage = false;
         self.framebuffer_composited = true;
     }
 
@@ -2007,7 +2226,7 @@ impl HeadlessCompositor {
                 self.conns[conn_idx].surface_count = self.conns[conn_idx]
                     .surface_count
                     .saturating_sub(removed.len() as u32);
-                self.dirty = true;
+                self.damage_all();
                 (CompositorMsg::Ok, Vec::new())
             }
 
@@ -2301,7 +2520,7 @@ impl HeadlessCompositor {
                     );
                 }
                 surface.layout_override = Some(rect);
-                self.dirty = true;
+                self.damage_all();
                 (
                     CompositorMsg::LayoutResult {
                         applied: true,
@@ -2654,7 +2873,7 @@ impl HeadlessCompositor {
                 let root = self.root_surface_id(target_surface_id);
                 if self.focused_surface_id != Some(root) {
                     self.focused_surface_id = Some(root);
-                    self.dirty = true;
+                    self.damage_all();
                 }
                 (CompositorMsg::Ok, Vec::new())
             }
@@ -2725,7 +2944,7 @@ impl HeadlessCompositor {
                         .map(|s| s.id)
                         .max();
                 }
-                self.dirty = true;
+                self.damage_all();
                 (CompositorMsg::Ok, Vec::new())
             }
 

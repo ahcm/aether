@@ -8,6 +8,7 @@
 
 use std::env;
 use std::fs;
+use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -16,6 +17,31 @@ use aether_compositor::{CompositorConfig, HeadlessCompositor};
 use aether_input::{EvdevHub, InputAction};
 use aether_kms::{DisplaySink, KmsScanoutSink};
 use aether_wire::{Epoll, install_termination_handler};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VrrMode {
+    Auto,
+    On,
+    Off,
+}
+
+impl VrrMode {
+    fn parse(s: &str) -> Self {
+        match s {
+            "on" | "1" | "true" => Self::On,
+            "off" | "0" | "false" => Self::Off,
+            _ => Self::Auto,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::On => "on",
+            Self::Off => "off",
+        }
+    }
+}
 
 struct DaemonArgs {
     comp_sock: PathBuf,
@@ -26,6 +52,7 @@ struct DaemonArgs {
     use_gpu: bool,
     no_direct_scanout: bool,
     refresh_hz: Option<u32>,
+    vrr_mode: VrrMode,
     width: u32,
     height: u32,
     tick_ms: u64,
@@ -41,6 +68,7 @@ fn parse_args() -> DaemonArgs {
         use_gpu: false,
         no_direct_scanout: false,
         refresh_hz: None,
+        vrr_mode: VrrMode::Auto,
         width: 320,
         height: 240,
         tick_ms: 16,
@@ -77,6 +105,11 @@ fn parse_args() -> DaemonArgs {
                     cfg.refresh_hz = Some(v);
                 }
             }
+            "--vrr" => {
+                if let Some(v) = args.next() {
+                    cfg.vrr_mode = VrrMode::parse(&v);
+                }
+            }
             "--width" => {
                 if let Some(v) = args.next().and_then(|s| s.parse().ok()) {
                     cfg.width = v;
@@ -108,21 +141,26 @@ fn main() -> std::io::Result<()> {
         .unwrap_or(60_000);
     let mut kms_sink: Option<KmsScanoutSink> = match args.kms_device {
         Some(ref path) => {
-            let sink = KmsScanoutSink::open_with_refresh(path, args.refresh_hz)?;
+            let mut sink = KmsScanoutSink::open_with_refresh(path, args.refresh_hz)?;
             args.width = sink.width();
             args.height = sink.height();
             refresh_mhz = sink.refresh_mhz();
+            let init_vrr = matches!(args.vrr_mode, VrrMode::On);
+            let _ = sink.set_vrr_enabled(init_vrr);
             let avail: Vec<String> = sink
                 .available_refresh_rates()
                 .iter()
                 .map(|hz| format!("{hz}Hz"))
                 .collect();
             eprintln!(
-                "aether-compositord: kms mode {}x{}@{}Hz (available: {})",
+                "aether-compositord: kms mode {}x{}@{}Hz (available: {}) vrr={} (capable={} active={})",
                 args.width,
                 args.height,
                 sink.refresh_hz(),
-                avail.join(", ")
+                avail.join(", "),
+                args.vrr_mode.as_str(),
+                sink.vrr_capable(),
+                sink.vrr_enabled()
             );
             Some(sink)
         }
@@ -181,12 +219,23 @@ fn main() -> std::io::Result<()> {
         Away,
     }
     let mut vt_state = VtState::Active;
+    let mut last_watched_fds: Vec<i32> = Vec::new();
+    let mut last_hotplug_check = Instant::now();
 
     while !terminate.load(Ordering::Acquire) {
         {
             let mut watched = compositor.watched_fds();
             watched.extend(evdev.fds());
-            epoll.sync_fds(&watched)?;
+            let raw_changed = watched.len() != last_watched_fds.len()
+                || watched
+                    .iter()
+                    .zip(last_watched_fds.iter())
+                    .any(|(fd, &prev)| fd.as_raw_fd() != prev);
+            if raw_changed {
+                epoll.sync_fds(&watched)?;
+                last_watched_fds.clear();
+                last_watched_fds.extend(watched.iter().map(|fd| fd.as_raw_fd()));
+            }
         }
         let needs_frame = compositor.frame_seq() == 0
             || compositor.is_dirty()
@@ -296,6 +345,15 @@ fn main() -> std::io::Result<()> {
         let _ = compositor.poll_once()?;
 
         let now = Instant::now();
+        if last_hotplug_check.elapsed() >= Duration::from_millis(500) {
+            last_hotplug_check = now;
+            if let Some(ref mut sink) = kms_sink {
+                if sink.check_hotplug_and_recover() {
+                    eprintln!("aether-compositord: kms connector recovered after hotplug");
+                    compositor.mark_dirty();
+                }
+            }
+        }
         if now >= next_frame {
             if compositor.frame_seq() == 0
                 || compositor.is_dirty()
@@ -304,6 +362,17 @@ fn main() -> std::io::Result<()> {
             {
                 let _ = compositor.step_frame();
                 if let Some(ref mut sink) = kms_sink {
+                    let want_vrr = match args.vrr_mode {
+                        VrrMode::On => true,
+                        VrrMode::Off => false,
+                        VrrMode::Auto => compositor.is_single_fullscreen_surface(),
+                    };
+                    if let Ok(true) = sink.set_vrr_enabled(want_vrr) {
+                        eprintln!(
+                            "aether-compositord: vrr {}",
+                            if want_vrr { "enabled (fullscreen)" } else { "disabled (desktop)" }
+                        );
+                    }
                     let mut scanned_out = false;
                     if let Some(cand) = compositor.direct_scanout_candidate() {
                         let (cw, ch, cfmt, cmod) =
@@ -341,8 +410,9 @@ fn main() -> std::io::Result<()> {
                             eprintln!("aether-compositord: direct-scanout inactive");
                         }
                         compositor.fallback_composite_framebuffer();
+                        let dmg = compositor.last_frame_damage();
                         let (pixels, cursor) = compositor.present_framebuffer();
-                        let _ = sink.present_argb8888_with_cursor(pixels, cursor);
+                        let _ = sink.present_argb8888_damaged(pixels, dmg, cursor);
                         compositor.release_scanout_fences();
                     }
                 }

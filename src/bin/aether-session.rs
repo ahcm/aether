@@ -76,6 +76,7 @@ fn main() -> std::io::Result<()> {
     let mut kb_options = env::var("XKB_DEFAULT_OPTIONS").unwrap_or_default();
     let mut wl_scale: Option<String> = None;
     let mut refresh_hz: Option<String> = None;
+    let mut vrr_mode: Option<String> = None;
 
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -131,6 +132,9 @@ fn main() -> std::io::Result<()> {
             "--refresh" => {
                 refresh_hz = args.next();
             }
+            "--vrr" => {
+                vrr_mode = args.next();
+            }
             _ => {}
         }
     }
@@ -176,6 +180,9 @@ fn main() -> std::io::Result<()> {
     }
     if let Some(ref hz) = refresh_hz {
         comp_cmd.args(["--refresh", hz]);
+    }
+    if let Some(ref vrr) = vrr_mode {
+        comp_cmd.args(["--vrr", vrr]);
     }
     for dev in &evdev_devs {
         comp_cmd.args(["--evdev", dev]);

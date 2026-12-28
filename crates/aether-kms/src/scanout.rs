@@ -4,10 +4,13 @@ use std::io;
 use std::os::fd::BorrowedFd;
 use std::path::Path;
 
+use aether_wire::Rect;
+
 use crate::dmabuf::fourcc;
 use crate::drm_sys::{
-    DRM_CLIENT_CAP_UNIVERSAL_PLANES, DRM_MODE_CONNECTED, DRM_MODE_TYPE_PREFERRED, DrmModeCrtc,
-    DrmModeModeInfo, DrmNode, DumbBufferMap,
+    DRM_CLIENT_CAP_UNIVERSAL_PLANES, DRM_MODE_CONNECTED, DRM_MODE_OBJECT_CONNECTOR,
+    DRM_MODE_OBJECT_CRTC, DRM_MODE_TYPE_PREFERRED, DrmModeCrtc, DrmModeModeInfo, DrmNode,
+    DumbBufferMap,
 };
 
 pub trait DisplaySink {
@@ -39,12 +42,46 @@ pub struct KmsScanoutSink {
     crtc_id: u32,
     saved_crtc: DrmModeCrtc,
     mode: DrmModeModeInfo,
+    preferred_hz: Option<u32>,
     available_hz: Vec<u32>,
+    vrr_prop_id: Option<u32>,
+    vrr_capable: bool,
+    vrr_enabled: Option<bool>,
     buffers: [DumbFb; 2],
     front_idx: usize,
+    buf_needs_full: [bool; 2],
+    buf_dirty: [Option<Rect>; 2],
     active_dmabuf_fb: Option<ImportedFb>,
     retiring_dmabuf_fb: Option<ImportedFb>,
     modeset_done: bool,
+    connector_disconnected: bool,
+}
+
+fn union_rect(a: Option<Rect>, b: Rect) -> Option<Rect> {
+    if b.width == 0 || b.height == 0 {
+        return a;
+    }
+    match a {
+        None => Some(b),
+        Some(p) => {
+            let x0 = p.x.min(b.x);
+            let y0 = p.y.min(b.y);
+            let x1 = p
+                .x
+                .saturating_add(p.width as i32)
+                .max(b.x.saturating_add(b.width as i32));
+            let y1 = p
+                .y
+                .saturating_add(p.height as i32)
+                .max(b.y.saturating_add(b.height as i32));
+            Some(Rect {
+                x: x0,
+                y: y0,
+                width: (x1 - x0).max(0) as u32,
+                height: (y1 - y0).max(0) as u32,
+            })
+        }
+    }
 }
 
 /// Computes exact refresh rate in millihertz from DRM mode timing (`clock * 1e6 / (htotal * vtotal)`).
@@ -167,6 +204,18 @@ impl KmsScanoutSink {
         let w = u32::from(mode.hdisplay);
         let h = u32::from(mode.vdisplay);
 
+        let vrr_capable = node
+            .find_object_property(connector_id, DRM_MODE_OBJECT_CONNECTOR, "vrr_capable")
+            .ok()
+            .flatten()
+            .is_some_and(|(_, v)| v != 0);
+        let (vrr_prop_id, vrr_enabled) = node
+            .find_object_property(crtc_id, DRM_MODE_OBJECT_CRTC, "VRR_ENABLED")
+            .ok()
+            .flatten()
+            .map(|(pid, val)| (Some(pid), Some(val != 0)))
+            .unwrap_or((None, None));
+
         let fb0 = alloc_dumb_fb(&node, w, h)?;
         let fb1 = alloc_dumb_fb(&node, w, h)?;
 
@@ -176,12 +225,19 @@ impl KmsScanoutSink {
             crtc_id,
             saved_crtc,
             mode,
+            preferred_hz,
             available_hz,
+            vrr_prop_id,
+            vrr_capable,
+            vrr_enabled,
             buffers: [fb0, fb1],
             front_idx: 0,
+            buf_needs_full: [true, true],
+            buf_dirty: [None, None],
             active_dmabuf_fb: None,
             retiring_dmabuf_fb: None,
             modeset_done: false,
+            connector_disconnected: false,
         })
     }
 
@@ -193,11 +249,103 @@ impl KmsScanoutSink {
         &self.available_hz
     }
 
+    pub fn vrr_capable(&self) -> bool {
+        self.vrr_capable && self.vrr_prop_id.is_some()
+    }
+
+    pub fn vrr_enabled(&self) -> bool {
+        self.vrr_enabled.unwrap_or(false)
+    }
+
+    /// Toggles the DRM CRTC `VRR_ENABLED` software property without triggering an HDMI hotplug.
+    /// Returns `Ok(true)` if the property was changed, `Ok(false)` if unchanged or unsupported.
+    pub fn set_vrr_enabled(&mut self, enable: bool) -> io::Result<bool> {
+        let Some(prop_id) = self.vrr_prop_id else {
+            return Ok(false);
+        };
+        if enable && !self.vrr_capable {
+            return Ok(false);
+        }
+        if self.vrr_enabled == Some(enable) {
+            return Ok(false);
+        }
+        self.node
+            .set_object_property(self.crtc_id, DRM_MODE_OBJECT_CRTC, prop_id, u64::from(enable))?;
+        self.vrr_enabled = Some(enable);
+        Ok(true)
+    }
+
+    /// Probes connector HPD status and automatically re-applies CRTC modeset after monitor
+    /// OSD toggles (e.g. VRR/HDR switch) or HDMI cable reconnects. Returns `true` when recovered.
+    pub fn check_hotplug_and_recover(&mut self) -> bool {
+        let Ok((conn, modes, _)) = self.node.get_connector(self.connector_id) else {
+            return false;
+        };
+        if conn.connection != DRM_MODE_CONNECTED || modes.is_empty() {
+            if !self.connector_disconnected {
+                self.connector_disconnected = true;
+                self.modeset_done = false;
+                self.buf_needs_full = [true, true];
+                self.buf_dirty = [None, None];
+            }
+            return false;
+        }
+        let was_down = self.connector_disconnected || !self.modeset_done;
+        if !was_down {
+            return false;
+        }
+        // Re-check vrr_capable after EDID refresh (e.g. user toggled VRR in TV OSD).
+        self.vrr_capable = self
+            .node
+            .find_object_property(self.connector_id, DRM_MODE_OBJECT_CONNECTOR, "vrr_capable")
+            .ok()
+            .flatten()
+            .is_some_and(|(_, v)| v != 0);
+        // Pick matching resolution mode (preserving dumb buffer geometry).
+        let cur_w = self.mode.hdisplay;
+        let cur_h = self.mode.vdisplay;
+        let same_res: Vec<DrmModeModeInfo> = modes
+            .iter()
+            .copied()
+            .filter(|m| m.hdisplay == cur_w && m.vdisplay == cur_h)
+            .collect();
+        if !same_res.is_empty() {
+            self.mode = select_best_mode(&same_res, self.preferred_hz);
+        }
+        let fb_id = self.buffers[self.front_idx].fb_id;
+        if self
+            .node
+            .set_crtc(self.crtc_id, fb_id, &[self.connector_id], Some(self.mode))
+            .is_ok()
+        {
+            self.connector_disconnected = false;
+            self.modeset_done = true;
+            self.buf_needs_full = [true, true];
+            self.buf_dirty = [None, None];
+            return true;
+        }
+        false
+    }
+
     /// Copies `pixels` directly into the back KMS dumb buffer and optionally stamps a cursor
     /// overlay in-place before flipping (avoiding a redundant 33 MB intermediate framebuffer copy).
     pub fn present_argb8888_with_cursor(
         &mut self,
         pixels: &[u32],
+        cursor: Option<(i32, i32, u32)>,
+    ) -> io::Result<()> {
+        self.present_argb8888_damaged(pixels, None, cursor)
+    }
+
+    /// Damage-tracked double-buffered KMS present.
+    ///
+    /// Copies only the accumulated dirty rectangle for the target back dumb buffer (age=2 tracking)
+    /// when `damage` is `Some` and no in-place cursor overlay is requested, reducing 4K memory traffic
+    /// from 33 MB/frame to a few kilobytes on cursor moves and terminal updates.
+    pub fn present_argb8888_damaged(
+        &mut self,
+        pixels: &[u32],
+        damage: Option<Rect>,
         cursor: Option<(i32, i32, u32)>,
     ) -> io::Result<()> {
         let w = self.width() as usize;
@@ -209,21 +357,51 @@ impl KmsScanoutSink {
             ));
         }
         let back_idx = 1 - self.front_idx;
+        if let Some(dmg) = damage {
+            self.buf_dirty[0] = union_rect(self.buf_dirty[0], dmg);
+            self.buf_dirty[1] = union_rect(self.buf_dirty[1], dmg);
+        } else {
+            self.buf_needs_full = [true, true];
+            self.buf_dirty = [None, None];
+        }
+        if cursor.is_some() {
+            // In-place cursor stamping mutates the back buffer directly; force full sync on next use.
+            self.buf_needs_full[back_idx] = true;
+        }
+
         let back = &mut self.buffers[back_idx];
         let pitch = back.pitch as usize;
-        back.map.copy_argb8888_rows(pixels, w, h, pitch);
+        if self.buf_needs_full[back_idx] {
+            back.map.copy_argb8888_rows(pixels, w, h, pitch);
+            self.buf_needs_full[back_idx] = false;
+            self.buf_dirty[back_idx] = None;
+        } else if let Some(rect) = self.buf_dirty[back_idx].take() {
+            back.map.copy_argb8888_rect(pixels, w, h, pitch, rect);
+        }
         if let Some((px, py, scale)) = cursor {
             back.map
                 .draw_cursor_overlay(w as u32, h as u32, pitch, px, py, scale);
+            self.buf_needs_full[back_idx] = true;
         }
 
         let fb_id = back.fb_id;
         if !self.modeset_done {
-            self.node
-                .set_crtc(self.crtc_id, fb_id, &[self.connector_id], Some(self.mode))?;
-            self.modeset_done = true;
-            self.front_idx = back_idx;
-            self.rotate_dmabuf_fb(None);
+            match self
+                .node
+                .set_crtc(self.crtc_id, fb_id, &[self.connector_id], Some(self.mode))
+            {
+                Ok(()) => {
+                    self.modeset_done = true;
+                    self.connector_disconnected = false;
+                    self.front_idx = back_idx;
+                    self.rotate_dmabuf_fb(None);
+                }
+                Err(_) => {
+                    self.connector_disconnected = true;
+                    self.buf_needs_full = [true, true];
+                    self.buf_dirty = [None, None];
+                }
+            }
         } else {
             match self.node.page_flip(self.crtc_id, fb_id, 0) {
                 Ok(()) => {
@@ -233,14 +411,23 @@ impl KmsScanoutSink {
                 // EBUSY (16): previous page flip still pending vblank; avoid blocking SETCRTC stutter.
                 Err(e) if e.raw_os_error() == Some(16) => {}
                 Err(_) => {
-                    self.node.set_crtc(
+                    match self.node.set_crtc(
                         self.crtc_id,
                         fb_id,
                         &[self.connector_id],
                         Some(self.mode),
-                    )?;
-                    self.front_idx = back_idx;
-                    self.rotate_dmabuf_fb(None);
+                    ) {
+                        Ok(()) => {
+                            self.front_idx = back_idx;
+                            self.rotate_dmabuf_fb(None);
+                        }
+                        Err(_) => {
+                            self.modeset_done = false;
+                            self.connector_disconnected = true;
+                            self.buf_needs_full = [true, true];
+                            self.buf_dirty = [None, None];
+                        }
+                    }
                 }
             }
         }
@@ -253,6 +440,10 @@ impl KmsScanoutSink {
     }
 
     fn rotate_dmabuf_fb(&mut self, next: Option<ImportedFb>) {
+        if next.is_some() {
+            self.buf_needs_full = [true, true];
+            self.buf_dirty = [None, None];
+        }
         if let Some(old) = self.retiring_dmabuf_fb.take() {
             self.destroy_imported_fb(old);
         }
@@ -372,6 +563,8 @@ impl KmsScanoutSink {
             self.destroy_imported_fb(fb);
         }
         self.modeset_done = false;
+        self.buf_needs_full = [true, true];
+        self.buf_dirty = [None, None];
         let _ = self.node.drop_master();
     }
 
@@ -379,6 +572,8 @@ impl KmsScanoutSink {
     pub fn resume_from_vt_switch(&mut self) -> io::Result<()> {
         self.node.set_master()?;
         self.modeset_done = false;
+        self.buf_needs_full = [true, true];
+        self.buf_dirty = [None, None];
         Ok(())
     }
 }

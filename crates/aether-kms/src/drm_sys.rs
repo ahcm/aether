@@ -13,6 +13,8 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
+use aether_wire::Rect;
+
 const O_RDWR: i32 = 2;
 const O_CLOEXEC: i32 = 0o2000000;
 const PROT_READ: i32 = 0x1;
@@ -41,6 +43,8 @@ pub const DRM_MODE_CONNECTED: u32 = 1;
 pub const DRM_MODE_TYPE_PREFERRED: u32 = 1 << 3;
 pub const DRM_MODE_PAGE_FLIP_EVENT: u32 = 0x01;
 pub const DRM_MODE_FB_MODIFIERS: u32 = 1 << 1;
+pub const DRM_MODE_OBJECT_CRTC: u32 = 0xcccc_cccc;
+pub const DRM_MODE_OBJECT_CONNECTOR: u32 = 0xc0c0_c0c0;
 
 pub const DRM_MODE_ATOMIC_TEST_ONLY: u32 = 0x0100;
 pub const DRM_MODE_ATOMIC_NONBLOCK: u32 = 0x0200;
@@ -307,6 +311,51 @@ pub struct DrmPrimeHandle {
     pub fd: i32,
 }
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct DrmModeGetProperty {
+    pub values_ptr: u64,
+    pub enum_blob_ptr: u64,
+    pub prop_id: u32,
+    pub flags: u32,
+    pub name: [u8; 32],
+    pub count_values: u32,
+    pub count_enum_blobs: u32,
+}
+
+impl Default for DrmModeGetProperty {
+    fn default() -> Self {
+        Self {
+            values_ptr: 0,
+            enum_blob_ptr: 0,
+            prop_id: 0,
+            flags: 0,
+            name: [0u8; 32],
+            count_values: 0,
+            count_enum_blobs: 0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DrmModeObjGetProperties {
+    pub props_ptr: u64,
+    pub prop_values_ptr: u64,
+    pub count_props: u32,
+    pub obj_id: u32,
+    pub obj_type: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DrmModeObjSetProperty {
+    pub value: u64,
+    pub prop_id: u32,
+    pub obj_id: u32,
+    pub obj_type: u32,
+}
+
 pub const DRM_IOCTL_GEM_CLOSE: u64 = drm_iow::<DrmGemClose>(0x09);
 pub const DRM_IOCTL_SET_MASTER: u64 = ioc(0, DRM_IOCTL_BASE, 0x1E, 0);
 pub const DRM_IOCTL_DROP_MASTER: u64 = ioc(0, DRM_IOCTL_BASE, 0x1F, 0);
@@ -317,12 +366,15 @@ pub const DRM_IOCTL_MODE_GETCRTC: u64 = drm_iowr::<DrmModeCrtc>(0xA1);
 pub const DRM_IOCTL_MODE_SETCRTC: u64 = drm_iowr::<DrmModeCrtc>(0xA2);
 pub const DRM_IOCTL_MODE_GETENCODER: u64 = drm_iowr::<DrmModeGetEncoder>(0xA6);
 pub const DRM_IOCTL_MODE_GETCONNECTOR: u64 = drm_iowr::<DrmModeGetConnector>(0xA7);
+pub const DRM_IOCTL_MODE_GETPROPERTY: u64 = drm_iowr::<DrmModeGetProperty>(0xAA);
 pub const DRM_IOCTL_MODE_RMFB: u64 = drm_iowr::<u32>(0xAF);
 pub const DRM_IOCTL_MODE_PAGE_FLIP: u64 = drm_iowr::<DrmModeCrtcPageFlip>(0xB0);
 pub const DRM_IOCTL_MODE_CREATE_DUMB: u64 = drm_iowr::<DrmModeCreateDumb>(0xB2);
 pub const DRM_IOCTL_MODE_MAP_DUMB: u64 = drm_iowr::<DrmModeMapDumb>(0xB3);
 pub const DRM_IOCTL_MODE_DESTROY_DUMB: u64 = drm_iowr::<DrmModeDestroyDumb>(0xB4);
 pub const DRM_IOCTL_MODE_ADDFB2: u64 = drm_iowr::<DrmModeFbCmd2>(0xB8);
+pub const DRM_IOCTL_MODE_OBJ_GETPROPERTIES: u64 = drm_iowr::<DrmModeObjGetProperties>(0xB9);
+pub const DRM_IOCTL_MODE_OBJ_SETPROPERTY: u64 = drm_iowr::<DrmModeObjSetProperty>(0xBA);
 pub const DRM_IOCTL_MODE_ATOMIC: u64 = drm_iowr::<DrmModeAtomic>(0xBC);
 pub const DRM_IOCTL_SYNCOBJ_CREATE: u64 = drm_iowr::<DrmSyncobjCreate>(0xBF);
 pub const DRM_IOCTL_SYNCOBJ_DESTROY: u64 = drm_iowr::<DrmSyncobjDestroy>(0xC0);
@@ -380,6 +432,47 @@ impl DumbBufferMap {
                         pixels[y * width..].as_ptr().cast::<u8>(),
                         self.ptr.add(dst_off),
                         row_bytes,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Damage-clipped scanline memcpy of ARGB8888 pixels into mapped KMS scanout memory.
+    pub fn copy_argb8888_rect(
+        &mut self,
+        pixels: &[u32],
+        width: usize,
+        height: usize,
+        pitch: usize,
+        rect: Rect,
+    ) {
+        let x0 = rect.x.clamp(0, width as i32) as usize;
+        let y0 = rect.y.clamp(0, height as i32) as usize;
+        let x1 = rect
+            .x
+            .saturating_add(rect.width as i32)
+            .clamp(0, width as i32) as usize;
+        let y1 = rect
+            .y
+            .saturating_add(rect.height as i32)
+            .clamp(0, height as i32) as usize;
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        if x0 == 0 && y0 == 0 && x1 == width && y1 == height {
+            self.copy_argb8888_rows(pixels, width, height, pitch);
+            return;
+        }
+        let span_bytes = (x1 - x0) * 4;
+        for y in y0..y1 {
+            let dst_off = y * pitch + x0 * 4;
+            if dst_off + span_bytes <= self.len {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        pixels[y * width + x0..].as_ptr().cast::<u8>(),
+                        self.ptr.add(dst_off),
+                        span_bytes,
                     );
                 }
             }
@@ -856,6 +949,66 @@ impl DrmNode {
     pub fn rm_fb(&self, mut fb_id: u32) -> io::Result<()> {
         self.do_ioctl(DRM_IOCTL_MODE_RMFB, &mut fb_id)
     }
+
+    pub fn find_object_property(
+        &self,
+        obj_id: u32,
+        obj_type: u32,
+        target_name: &str,
+    ) -> io::Result<Option<(u32, u64)>> {
+        let mut req = DrmModeObjGetProperties {
+            props_ptr: 0,
+            prop_values_ptr: 0,
+            count_props: 0,
+            obj_id,
+            obj_type,
+        };
+        self.do_ioctl(DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &mut req)?;
+        if req.count_props == 0 {
+            return Ok(None);
+        }
+        let mut props = vec![0u32; req.count_props as usize];
+        let mut values = vec![0u64; req.count_props as usize];
+        req.props_ptr = props.as_mut_ptr() as u64;
+        req.prop_values_ptr = values.as_mut_ptr() as u64;
+        self.do_ioctl(DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &mut req)?;
+        let count = (req.count_props as usize).min(props.len());
+        for i in 0..count {
+            let mut gp = DrmModeGetProperty {
+                prop_id: props[i],
+                ..Default::default()
+            };
+            if self.do_ioctl(DRM_IOCTL_MODE_GETPROPERTY, &mut gp).is_ok() {
+                let nul = gp
+                    .name
+                    .iter()
+                    .position(|&b| b == 0)
+                    .unwrap_or(gp.name.len());
+                if let Ok(name) = std::str::from_utf8(&gp.name[..nul]) {
+                    if name == target_name {
+                        return Ok(Some((props[i], values[i])));
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn set_object_property(
+        &self,
+        obj_id: u32,
+        obj_type: u32,
+        prop_id: u32,
+        value: u64,
+    ) -> io::Result<()> {
+        let mut req = DrmModeObjSetProperty {
+            value,
+            prop_id,
+            obj_id,
+            obj_type,
+        };
+        self.do_ioctl(DRM_IOCTL_MODE_OBJ_SETPROPERTY, &mut req)
+    }
 }
 
 /// Returns the Linux `dev_t` (`st_rdev`) of a DRM device node such as `/dev/dri/renderD128`.
@@ -889,7 +1042,13 @@ mod tests {
     fn prime_and_gem_close_abi_matches_linux_headers() {
         assert_eq!(size_of::<DrmGemClose>(), 8);
         assert_eq!(size_of::<DrmPrimeHandle>(), 12);
+        assert_eq!(size_of::<DrmModeGetProperty>(), 64);
+        assert_eq!(size_of::<DrmModeObjGetProperties>(), 32);
+        assert_eq!(size_of::<DrmModeObjSetProperty>(), 24);
         assert_eq!(DRM_IOCTL_GEM_CLOSE, 0x4008_6409);
         assert_eq!(DRM_IOCTL_PRIME_FD_TO_HANDLE, 0xC00C_642E);
+        assert_eq!(DRM_IOCTL_MODE_GETPROPERTY, 0xC040_64AA);
+        assert_eq!(DRM_IOCTL_MODE_OBJ_GETPROPERTIES, 0xC020_64B9);
+        assert_eq!(DRM_IOCTL_MODE_OBJ_SETPROPERTY, 0xC018_64BA);
     }
 }

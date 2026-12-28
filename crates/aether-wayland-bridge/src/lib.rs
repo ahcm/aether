@@ -406,6 +406,7 @@ struct WaylandClientSession {
     keyboard_entered_surface: Option<u32>,
     data_device_id: Option<u32>,
     primary_device_id: Option<u32>,
+    last_native_clip: Option<(String, Vec<u8>)>,
     last_xkb_mods: u32,
     last_layout_poll: Instant,
     serial: u32,
@@ -895,26 +896,50 @@ impl WaylandClientSession {
         }
     }
 
+    fn push_inline_selection_offer(&mut self, kind: SelectionKind, mime: &str, data: Vec<u8>) {
+        let (dev_id, sel_opcode, offer_obj) = match kind {
+            SelectionKind::Clipboard => (self.data_device_id, 5u16, WlObject::DataOffer),
+            SelectionKind::Primary => (
+                self.primary_device_id,
+                1u16,
+                WlObject::PrimarySelectionOffer,
+            ),
+        };
+        let Some(dev_id) = dev_id else {
+            return;
+        };
+        let offer_id = self.alloc_server_id();
+        self.objects.insert(offer_id, offer_obj);
+        match kind {
+            SelectionKind::Clipboard => {
+                self.data_offers
+                    .insert(offer_id, DataOfferState::Inline { data });
+            }
+            SelectionKind::Primary => {
+                self.primary_offers
+                    .insert(offer_id, DataOfferState::Inline { data });
+            }
+        }
+        let mut a1 = Vec::new();
+        wl_put_u32(&mut a1, offer_id);
+        self.send_event(dev_id, 0, &a1);
+
+        let mut a2 = Vec::new();
+        wl_put_str(&mut a2, mime);
+        self.send_event(offer_id, 0, &a2);
+
+        let mut a3 = Vec::new();
+        wl_put_u32(&mut a3, offer_id);
+        self.send_event(dev_id, sel_opcode, &a3);
+    }
+
     fn push_clipboard_selection_offer(&mut self) {
-        let (Some(dd_id), Some(cr_h)) = (self.data_device_id, self.aether_clip_read) else {
+        let Some(cr_h) = self.aether_clip_read else {
             return;
         };
         if let Ok(Some((mime, data))) = self.aether_cc.get_clipboard(cr_h) {
-            let offer_id = self.alloc_server_id();
-            self.objects.insert(offer_id, WlObject::DataOffer);
-            self.data_offers
-                .insert(offer_id, DataOfferState::Inline { data });
-            let mut a1 = Vec::new();
-            wl_put_u32(&mut a1, offer_id);
-            self.send_event(dd_id, 0, &a1);
-
-            let mut a2 = Vec::new();
-            wl_put_str(&mut a2, &mime);
-            self.send_event(offer_id, 0, &a2);
-
-            let mut a3 = Vec::new();
-            wl_put_u32(&mut a3, offer_id);
-            self.send_event(dd_id, 5, &a3);
+            self.last_native_clip = Some((mime.clone(), data.clone()));
+            self.push_inline_selection_offer(SelectionKind::Clipboard, &mime, data);
         }
     }
 
@@ -1022,9 +1047,26 @@ impl WaylandClientSession {
             }
         }
 
-        // Propagate compositor tiling resizes, focus transitions, and WM close requests at 20Hz.
+        // Propagate compositor tiling resizes, focus transitions, native clipboard updates, and WM close requests at 20Hz.
         if self.last_layout_poll.elapsed() >= std::time::Duration::from_millis(50) {
             self.last_layout_poll = Instant::now();
+            if let Some(cr_h) = self.aether_clip_read {
+                if self.data_device_id.is_some() || self.primary_device_id.is_some() {
+                    if let Ok(Some((mime, data))) = self.aether_cc.get_clipboard(cr_h) {
+                        if !data.starts_with(b"wl-selection:")
+                            && self.last_native_clip.as_ref() != Some(&(mime.clone(), data.clone()))
+                        {
+                            self.last_native_clip = Some((mime.clone(), data.clone()));
+                            self.push_inline_selection_offer(
+                                SelectionKind::Clipboard,
+                                &mime,
+                                data.clone(),
+                            );
+                            self.push_inline_selection_offer(SelectionKind::Primary, &mime, data);
+                        }
+                    }
+                }
+            }
             let toplevel_checks: Vec<(
                 u32,
                 Handle,
@@ -2560,19 +2602,25 @@ impl WaylandClientSession {
             (WlObject::PrimarySelectionOffer, 0) => {
                 let mime = wl_get_str(payload, &mut off).unwrap_or_default();
                 if let Some(fd) = self.rx_fds.pop_front() {
-                    if let Some(DataOfferState::WaylandSource {
-                        owner_session_id,
-                        source_id,
-                        kind,
-                    }) = self.primary_offers.get(&obj_id)
-                    {
-                        self.selection_cmds.push(SelectionCmd::Receive {
-                            kind: *kind,
-                            owner_session_id: *owner_session_id,
-                            source_id: *source_id,
-                            mime,
-                            fd,
-                        });
+                    match self.primary_offers.get(&obj_id) {
+                        Some(DataOfferState::Inline { data }) => {
+                            let mut file = File::from(fd);
+                            let _ = file.write_all(data);
+                        }
+                        Some(DataOfferState::WaylandSource {
+                            owner_session_id,
+                            source_id,
+                            kind,
+                        }) => {
+                            self.selection_cmds.push(SelectionCmd::Receive {
+                                kind: *kind,
+                                owner_session_id: *owner_session_id,
+                                source_id: *source_id,
+                                mime,
+                                fd,
+                            });
+                        }
+                        None => {}
                     }
                 }
             }
@@ -3588,6 +3636,7 @@ impl WaylandBridgeServer {
             keyboard_entered_surface: None,
             data_device_id: None,
             primary_device_id: None,
+            last_native_clip: None,
             last_xkb_mods: 0,
             last_layout_poll: Instant::now() - std::time::Duration::from_secs(1),
             serial: 1,

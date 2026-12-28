@@ -3,6 +3,8 @@
 //! VT100/ANSI/xterm terminal grid, escape parser, ARGB8888 HiDPI renderer,
 //! and Linux evdev key-to-ANSI encoder.
 
+use std::collections::VecDeque;
+
 use aether_input::{MOD_ALT, MOD_ALTGR, MOD_CTRL, MOD_SHIFT};
 
 use crate::font::{GLYPH_H, GLYPH_W, glyph_8x12};
@@ -10,6 +12,9 @@ use crate::font::{GLYPH_H, GLYPH_W, glyph_8x12};
 pub const DEFAULT_BG: u32 = 0xFF0F_172A;
 pub const DEFAULT_FG: u32 = 0xFFE2_E8F0;
 pub const CURSOR_COLOR: u32 = 0xFF38_BDF8;
+pub const SELECTION_BG: u32 = 0xFF25_63EB;
+pub const SELECTION_FG: u32 = 0xFFFF_FFFF;
+const MAX_SCROLLBACK_LINES: usize = 2000;
 
 const ANSI_16: [u32; 16] = [
     0xFF1E_293B, // 0 black
@@ -81,6 +86,9 @@ pub struct TerminalGrid {
     pub cols: usize,
     pub rows: usize,
     cells: Vec<Cell>,
+    scrollback: VecDeque<Vec<Cell>>,
+    pub scroll_offset: usize,
+    pub selection: Option<((usize, usize), (usize, usize))>,
     alt_cells: Option<(Vec<Cell>, usize, usize)>,
     pub cur_col: usize,
     pub cur_row: usize,
@@ -110,6 +118,9 @@ impl TerminalGrid {
             cols,
             rows,
             cells: vec![Cell::default(); cols * rows],
+            scrollback: VecDeque::new(),
+            scroll_offset: 0,
+            selection: None,
             alt_cells: None,
             cur_col: 0,
             cur_row: 0,
@@ -154,6 +165,129 @@ impl TerminalGrid {
         self.scroll_top = 0;
         self.scroll_bottom = new_rows - 1;
         self.wrap_next = false;
+        self.scroll_offset = self.scroll_offset.min(self.scrollback.len());
+        self.selection = None;
+    }
+
+    pub fn is_alt_screen(&self) -> bool {
+        self.alt_cells.is_some()
+    }
+
+    pub fn scroll_view(&mut self, delta_lines: i32) {
+        if self.alt_cells.is_some() {
+            self.scroll_offset = 0;
+            return;
+        }
+        let max_off = self.scrollback.len();
+        let next = if delta_lines >= 0 {
+            self.scroll_offset.saturating_add(delta_lines as usize).min(max_off)
+        } else {
+            self.scroll_offset.saturating_sub(delta_lines.unsigned_abs() as usize)
+        };
+        if next != self.scroll_offset {
+            self.scroll_offset = next;
+            self.selection = None;
+        }
+    }
+
+    pub fn reset_scroll(&mut self) {
+        self.scroll_offset = 0;
+    }
+
+    pub fn visible_cell(&self, col: usize, row: usize) -> Cell {
+        if col >= self.cols || row >= self.rows {
+            return Cell::default();
+        }
+        if self.alt_cells.is_some() || self.scroll_offset == 0 {
+            return self.cells[row * self.cols + col];
+        }
+        let sb_len = self.scrollback.len();
+        let off = self.scroll_offset.min(sb_len);
+        let start = sb_len - off;
+        let virt = start + row;
+        if virt < sb_len {
+            self.scrollback[virt].get(col).copied().unwrap_or_default()
+        } else {
+            let live_row = virt - sb_len;
+            if live_row < self.rows {
+                self.cells[live_row * self.cols + col]
+            } else {
+                Cell::default()
+            }
+        }
+    }
+
+    pub fn set_selection(&mut self, anchor: (usize, usize), end: (usize, usize)) {
+        let a = (anchor.0.min(self.cols - 1), anchor.1.min(self.rows - 1));
+        let b = (end.0.min(self.cols - 1), end.1.min(self.rows - 1));
+        self.selection = Some((a, b));
+    }
+
+    pub fn select_word_at(&mut self, col: usize, row: usize) {
+        let col = col.min(self.cols - 1);
+        let row = row.min(self.rows - 1);
+        let is_word = |c: char| !c.is_whitespace() && !matches!(c, '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | '"' | '\'' | ',' | ';');
+        let ch = self.visible_cell(col, row).ch;
+        if !is_word(ch) {
+            self.set_selection((col, row), (col, row));
+            return;
+        }
+        let mut c0 = col;
+        while c0 > 0 && is_word(self.visible_cell(c0 - 1, row).ch) {
+            c0 -= 1;
+        }
+        let mut c1 = col;
+        while c1 + 1 < self.cols && is_word(self.visible_cell(c1 + 1, row).ch) {
+            c1 += 1;
+        }
+        self.set_selection((c0, row), (c1, row));
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.selection = None;
+    }
+
+    fn normalized_selection(&self) -> Option<((usize, usize), (usize, usize))> {
+        let (a, b) = self.selection?;
+        if (a.1, a.0) <= (b.1, b.0) {
+            Some((a, b))
+        } else {
+            Some((b, a))
+        }
+    }
+
+    pub fn is_selected(&self, col: usize, row: usize) -> bool {
+        let Some(((c0, r0), (c1, r1))) = self.normalized_selection() else {
+            return false;
+        };
+        if row < r0 || row > r1 {
+            return false;
+        }
+        if r0 == r1 {
+            col >= c0 && col <= c1
+        } else if row == r0 {
+            col >= c0
+        } else if row == r1 {
+            col <= c1
+        } else {
+            true
+        }
+    }
+
+    pub fn selected_text(&self) -> Option<String> {
+        let ((c0, r0), (c1, r1)) = self.normalized_selection()?;
+        let mut lines = Vec::with_capacity(r1 - r0 + 1);
+        for r in r0..=r1 {
+            let start_c = if r == r0 { c0 } else { 0 };
+            let end_c = if r == r1 { c1 } else { self.cols - 1 };
+            let mut line = String::with_capacity(end_c.saturating_sub(start_c) + 1);
+            for c in start_c..=end_c {
+                line.push(self.visible_cell(c, r).ch);
+            }
+            lines.push(line.trim_end().to_owned());
+        }
+        let text = lines.join("\n");
+        if text.is_empty() { None } else { Some(text) }
     }
 
     pub fn take_replies(&mut self) -> Vec<u8> {
@@ -358,6 +492,19 @@ impl TerminalGrid {
             return;
         }
         let n = n.min(bot - top + 1);
+        if self.alt_cells.is_none() && top == 0 && bot + 1 == self.rows {
+            for r in 0..n {
+                let off = r * self.cols;
+                self.scrollback
+                    .push_back(self.cells[off..off + self.cols].to_vec());
+                if self.scrollback.len() > MAX_SCROLLBACK_LINES {
+                    self.scrollback.pop_front();
+                }
+            }
+            if self.scroll_offset > 0 {
+                self.scroll_offset = (self.scroll_offset + n).min(self.scrollback.len());
+            }
+        }
         let blank = self.blank_cell();
         for r in top..=bot.saturating_sub(n) {
             let dst = r * self.cols;
@@ -672,14 +819,20 @@ impl TerminalGrid {
                 if x0 >= w {
                     break;
                 }
-                let cell = self.cells[row * self.cols + col];
-                let is_cursor = self.cursor_visible && row == self.cur_row && col == self.cur_col;
-                let (mut fg, mut bg) = if cell.reverse {
+                let cell = self.visible_cell(col, row);
+                let is_cursor = self.cursor_visible
+                    && self.scroll_offset == 0
+                    && row == self.cur_row
+                    && col == self.cur_col;
+                let selected = self.is_selected(col, row);
+                let (mut fg, mut bg) = if selected {
+                    (SELECTION_FG, SELECTION_BG)
+                } else if cell.reverse {
                     (cell.bg, cell.fg)
                 } else {
                     (cell.fg, cell.bg)
                 };
-                if is_cursor && focused {
+                if is_cursor && focused && !selected {
                     bg = CURSOR_COLOR;
                     fg = DEFAULT_BG;
                 }
@@ -997,5 +1150,17 @@ mod tests {
             evdev_key_to_ansi_layout(26, 0, false, de),
             Some("ü".as_bytes().to_vec())
         );
+
+        // Scrollback history + mouse selection extraction.
+        assert_eq!(grid.scroll_offset, 0);
+        grid.scroll_view(1);
+        assert_eq!(grid.scroll_offset, 1);
+        grid.set_selection((0, 0), (10, 0));
+        assert_eq!(grid.selected_text().as_deref(), Some("hello world"));
+        grid.select_word_at(7, 0);
+        assert_eq!(grid.selected_text().as_deref(), Some("world"));
+        grid.reset_scroll();
+        grid.set_selection((0, 0), (4, 1));
+        assert_eq!(grid.selected_text().as_deref(), Some("line2\nline3"));
     }
 }
