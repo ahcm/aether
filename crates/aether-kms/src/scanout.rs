@@ -64,6 +64,8 @@ pub struct KmsScanoutSink {
     buf_dirty: [Option<Rect>; 2],
     active_dmabuf_fb: Option<ImportedFb>,
     retiring_dmabuf_fb: Option<ImportedFb>,
+    gpu_fbs: Option<[ImportedFb; 2]>,
+    gpu_front_slot: Option<usize>,
     hw_cursor: Option<HwCursor>,
     modeset_done: bool,
     connector_disconnected: bool,
@@ -262,6 +264,8 @@ impl KmsScanoutSink {
             buf_dirty: [None, None],
             active_dmabuf_fb: None,
             retiring_dmabuf_fb: None,
+            gpu_fbs: None,
+            gpu_front_slot: None,
             hw_cursor,
             modeset_done: false,
             connector_disconnected: false,
@@ -399,7 +403,10 @@ impl KmsScanoutSink {
         if !same_res.is_empty() {
             self.mode = select_best_mode(&same_res, self.preferred_hz);
         }
-        let fb_id = self.buffers[self.front_idx].fb_id;
+        let fb_id = match (self.gpu_front_slot, &self.gpu_fbs) {
+            (Some(s), Some(fbs)) => fbs[s & 1].fb_id,
+            _ => self.buffers[self.front_idx].fb_id,
+        };
         if self
             .node
             .set_crtc(self.crtc_id, fb_id, &[self.connector_id], Some(self.mode))
@@ -473,6 +480,7 @@ impl KmsScanoutSink {
         }
 
         let fb_id = back.fb_id;
+        self.gpu_front_slot = None;
         if !self.modeset_done {
             match self
                 .node
@@ -532,12 +540,124 @@ impl KmsScanoutSink {
         if next.is_some() {
             self.buf_needs_full = [true, true];
             self.buf_dirty = [None, None];
+            self.gpu_front_slot = None;
         }
         if let Some(old) = self.retiring_dmabuf_fb.take() {
             self.destroy_imported_fb(old);
         }
         self.retiring_dmabuf_fb = self.active_dmabuf_fb.take();
         self.active_dmabuf_fb = next;
+    }
+
+    /// Registers a persistent pair of Vulkan-exported VRAM DMA-BUFs as KMS framebuffers once
+    /// at startup for zero-readback GPU-direct scanout flips (`present_gpu_fb`).
+    #[allow(clippy::type_complexity)]
+    pub fn register_gpu_scanout_buffers(
+        &mut self,
+        bufs: [(BorrowedFd<'_>, u32, u32, u32, u32, u32, u64); 2],
+    ) -> io::Result<()> {
+        let mut imported: Vec<ImportedFb> = Vec::with_capacity(2);
+        for (fd, width, height, fourcc_code, stride, offset, modifier) in bufs {
+            if width != self.width() || height != self.height() {
+                for fb in imported {
+                    self.destroy_imported_fb(fb);
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "gpu scanout buffer dimensions do not match KMS mode",
+                ));
+            }
+            let handle = match self.node.prime_fd_to_handle(fd) {
+                Ok(h) => h,
+                Err(e) => {
+                    for fb in imported {
+                        self.destroy_imported_fb(fb);
+                    }
+                    return Err(e);
+                }
+            };
+            let fb_id = match self
+                .node
+                .add_fb2_with_modifier(width, height, fourcc_code, handle, stride, offset, modifier)
+            {
+                Ok(id) => id,
+                Err(e) => {
+                    let _ = self.node.gem_close(handle);
+                    for fb in imported {
+                        self.destroy_imported_fb(fb);
+                    }
+                    return Err(e);
+                }
+            };
+            imported.push(ImportedFb { handle, fb_id });
+        }
+        if let Some(old) = self.gpu_fbs.take() {
+            for fb in old {
+                self.destroy_imported_fb(fb);
+            }
+        }
+        let mut it = imported.into_iter();
+        self.gpu_fbs = Some([it.next().unwrap(), it.next().unwrap()]);
+        Ok(())
+    }
+
+    /// Flips a pre-registered Vulkan VRAM framebuffer (`slot = 0 | 1`) directly onto the CRTC.
+    /// Returns `Ok(true)` when accepted, `Ok(false)` on `EBUSY` (previous flip still pending).
+    pub fn present_gpu_fb(&mut self, slot: usize) -> io::Result<bool> {
+        let idx = slot & 1;
+        let fb_id = self
+            .gpu_fbs
+            .as_ref()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no gpu scanout buffers"))?[idx]
+            .fb_id;
+        self.buf_needs_full = [true, true];
+        self.buf_dirty = [None, None];
+        if !self.modeset_done {
+            match self
+                .node
+                .set_crtc(self.crtc_id, fb_id, &[self.connector_id], Some(self.mode))
+            {
+                Ok(()) => {
+                    self.modeset_done = true;
+                    self.connector_disconnected = false;
+                    self.gpu_front_slot = Some(idx);
+                    self.rotate_dmabuf_fb(None);
+                    self.apply_hardware_cursor_state();
+                    Ok(true)
+                }
+                Err(e) => {
+                    self.connector_disconnected = true;
+                    Err(e)
+                }
+            }
+        } else {
+            match self.node.page_flip(self.crtc_id, fb_id, 0) {
+                Ok(()) => {
+                    self.gpu_front_slot = Some(idx);
+                    self.rotate_dmabuf_fb(None);
+                    Ok(true)
+                }
+                Err(e) if e.raw_os_error() == Some(16) => Ok(false),
+                Err(_) => match self.node.set_crtc(
+                    self.crtc_id,
+                    fb_id,
+                    &[self.connector_id],
+                    Some(self.mode),
+                ) {
+                    Ok(()) => {
+                        self.gpu_front_slot = Some(idx);
+                        self.rotate_dmabuf_fb(None);
+                        self.apply_hardware_cursor_state();
+                        Ok(true)
+                    }
+                    Err(e) => {
+                        self.modeset_done = false;
+                        self.connector_disconnected = true;
+                        Err(e)
+                    }
+                },
+            }
+        }
     }
 
     /// Zero-copy direct KMS scanout of an imported GPU DMA-BUF onto the active CRTC.
@@ -774,6 +894,11 @@ impl Drop for KmsScanoutSink {
         }
         if let Some(fb) = self.active_dmabuf_fb.take() {
             self.destroy_imported_fb(fb);
+        }
+        if let Some(fbs) = self.gpu_fbs.take() {
+            for fb in fbs {
+                self.destroy_imported_fb(fb);
+            }
         }
         for fb in &self.buffers {
             let _ = self.node.rm_fb(fb.fb_id);

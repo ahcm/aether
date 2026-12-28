@@ -69,6 +69,7 @@ fn main() -> std::io::Result<()> {
         .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"));
     let mut use_gpu = false;
     let mut no_direct_scanout = false;
+    let mut no_gpu_scanout = false;
     let mut no_xwayland = false;
     let mut evdev_devs: Vec<String> = Vec::new();
     let mut exec_cmds: Vec<String> = Vec::new();
@@ -96,6 +97,7 @@ fn main() -> std::io::Result<()> {
             "--natural-scroll" => natural_scroll = true,
             "--gpu" => use_gpu = true,
             "--no-direct-scanout" => no_direct_scanout = true,
+            "--no-gpu-scanout" => no_gpu_scanout = true,
             "--no-xwayland" => no_xwayland = true,
             "--evdev" => {
                 if let Some(v) = args.next() {
@@ -192,6 +194,9 @@ fn main() -> std::io::Result<()> {
     }
     if no_direct_scanout {
         comp_cmd.arg("--no-direct-scanout");
+    }
+    if no_gpu_scanout {
+        comp_cmd.arg("--no-gpu-scanout");
     }
     if let Some(ref hz) = refresh_hz {
         comp_cmd.args(["--refresh", hz]);

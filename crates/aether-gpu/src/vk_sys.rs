@@ -3,6 +3,7 @@
 //!
 //! Verified against `/usr/include/vulkan/vulkan_core.h` (Vulkan 1.4 x86_64 ABI).
 
+use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::io;
 use std::mem::{transmute, zeroed};
@@ -10,6 +11,7 @@ use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::ptr;
 
 use aether_kms::{DmaBufDesc, fourcc, modifier};
+use aether_wire::Rect;
 
 const RTLD_NOW: i32 = 2;
 const RTLD_LOCAL: i32 = 0;
@@ -46,12 +48,19 @@ const VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER: u32 = 45;
 const VK_STRUCTURE_TYPE_MEMORY_BARRIER: u32 = 46;
 const VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2: u32 = 1_000_059_002;
 const VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO: u32 = 1_000_072_001;
+const VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO: u32 = 1_000_072_002;
 const VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR: u32 = 1_000_074_000;
+const VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR: u32 = 1_000_074_002;
 const VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO: u32 = 1_000_127_001;
 const VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT: u32 = 1_000_158_000;
+const VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT: u32 = 1_000_158_003;
 const VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT: u32 = 1_000_158_004;
+const VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_PROPERTIES_EXT: u32 = 1_000_158_005;
 
+const VK_FORMAT_FEATURE_BLIT_SRC_BIT: u32 = 0x0000_0400;
+const VK_FORMAT_FEATURE_BLIT_DST_BIT: u32 = 0x0000_0800;
 const VK_FORMAT_FEATURE_TRANSFER_SRC_BIT: u32 = 0x0000_4000;
+const VK_FORMAT_FEATURE_TRANSFER_DST_BIT: u32 = 0x0000_8000;
 
 const VK_QUEUE_GRAPHICS_BIT: u32 = 0x1;
 const VK_QUEUE_TRANSFER_BIT: u32 = 0x4;
@@ -59,6 +68,7 @@ const VK_FORMAT_R8G8B8A8_UNORM: i32 = 37;
 const VK_FORMAT_B8G8R8A8_UNORM: i32 = 44;
 const VK_IMAGE_TYPE_2D: i32 = 1;
 const VK_IMAGE_TILING_OPTIMAL: i32 = 0;
+const VK_IMAGE_TILING_LINEAR: i32 = 1;
 const VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT: i32 = 1_000_158_000;
 const VK_IMAGE_USAGE_TRANSFER_SRC_BIT: u32 = 0x1;
 const VK_IMAGE_USAGE_TRANSFER_DST_BIT: u32 = 0x2;
@@ -67,9 +77,11 @@ const VK_BUFFER_USAGE_TRANSFER_DST_BIT: u32 = 0x2;
 const VK_SHARING_MODE_EXCLUSIVE: i32 = 0;
 const VK_SAMPLE_COUNT_1_BIT: u32 = 1;
 const VK_IMAGE_LAYOUT_UNDEFINED: i32 = 0;
+const VK_IMAGE_LAYOUT_GENERAL: i32 = 1;
 const VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL: i32 = 6;
 const VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL: i32 = 7;
 const VK_IMAGE_ASPECT_COLOR_BIT: u32 = 1;
+const VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT: u32 = 0x80;
 const VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT: u32 = 0x1;
 const VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT: u32 = 0x2;
 const VK_MEMORY_PROPERTY_HOST_COHERENT_BIT: u32 = 0x4;
@@ -79,6 +91,7 @@ const VK_COMMAND_BUFFER_LEVEL_PRIMARY: i32 = 0;
 const VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT: u32 = 0x1;
 const VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT: u32 = 0x1;
 const VK_PIPELINE_STAGE_TRANSFER_BIT: u32 = 0x1000;
+const VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT: u32 = 0x2000;
 const VK_PIPELINE_STAGE_HOST_BIT: u32 = 0x4000;
 const VK_ACCESS_TRANSFER_READ_BIT: u32 = 0x0800;
 const VK_ACCESS_TRANSFER_WRITE_BIT: u32 = 0x1000;
@@ -116,6 +129,7 @@ pub fn dmabuf_is_ready(fd: BorrowedFd<'_>) -> bool {
     rc != 0
 }
 const VK_FILTER_NEAREST: i32 = 0;
+const VK_FILTER_LINEAR: i32 = 1;
 const VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT: u32 = 0x0000_0200;
 const VK_QUEUE_FAMILY_IGNORED: u32 = !0u32;
 
@@ -309,6 +323,13 @@ struct VkExternalMemoryImageCreateInfo {
 }
 
 #[repr(C)]
+struct VkImageSubresource {
+    aspect_mask: u32,
+    mip_level: u32,
+    array_layer: u32,
+}
+
+#[repr(C)]
 struct VkSubresourceLayout {
     offset: VkDeviceSize,
     size: VkDeviceSize,
@@ -318,12 +339,42 @@ struct VkSubresourceLayout {
 }
 
 #[repr(C)]
+struct VkImageDrmFormatModifierListCreateInfoEXT {
+    s_type: u32,
+    p_next: *const c_void,
+    drm_format_modifier_count: u32,
+    p_drm_format_modifiers: *const u64,
+}
+
+#[repr(C)]
 struct VkImageDrmFormatModifierExplicitCreateInfoEXT {
     s_type: u32,
     p_next: *const c_void,
     drm_format_modifier: u64,
     drm_format_modifier_plane_count: u32,
     p_plane_layouts: *const VkSubresourceLayout,
+}
+
+#[repr(C)]
+struct VkImageDrmFormatModifierPropertiesEXT {
+    s_type: u32,
+    p_next: *mut c_void,
+    drm_format_modifier: u64,
+}
+
+#[repr(C)]
+struct VkExportMemoryAllocateInfo {
+    s_type: u32,
+    p_next: *const c_void,
+    handle_types: u32,
+}
+
+#[repr(C)]
+struct VkMemoryGetFdInfoKHR {
+    s_type: u32,
+    p_next: *const c_void,
+    memory: VkDeviceMemory,
+    handle_type: u32,
 }
 
 #[repr(C)]
@@ -557,6 +608,22 @@ type PfnCmdCopyBufferToImage =
     unsafe extern "C" fn(VkCommandBuffer, VkBuffer, VkImage, i32, u32, *const VkBufferImageCopy);
 type PfnCmdCopyImageToBuffer =
     unsafe extern "C" fn(VkCommandBuffer, VkImage, i32, VkBuffer, u32, *const VkBufferImageCopy);
+type PfnGetImageSubresourceLayout = unsafe extern "C" fn(
+    VkDevice,
+    VkImage,
+    *const VkImageSubresource,
+    *mut VkSubresourceLayout,
+);
+type PfnGetMemoryFdKHR =
+    unsafe extern "C" fn(VkDevice, *const VkMemoryGetFdInfoKHR, *mut i32) -> VkResult;
+type PfnGetImageDrmFormatModifierPropertiesEXT = unsafe extern "C" fn(
+    VkDevice,
+    VkImage,
+    *mut VkImageDrmFormatModifierPropertiesEXT,
+) -> VkResult;
+type PfnGetDeviceProcAddr =
+    unsafe extern "C" fn(VkDevice, *const c_char) -> Option<unsafe extern "C" fn()>;
+
 type PfnCmdBlitImage = unsafe extern "C" fn(
     VkCommandBuffer,
     VkImage,
@@ -602,6 +669,9 @@ struct VkFns {
     cmd_copy_buf_to_img: PfnCmdCopyBufferToImage,
     cmd_copy_img_to_buf: PfnCmdCopyImageToBuffer,
     cmd_blit_img: PfnCmdBlitImage,
+    get_img_subresource_layout: PfnGetImageSubresourceLayout,
+    get_memory_fd: Option<PfnGetMemoryFdKHR>,
+    get_img_drm_modifier: Option<PfnGetImageDrmFormatModifierPropertiesEXT>,
 }
 
 #[derive(Debug, Clone)]
@@ -613,6 +683,7 @@ pub struct VulkanDeviceInfo {
     pub supports_drm_modifiers: bool,
     pub supports_timeline_semaphores: bool,
     pub supported_bgra8_modifiers: Vec<u64>,
+    pub supported_bgra8_dst_modifiers: Vec<u64>,
 }
 
 pub struct VulkanLayer<'a> {
@@ -822,6 +893,7 @@ impl VulkanDevice {
             props.api_version >= VK_API_VERSION_1_2 || has_ext("VK_KHR_timeline_semaphore");
 
         let mut supported_bgra8_modifiers = Vec::new();
+        let mut supported_bgra8_dst_modifiers = Vec::new();
         if supports_drm_modifiers {
             if let Ok(raw_fp2) = load_inst("vkGetPhysicalDeviceFormatProperties2") {
                 let get_fmt_props2: PfnGetPhysicalDeviceFormatProperties2 =
@@ -850,22 +922,41 @@ impl VulkanDevice {
                     unsafe { get_fmt_props2(phys, VK_FORMAT_B8G8R8A8_UNORM, &mut fp2) };
                     for m in mods {
                         if m.drm_format_modifier_plane_count == 1
-                            && (m.drm_format_modifier_tiling_features
-                                & VK_FORMAT_FEATURE_TRANSFER_SRC_BIT)
-                                != 0
                             && m.drm_format_modifier != modifier::INVALID
                         {
-                            supported_bgra8_modifiers.push(m.drm_format_modifier);
+                            let f = m.drm_format_modifier_tiling_features;
+                            if (f
+                                & (VK_FORMAT_FEATURE_TRANSFER_SRC_BIT
+                                    | VK_FORMAT_FEATURE_BLIT_SRC_BIT))
+                                == (VK_FORMAT_FEATURE_TRANSFER_SRC_BIT
+                                    | VK_FORMAT_FEATURE_BLIT_SRC_BIT)
+                            {
+                                supported_bgra8_modifiers.push(m.drm_format_modifier);
+                            }
+                            if (f
+                                & (VK_FORMAT_FEATURE_TRANSFER_DST_BIT
+                                    | VK_FORMAT_FEATURE_BLIT_DST_BIT))
+                                == (VK_FORMAT_FEATURE_TRANSFER_DST_BIT
+                                    | VK_FORMAT_FEATURE_BLIT_DST_BIT)
+                            {
+                                supported_bgra8_dst_modifiers.push(m.drm_format_modifier);
+                            }
                         }
                     }
                     // Prefer hardware tiled modifiers first, LINEAR as universal fallback.
                     supported_bgra8_modifiers.sort_by_key(|&m| (u8::from(m == modifier::LINEAR), m));
                     supported_bgra8_modifiers.dedup();
+                    supported_bgra8_dst_modifiers
+                        .sort_by_key(|&m| (u8::from(m == modifier::LINEAR), m));
+                    supported_bgra8_dst_modifiers.dedup();
                 }
             }
         }
         if !supported_bgra8_modifiers.contains(&modifier::LINEAR) {
             supported_bgra8_modifiers.push(modifier::LINEAR);
+        }
+        if !supported_bgra8_dst_modifiers.contains(&modifier::LINEAR) {
+            supported_bgra8_dst_modifiers.push(modifier::LINEAR);
         }
 
         let mut enabled_ext_cstrs: Vec<CString> = Vec::new();
@@ -914,6 +1005,19 @@ impl VulkanDevice {
         let mut queue: VkQueue = ptr::null_mut();
         unsafe { get_queue(device, queue_family_index, 0, &mut queue) };
 
+        let get_dev_proc: Option<PfnGetDeviceProcAddr> = load_inst("vkGetDeviceProcAddr")
+            .ok()
+            .map(|p| unsafe { transmute(p) });
+        let load_dev = |name: &str| -> Option<unsafe extern "C" fn()> {
+            let cname = CString::new(name).ok()?;
+            if let Some(gdpa) = get_dev_proc {
+                if let Some(f) = unsafe { gdpa(device, cname.as_ptr()) } {
+                    return Some(f);
+                }
+            }
+            load_inst(name).ok()
+        };
+
         let fns = VkFns {
             destroy_instance,
             destroy_device: unsafe { transmute(load_inst("vkDestroyDevice")?) },
@@ -942,6 +1046,12 @@ impl VulkanDevice {
             cmd_copy_buf_to_img: unsafe { transmute(load_inst("vkCmdCopyBufferToImage")?) },
             cmd_copy_img_to_buf: unsafe { transmute(load_inst("vkCmdCopyImageToBuffer")?) },
             cmd_blit_img: unsafe { transmute(load_inst("vkCmdBlitImage")?) },
+            get_img_subresource_layout: unsafe {
+                transmute(load_inst("vkGetImageSubresourceLayout")?)
+            },
+            get_memory_fd: load_dev("vkGetMemoryFdKHR").map(|f| unsafe { transmute(f) }),
+            get_img_drm_modifier: load_dev("vkGetImageDrmFormatModifierPropertiesEXT")
+                .map(|f| unsafe { transmute(f) }),
         };
 
         let pool_ci = VkCommandPoolCreateInfo {
@@ -984,6 +1094,7 @@ impl VulkanDevice {
                 supports_drm_modifiers,
                 supports_timeline_semaphores,
                 supported_bgra8_modifiers,
+                supported_bgra8_dst_modifiers,
             },
         })
     }
@@ -1931,6 +2042,973 @@ impl VulkanDevice {
             (self.fns.unmap_mem)(self.device, mem);
         }
         Ok(())
+    }
+
+    /// Allocates a VRAM `VkImage` exportable as a Linux DMA-BUF fd for direct KMS scanout.
+    pub fn create_exportable_dmabuf_image(
+        &self,
+        width: u32,
+        height: u32,
+        modifiers: &[u64],
+    ) -> io::Result<ExportedGpuTarget> {
+        let get_memory_fd = self.fns.get_memory_fd.ok_or_else(|| {
+            io::Error::new(io::ErrorKind::Unsupported, "device lacks vkGetMemoryFdKHR")
+        })?;
+        let use_mod_list = self.info.supports_drm_modifiers
+            && self.fns.get_img_drm_modifier.is_some()
+            && !modifiers.is_empty();
+
+        let ext_info = VkExternalMemoryImageCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
+            p_next: ptr::null(),
+            handle_types: VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+        };
+        let mod_list = VkImageDrmFormatModifierListCreateInfoEXT {
+            s_type: VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT,
+            p_next: (&ext_info as *const VkExternalMemoryImageCreateInfo).cast::<c_void>(),
+            drm_format_modifier_count: modifiers.len() as u32,
+            p_drm_format_modifiers: modifiers.as_ptr(),
+        };
+        let ci = VkImageCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+            p_next: if use_mod_list {
+                (&mod_list as *const VkImageDrmFormatModifierListCreateInfoEXT).cast::<c_void>()
+            } else {
+                (&ext_info as *const VkExternalMemoryImageCreateInfo).cast::<c_void>()
+            },
+            flags: 0,
+            image_type: VK_IMAGE_TYPE_2D,
+            format: VK_FORMAT_B8G8R8A8_UNORM,
+            extent: VkExtent3D {
+                width,
+                height,
+                depth: 1,
+            },
+            mip_levels: 1,
+            array_layers: 1,
+            samples: VK_SAMPLE_COUNT_1_BIT,
+            tiling: if use_mod_list {
+                VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT
+            } else {
+                VK_IMAGE_TILING_LINEAR
+            },
+            usage: VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+            sharing_mode: VK_SHARING_MODE_EXCLUSIVE,
+            queue_family_index_count: 0,
+            p_queue_family_indices: ptr::null(),
+            initial_layout: VK_IMAGE_LAYOUT_UNDEFINED,
+        };
+
+        let mut img: VkImage = 0;
+        let rc = unsafe { (self.fns.create_image)(self.device, &ci, ptr::null(), &mut img) };
+        if rc != VK_SUCCESS || img == 0 {
+            return Err(io::Error::other(format!(
+                "vkCreateImage(exportable) failed ({rc})"
+            )));
+        }
+
+        let mut req: VkMemoryRequirements = unsafe { zeroed() };
+        unsafe { (self.fns.get_img_mem_req)(self.device, img, &mut req) };
+        let mem_idx = self
+            .find_memory_type(req.memory_type_bits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
+            .or_else(|_| self.find_memory_type(req.memory_type_bits, 0))?;
+
+        let export_info = VkExportMemoryAllocateInfo {
+            s_type: VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO,
+            p_next: ptr::null(),
+            handle_types: VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+        };
+        let ded_info = VkMemoryDedicatedAllocateInfo {
+            s_type: VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
+            p_next: (&export_info as *const VkExportMemoryAllocateInfo).cast::<c_void>(),
+            image: img,
+            buffer: 0,
+        };
+        let alloc = VkMemoryAllocateInfo {
+            s_type: VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            p_next: (&ded_info as *const VkMemoryDedicatedAllocateInfo).cast::<c_void>(),
+            allocation_size: req.size,
+            memory_type_index: mem_idx,
+        };
+        let mut mem: VkDeviceMemory = 0;
+        let rc = unsafe { (self.fns.alloc_mem)(self.device, &alloc, ptr::null(), &mut mem) };
+        if rc != VK_SUCCESS || mem == 0 {
+            unsafe { (self.fns.destroy_image)(self.device, img, ptr::null()) };
+            return Err(io::Error::other(format!(
+                "vkAllocateMemory(exportable) failed ({rc})"
+            )));
+        }
+        let rc = unsafe { (self.fns.bind_img_mem)(self.device, img, mem, 0) };
+        if rc != VK_SUCCESS {
+            unsafe {
+                (self.fns.free_mem)(self.device, mem, ptr::null());
+                (self.fns.destroy_image)(self.device, img, ptr::null());
+            }
+            return Err(io::Error::other(format!(
+                "vkBindImageMemory(exportable) failed ({rc})"
+            )));
+        }
+
+        let chosen_modifier = if use_mod_list {
+            let get_mod = self.fns.get_img_drm_modifier.unwrap();
+            let mut mp = VkImageDrmFormatModifierPropertiesEXT {
+                s_type: VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_PROPERTIES_EXT,
+                p_next: ptr::null_mut(),
+                drm_format_modifier: modifier::INVALID,
+            };
+            let rc = unsafe { get_mod(self.device, img, &mut mp) };
+            if rc != VK_SUCCESS {
+                unsafe {
+                    (self.fns.free_mem)(self.device, mem, ptr::null());
+                    (self.fns.destroy_image)(self.device, img, ptr::null());
+                }
+                return Err(io::Error::other(format!(
+                    "vkGetImageDrmFormatModifierPropertiesEXT failed ({rc})"
+                )));
+            }
+            mp.drm_format_modifier
+        } else {
+            modifier::LINEAR
+        };
+
+        let sub = VkImageSubresource {
+            aspect_mask: if use_mod_list {
+                VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT
+            } else {
+                VK_IMAGE_ASPECT_COLOR_BIT
+            },
+            mip_level: 0,
+            array_layer: 0,
+        };
+        let mut layout: VkSubresourceLayout = unsafe { zeroed() };
+        unsafe { (self.fns.get_img_subresource_layout)(self.device, img, &sub, &mut layout) };
+        let stride = (layout.row_pitch as u32).max(width * 4);
+        let offset = layout.offset as u32;
+
+        let fd_info = VkMemoryGetFdInfoKHR {
+            s_type: VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR,
+            p_next: ptr::null(),
+            memory: mem,
+            handle_type: VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+        };
+        let mut raw_fd: i32 = -1;
+        let rc = unsafe { get_memory_fd(self.device, &fd_info, &mut raw_fd) };
+        if rc != VK_SUCCESS || raw_fd < 0 {
+            unsafe {
+                (self.fns.free_mem)(self.device, mem, ptr::null());
+                (self.fns.destroy_image)(self.device, img, ptr::null());
+            }
+            return Err(io::Error::other(format!(
+                "vkGetMemoryFdKHR failed ({rc})"
+            )));
+        }
+        let dmabuf_fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+
+        Ok(ExportedGpuTarget {
+            image: img,
+            mem,
+            dmabuf_fd,
+            width,
+            height,
+            fourcc: fourcc::XRGB8888,
+            stride,
+            offset,
+            modifier: chosen_modifier,
+        })
+    }
+}
+
+/// Exported VRAM `VkImage` backed by a Linux DMA-BUF fd suitable for `DRM_IOCTL_MODE_ADDFB2`.
+pub struct ExportedGpuTarget {
+    image: VkImage,
+    mem: VkDeviceMemory,
+    pub dmabuf_fd: OwnedFd,
+    pub width: u32,
+    pub height: u32,
+    pub fourcc: u32,
+    pub stride: u32,
+    pub offset: u32,
+    pub modifier: u64,
+}
+
+pub enum GpuLayerSource<'a> {
+    DmaBuf {
+        fd: BorrowedFd<'a>,
+        desc: DmaBufDesc,
+    },
+    CpuPixels {
+        surface_id: u64,
+        commit_seq: u64,
+        pixels: &'a [u32],
+        damage: Option<Rect>,
+    },
+}
+
+pub struct GpuSceneLayer<'a> {
+    pub dst_x: i32,
+    pub dst_y: i32,
+    pub dst_w: u32,
+    pub dst_h: u32,
+    pub src_w: u32,
+    pub src_h: u32,
+    pub source: GpuLayerSource<'a>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct GpuBorderRect {
+    pub rect: Rect,
+    pub thickness: u32,
+    pub focused: bool,
+}
+
+struct CachedShmTexture {
+    width: u32,
+    height: u32,
+    commit_seq: u64,
+    image: VkImage,
+    mem: VkDeviceMemory,
+}
+
+/// Zero-readback GPU-direct Vulkan compositor targeting double-buffered exported DMA-BUF
+/// KMS framebuffers. Composites DMA-BUF client tiles directly VRAM-to-VRAM via `vkCmdBlitImage`
+/// and uploads dirty SHM tiles incrementally into cached VRAM textures.
+pub struct GpuKmsCompositor {
+    vk: VulkanDevice,
+    width: u32,
+    height: u32,
+    targets: [ExportedGpuTarget; 2],
+    cmd: VkCommandBuffer,
+    upload_buf: VkBuffer,
+    upload_mem: VkDeviceMemory,
+    upload_cap: usize,
+    upload_ptr: *mut u8,
+    shm_cache: HashMap<u64, CachedShmTexture>,
+    border_focused: (VkImage, VkDeviceMemory),
+    border_unfocused: (VkImage, VkDeviceMemory),
+}
+
+impl GpuKmsCompositor {
+    pub fn try_new(width: u32, height: u32, force_linear: bool) -> io::Result<Self> {
+        let vk = VulkanDevice::try_create()?;
+        let mods: Vec<u64> = if force_linear {
+            vec![modifier::LINEAR]
+        } else {
+            vk.info.supported_bgra8_dst_modifiers.clone()
+        };
+        let t0 = vk.create_exportable_dmabuf_image(width, height, &mods)?;
+        let t1 = match vk.create_exportable_dmabuf_image(width, height, &[t0.modifier]) {
+            Ok(t) => t,
+            Err(e) => {
+                vk.destroy_imported_image(t0.image, t0.mem);
+                return Err(e);
+            }
+        };
+
+        let mut cmd: VkCommandBuffer = ptr::null_mut();
+        let alloc_ci = VkCommandBufferAllocateInfo {
+            s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+            p_next: ptr::null(),
+            command_pool: vk.cmd_pool,
+            level: VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+            command_buffer_count: 1,
+        };
+        let rc = unsafe { (vk.fns.alloc_cmd_bufs)(vk.device, &alloc_ci, &mut cmd) };
+        if rc != VK_SUCCESS || cmd.is_null() {
+            vk.destroy_imported_image(t0.image, t0.mem);
+            vk.destroy_imported_image(t1.image, t1.mem);
+            return Err(io::Error::other(format!(
+                "vkAllocateCommandBuffers(gpu_kms) failed ({rc})"
+            )));
+        }
+
+        let border_focused = vk.create_2d_image(
+            1,
+            1,
+            VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+        )?;
+        let border_unfocused = vk.create_2d_image(
+            1,
+            1,
+            VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+        )?;
+
+        let mut comp = Self {
+            vk,
+            width,
+            height,
+            targets: [t0, t1],
+            cmd,
+            upload_buf: 0,
+            upload_mem: 0,
+            upload_cap: 0,
+            upload_ptr: ptr::null_mut(),
+            shm_cache: HashMap::new(),
+            border_focused,
+            border_unfocused,
+        };
+        comp.init_solid_color_image(comp.border_focused.0, 0xFF38_BDF8)?;
+        comp.init_solid_color_image(comp.border_unfocused.0, 0xFF33_4155)?;
+        Ok(comp)
+    }
+
+    pub fn device_name(&self) -> &str {
+        &self.vk.info.device_name
+    }
+
+    pub fn targets(&self) -> &[ExportedGpuTarget; 2] {
+        &self.targets
+    }
+
+    fn init_solid_color_image(&mut self, img: VkImage, argb: u32) -> io::Result<()> {
+        let range = VkImageSubresourceRange {
+            aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        };
+        let begin_ci = VkCommandBufferBeginInfo {
+            s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+            p_next: ptr::null(),
+            flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+            p_inheritance_info: ptr::null(),
+        };
+        let clear = argb_to_clear_color(argb);
+        unsafe {
+            (self.vk.fns.begin_cmd)(self.cmd, &begin_ci);
+            self.vk.transition_image(
+                self.cmd,
+                img,
+                VK_IMAGE_LAYOUT_UNDEFINED,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                0,
+                VK_ACCESS_TRANSFER_WRITE_BIT,
+                VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                VK_PIPELINE_STAGE_TRANSFER_BIT,
+                range,
+            );
+            (self.vk.fns.cmd_clear_color)(
+                self.cmd,
+                img,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                &clear,
+                1,
+                &range,
+            );
+            self.vk.transition_image(
+                self.cmd,
+                img,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                VK_ACCESS_TRANSFER_WRITE_BIT,
+                VK_ACCESS_TRANSFER_READ_BIT,
+                VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_PIPELINE_STAGE_TRANSFER_BIT,
+                range,
+            );
+            (self.vk.fns.end_cmd)(self.cmd);
+            let submit = VkSubmitInfo {
+                s_type: VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                p_next: ptr::null(),
+                wait_semaphore_count: 0,
+                p_wait_semaphores: ptr::null(),
+                p_wait_dst_stage_mask: ptr::null(),
+                command_buffer_count: 1,
+                p_command_buffers: &self.cmd,
+                signal_semaphore_count: 0,
+                p_signal_semaphores: ptr::null(),
+            };
+            let rc = (self.vk.fns.queue_submit)(self.vk.queue, 1, &submit, 0);
+            if rc != VK_SUCCESS {
+                return Err(io::Error::other(format!("vkQueueSubmit(init_color) failed ({rc})")));
+            }
+            let _ = (self.vk.fns.queue_wait_idle)(self.vk.queue);
+        }
+        Ok(())
+    }
+
+    fn ensure_upload_staging(&mut self, needed: usize) -> io::Result<()> {
+        if needed <= self.upload_cap && self.upload_buf != 0 {
+            return Ok(());
+        }
+        let alloc_size = needed.max(1024 * 1024).next_power_of_two();
+        if self.upload_mem != 0 {
+            unsafe {
+                if !self.upload_ptr.is_null() {
+                    (self.vk.fns.unmap_mem)(self.vk.device, self.upload_mem);
+                }
+                (self.vk.fns.destroy_buffer)(self.vk.device, self.upload_buf, ptr::null());
+                (self.vk.fns.free_mem)(self.vk.device, self.upload_mem, ptr::null());
+            }
+            self.upload_buf = 0;
+            self.upload_mem = 0;
+            self.upload_cap = 0;
+            self.upload_ptr = ptr::null_mut();
+        }
+        let (buf, mem) = self
+            .vk
+            .create_host_buffer(alloc_size as u64, VK_BUFFER_USAGE_TRANSFER_SRC_BIT)?;
+        let mut mapped: *mut c_void = ptr::null_mut();
+        let rc = unsafe {
+            (self.vk.fns.map_mem)(self.vk.device, mem, 0, alloc_size as u64, 0, &mut mapped)
+        };
+        if rc != VK_SUCCESS || mapped.is_null() {
+            unsafe {
+                (self.vk.fns.destroy_buffer)(self.vk.device, buf, ptr::null());
+                (self.vk.fns.free_mem)(self.vk.device, mem, ptr::null());
+            }
+            return Err(io::Error::other(format!(
+                "vkMapMemory(upload staging) failed ({rc})"
+            )));
+        }
+        self.upload_buf = buf;
+        self.upload_mem = mem;
+        self.upload_cap = alloc_size;
+        self.upload_ptr = mapped.cast::<u8>();
+        Ok(())
+    }
+
+    /// Composites `layers` and `borders` directly in VRAM into `targets[slot]`.
+    pub fn composite_frame(
+        &mut self,
+        slot: usize,
+        clear_argb: u32,
+        layers: &[GpuSceneLayer<'_>],
+        borders: &[GpuBorderRect],
+    ) -> io::Result<()> {
+        let target_img = self.targets[slot & 1].image;
+        let out_w = self.width as i32;
+        let out_h = self.height as i32;
+
+        // 1. Prune stale SHM textures no longer in the scene.
+        let mut live_shm_ids = Vec::new();
+        for l in layers {
+            if let GpuLayerSource::CpuPixels { surface_id, .. } = l.source {
+                live_shm_ids.push(surface_id);
+            }
+        }
+        let stale: Vec<u64> = self
+            .shm_cache
+            .keys()
+            .copied()
+            .filter(|id| !live_shm_ids.contains(id))
+            .collect();
+        for id in stale {
+            if let Some(old) = self.shm_cache.remove(&id) {
+                self.vk.destroy_imported_image(old.image, old.mem);
+            }
+        }
+
+        // 2. Plan SHM dirty uploads and calculate total upload staging bytes.
+        struct ShmUploadOp {
+            img: VkImage,
+            first_init: bool,
+            buf_offset: u64,
+            rx: u32,
+            ry: u32,
+            rw: u32,
+            rh: u32,
+        }
+        let mut uploads: Vec<ShmUploadOp> = Vec::new();
+        let mut total_upload_bytes = 0usize;
+        struct PendingUploadMeta<'a> {
+            surface_id: u64,
+            src_w: u32,
+            pixels: &'a [u32],
+            first_init: bool,
+            rx: u32,
+            ry: u32,
+            rw: u32,
+            rh: u32,
+            buf_offset: usize,
+        }
+        let mut pending_meta: Vec<PendingUploadMeta<'_>> = Vec::new();
+
+        for l in layers {
+            if let GpuLayerSource::CpuPixels {
+                surface_id,
+                commit_seq,
+                pixels,
+                damage,
+            } = l.source
+            {
+                if l.src_w == 0 || l.src_h == 0 || pixels.len() < (l.src_w * l.src_h) as usize {
+                    continue;
+                }
+                let mut first_init = false;
+                let needs_upload = match self.shm_cache.get(&surface_id) {
+                    Some(c) if c.width == l.src_w && c.height == l.src_h => {
+                        c.commit_seq != commit_seq
+                    }
+                    _ => {
+                        if let Some(old) = self.shm_cache.remove(&surface_id) {
+                            self.vk.destroy_imported_image(old.image, old.mem);
+                        }
+                        let (img, mem) = self.vk.create_2d_image(
+                            l.src_w,
+                            l.src_h,
+                            VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                        )?;
+                        self.shm_cache.insert(
+                            surface_id,
+                            CachedShmTexture {
+                                width: l.src_w,
+                                height: l.src_h,
+                                commit_seq: 0,
+                                image: img,
+                                mem,
+                            },
+                        );
+                        first_init = true;
+                        true
+                    }
+                };
+                if needs_upload {
+                    let (rx, ry, rw, rh) = if !first_init {
+                        if let Some(d) = damage {
+                            let x0 = d.x.clamp(0, l.src_w as i32) as u32;
+                            let y0 = d.y.clamp(0, l.src_h as i32) as u32;
+                            let x1 = d
+                                .x
+                                .saturating_add(d.width as i32)
+                                .clamp(0, l.src_w as i32) as u32;
+                            let y1 = d
+                                .y
+                                .saturating_add(d.height as i32)
+                                .clamp(0, l.src_h as i32) as u32;
+                            if x1 > x0 && y1 > y0 {
+                                (x0, y0, x1 - x0, y1 - y0)
+                            } else {
+                                (0, 0, l.src_w, l.src_h)
+                            }
+                        } else {
+                            (0, 0, l.src_w, l.src_h)
+                        }
+                    } else {
+                        (0, 0, l.src_w, l.src_h)
+                    };
+                    let bytes = (rw as usize) * (rh as usize) * 4;
+                    let aligned_off = (total_upload_bytes + 15) & !15;
+                    total_upload_bytes = aligned_off + bytes;
+                    pending_meta.push(PendingUploadMeta {
+                        surface_id,
+                        src_w: l.src_w,
+                        pixels,
+                        first_init,
+                        rx,
+                        ry,
+                        rw,
+                        rh,
+                        buf_offset: aligned_off,
+                    });
+                    if let Some(entry) = self.shm_cache.get_mut(&surface_id) {
+                        entry.commit_seq = commit_seq;
+                    }
+                }
+            }
+        }
+
+        if total_upload_bytes > 0 {
+            self.ensure_upload_staging(total_upload_bytes)?;
+            for m in pending_meta {
+                let row_bytes = (m.rw as usize) * 4;
+                let full_w = m.src_w as usize;
+                let rx_us = m.rx as usize;
+                let ry_us = m.ry as usize;
+                let rh_us = m.rh as usize;
+                unsafe {
+                    if rx_us == 0 && m.rw == m.src_w {
+                        ptr::copy_nonoverlapping(
+                            m.pixels[ry_us * full_w..].as_ptr().cast::<u8>(),
+                            self.upload_ptr.add(m.buf_offset),
+                            row_bytes * rh_us,
+                        );
+                    } else {
+                        for y in 0..rh_us {
+                            let s_off = (ry_us + y) * full_w + rx_us;
+                            let d_off = m.buf_offset + y * row_bytes;
+                            ptr::copy_nonoverlapping(
+                                m.pixels[s_off..].as_ptr().cast::<u8>(),
+                                self.upload_ptr.add(d_off),
+                                row_bytes,
+                            );
+                        }
+                    }
+                }
+                let img = self.shm_cache[&m.surface_id].image;
+                uploads.push(ShmUploadOp {
+                    img,
+                    first_init: m.first_init,
+                    buf_offset: m.buf_offset as u64,
+                    rx: m.rx,
+                    ry: m.ry,
+                    rw: m.rw,
+                    rh: m.rh,
+                });
+            }
+        }
+
+        // 3. Import GPU DMA-BUF layers directly in VRAM (zero CPU readback).
+        let mut imported_dmabufs: Vec<(VkImage, VkDeviceMemory)> = Vec::new();
+        let mut resolved_imgs: Vec<Option<(VkImage, bool)>> = Vec::with_capacity(layers.len());
+        for l in layers {
+            match &l.source {
+                GpuLayerSource::DmaBuf { fd, desc } => {
+                    // Short safety poll on kernel dma_resv implicit write fence.
+                    let mut pfd = PollFd {
+                        fd: fd.as_raw_fd(),
+                        events: POLLIN,
+                        revents: 0,
+                    };
+                    unsafe {
+                        let _ = poll(&mut pfd, 1, 2);
+                    }
+                    let dup_fd = match fd.try_clone_to_owned() {
+                        Ok(f) => f,
+                        Err(e) => {
+                            for (img, mem) in imported_dmabufs {
+                                self.vk.destroy_imported_image(img, mem);
+                            }
+                            return Err(e);
+                        }
+                    };
+                    match self.vk.import_dmabuf_image(desc, dup_fd) {
+                        Ok((img, mem)) => {
+                            imported_dmabufs.push((img, mem));
+                            resolved_imgs.push(Some((img, true)));
+                        }
+                        Err(e) => {
+                            for (img, mem) in imported_dmabufs {
+                                self.vk.destroy_imported_image(img, mem);
+                            }
+                            return Err(e);
+                        }
+                    }
+                }
+                GpuLayerSource::CpuPixels { surface_id, .. } => {
+                    let img = self.shm_cache.get(surface_id).map(|c| (c.image, false));
+                    resolved_imgs.push(img);
+                }
+            }
+        }
+
+        let full_cover = layers.iter().any(|l| {
+            l.dst_x <= 0
+                && l.dst_y <= 0
+                && l.dst_x.saturating_add(l.dst_w as i32) >= out_w
+                && l.dst_y.saturating_add(l.dst_h as i32) >= out_h
+        });
+
+        // 4. Record and submit single GPU command buffer.
+        let range = VkImageSubresourceRange {
+            aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        };
+        let sub_layers = VkImageSubresourceLayers {
+            aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
+            mip_level: 0,
+            base_array_layer: 0,
+            layer_count: 1,
+        };
+        let begin_ci = VkCommandBufferBeginInfo {
+            s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+            p_next: ptr::null(),
+            flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+            p_inheritance_info: ptr::null(),
+        };
+
+        let submit_res = unsafe {
+            let cmd = self.cmd;
+            (self.vk.fns.begin_cmd)(cmd, &begin_ci);
+
+            for up in &uploads {
+                let old_layout = if up.first_init {
+                    VK_IMAGE_LAYOUT_UNDEFINED
+                } else {
+                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
+                };
+                self.vk.transition_image(
+                    cmd,
+                    up.img,
+                    old_layout,
+                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    if up.first_init { 0 } else { VK_ACCESS_TRANSFER_READ_BIT },
+                    VK_ACCESS_TRANSFER_WRITE_BIT,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    range,
+                );
+                let copy = VkBufferImageCopy {
+                    buffer_offset: up.buf_offset,
+                    buffer_row_length: 0,
+                    buffer_image_height: 0,
+                    image_subresource: sub_layers,
+                    image_offset: VkOffset3D {
+                        x: up.rx as i32,
+                        y: up.ry as i32,
+                        z: 0,
+                    },
+                    image_extent: VkExtent3D {
+                        width: up.rw,
+                        height: up.rh,
+                        depth: 1,
+                    },
+                };
+                (self.vk.fns.cmd_copy_buf_to_img)(
+                    cmd,
+                    self.upload_buf,
+                    up.img,
+                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    1,
+                    &copy,
+                );
+                self.vk.transition_image(
+                    cmd,
+                    up.img,
+                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                    VK_ACCESS_TRANSFER_WRITE_BIT,
+                    VK_ACCESS_TRANSFER_READ_BIT,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    range,
+                );
+            }
+
+            self.vk.transition_image(
+                cmd,
+                target_img,
+                VK_IMAGE_LAYOUT_UNDEFINED,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                0,
+                VK_ACCESS_TRANSFER_WRITE_BIT,
+                VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                VK_PIPELINE_STAGE_TRANSFER_BIT,
+                range,
+            );
+            if !full_cover {
+                let clear = argb_to_clear_color(clear_argb);
+                (self.vk.fns.cmd_clear_color)(
+                    cmd,
+                    target_img,
+                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    &clear,
+                    1,
+                    &range,
+                );
+            }
+
+            for (l, img_opt) in layers.iter().zip(resolved_imgs.iter()) {
+                let Some((src_img, is_dmabuf)) = *img_opt else {
+                    continue;
+                };
+                if is_dmabuf {
+                    self.vk.transition_image(
+                        cmd,
+                        src_img,
+                        VK_IMAGE_LAYOUT_UNDEFINED,
+                        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                        0,
+                        VK_ACCESS_TRANSFER_READ_BIT,
+                        VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                        VK_PIPELINE_STAGE_TRANSFER_BIT,
+                        range,
+                    );
+                }
+                if let Some((sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1)) = clip_blit_rect(
+                    l.src_w, l.src_h, l.dst_x, l.dst_y, l.dst_w, l.dst_h, out_w, out_h,
+                ) {
+                    let blit = VkImageBlit {
+                        src_subresource: sub_layers,
+                        src_offsets: [
+                            VkOffset3D { x: sx0, y: sy0, z: 0 },
+                            VkOffset3D { x: sx1, y: sy1, z: 1 },
+                        ],
+                        dst_subresource: sub_layers,
+                        dst_offsets: [
+                            VkOffset3D { x: dx0, y: dy0, z: 0 },
+                            VkOffset3D { x: dx1, y: dy1, z: 1 },
+                        ],
+                    };
+                    let filter = if (sx1 - sx0) == (dx1 - dx0) && (sy1 - sy0) == (dy1 - dy0) {
+                        VK_FILTER_NEAREST
+                    } else {
+                        VK_FILTER_LINEAR
+                    };
+                    (self.vk.fns.cmd_blit_img)(
+                        cmd,
+                        src_img,
+                        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                        target_img,
+                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                        1,
+                        &blit,
+                        filter,
+                    );
+                }
+            }
+
+            for b in borders {
+                let bimg = if b.focused {
+                    self.border_focused.0
+                } else {
+                    self.border_unfocused.0
+                };
+                let t = b.thickness as i32;
+                let fx0 = b.rect.x;
+                let fy0 = b.rect.y;
+                let fx1 = fx0.saturating_add(b.rect.width as i32);
+                let fy1 = fy0.saturating_add(b.rect.height as i32);
+                let strips = [
+                    (fx0 - t, fy0 - t, fx1 + t, fy0),
+                    (fx0 - t, fy1, fx1 + t, fy1 + t),
+                    (fx0 - t, fy0, fx0, fy1),
+                    (fx1, fy0, fx1 + t, fy1),
+                ];
+                for (rx0, ry0, rx1, ry1) in strips {
+                    let dx0 = rx0.clamp(0, out_w);
+                    let dy0 = ry0.clamp(0, out_h);
+                    let dx1 = rx1.clamp(0, out_w);
+                    let dy1 = ry1.clamp(0, out_h);
+                    if dx1 > dx0 && dy1 > dy0 {
+                        let blit = VkImageBlit {
+                            src_subresource: sub_layers,
+                            src_offsets: [
+                                VkOffset3D { x: 0, y: 0, z: 0 },
+                                VkOffset3D { x: 1, y: 1, z: 1 },
+                            ],
+                            dst_subresource: sub_layers,
+                            dst_offsets: [
+                                VkOffset3D { x: dx0, y: dy0, z: 0 },
+                                VkOffset3D { x: dx1, y: dy1, z: 1 },
+                            ],
+                        };
+                        (self.vk.fns.cmd_blit_img)(
+                            cmd,
+                            bimg,
+                            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                            target_img,
+                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                            1,
+                            &blit,
+                            VK_FILTER_NEAREST,
+                        );
+                    }
+                }
+            }
+
+            self.vk.transition_image(
+                cmd,
+                target_img,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                VK_IMAGE_LAYOUT_GENERAL,
+                VK_ACCESS_TRANSFER_WRITE_BIT,
+                0,
+                VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                range,
+            );
+            (self.vk.fns.end_cmd)(cmd);
+
+            let submit = VkSubmitInfo {
+                s_type: VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                p_next: ptr::null(),
+                wait_semaphore_count: 0,
+                p_wait_semaphores: ptr::null(),
+                p_wait_dst_stage_mask: ptr::null(),
+                command_buffer_count: 1,
+                p_command_buffers: &cmd,
+                signal_semaphore_count: 0,
+                p_signal_semaphores: ptr::null(),
+            };
+            let rc = (self.vk.fns.queue_submit)(self.vk.queue, 1, &submit, 0);
+            if rc != VK_SUCCESS {
+                Err(io::Error::other(format!("vkQueueSubmit(gpu_kms) failed ({rc})")))
+            } else {
+                let _ = (self.vk.fns.queue_wait_idle)(self.vk.queue);
+                Ok(())
+            }
+        };
+
+        for (img, mem) in imported_dmabufs {
+            self.vk.destroy_imported_image(img, mem);
+        }
+        submit_res
+    }
+}
+
+impl Drop for GpuKmsCompositor {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = (self.vk.fns.queue_wait_idle)(self.vk.queue);
+            if !self.cmd.is_null() {
+                (self.vk.fns.free_cmd_bufs)(self.vk.device, self.vk.cmd_pool, 1, &self.cmd);
+            }
+            if self.upload_mem != 0 {
+                if !self.upload_ptr.is_null() {
+                    (self.vk.fns.unmap_mem)(self.vk.device, self.upload_mem);
+                }
+                (self.vk.fns.destroy_buffer)(self.vk.device, self.upload_buf, ptr::null());
+                (self.vk.fns.free_mem)(self.vk.device, self.upload_mem, ptr::null());
+            }
+        }
+        for (_, tex) in self.shm_cache.drain() {
+            self.vk.destroy_imported_image(tex.image, tex.mem);
+        }
+        self.vk
+            .destroy_imported_image(self.border_focused.0, self.border_focused.1);
+        self.vk
+            .destroy_imported_image(self.border_unfocused.0, self.border_unfocused.1);
+        for t in &self.targets {
+            self.vk.destroy_imported_image(t.image, t.mem);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn clip_blit_rect(
+    src_w: u32,
+    src_h: u32,
+    dst_x: i32,
+    dst_y: i32,
+    dst_w: u32,
+    dst_h: u32,
+    out_w: i32,
+    out_h: i32,
+) -> Option<(i32, i32, i32, i32, i32, i32, i32, i32)> {
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 || out_w <= 0 || out_h <= 0 {
+        return None;
+    }
+    let dx0 = dst_x.clamp(0, out_w);
+    let dy0 = dst_y.clamp(0, out_h);
+    let dx1 = dst_x.saturating_add(dst_w as i32).clamp(0, out_w);
+    let dy1 = dst_y.saturating_add(dst_h as i32).clamp(0, out_h);
+    if dx1 <= dx0 || dy1 <= dy0 {
+        return None;
+    }
+    let sx0 = (((dx0 - dst_x) as i64 * src_w as i64) / dst_w as i64).clamp(0, src_w as i64) as i32;
+    let sy0 = (((dy0 - dst_y) as i64 * src_h as i64) / dst_h as i64).clamp(0, src_h as i64) as i32;
+    let sx1 = (((dx1 - dst_x) as i64 * src_w as i64 + (dst_w as i64 - 1)) / dst_w as i64)
+        .clamp((sx0 + 1) as i64, src_w as i64) as i32;
+    let sy1 = (((dy1 - dst_y) as i64 * src_h as i64 + (dst_h as i64 - 1)) / dst_h as i64)
+        .clamp((sy0 + 1) as i64, src_h as i64) as i32;
+    if sx1 <= sx0 || sy1 <= sy0 {
+        return None;
+    }
+    Some((sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1))
+}
+
+fn argb_to_clear_color(argb: u32) -> VkClearColorValue {
+    VkClearColorValue {
+        float32: [
+            ((argb >> 16) & 0xFF) as f32 / 255.0,
+            ((argb >> 8) & 0xFF) as f32 / 255.0,
+            (argb & 0xFF) as f32 / 255.0,
+            ((argb >> 24) & 0xFF) as f32 / 255.0,
+        ],
     }
 }
 

@@ -15,7 +15,10 @@ use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::Path;
 
-use aether_gpu::{CompositeLayer, FrameRenderer, HybridRenderer, VulkanDevice, dmabuf_is_ready};
+use aether_gpu::{
+    CompositeLayer, FrameRenderer, GpuBorderRect, GpuLayerSource, GpuSceneLayer, HybridRenderer,
+    VulkanDevice, dmabuf_is_ready,
+};
 use aether_kms::{
     DisplayColorCaps, DmaBufDesc, DmaBufHeap, DmaBufPlane, FormatCaps, FormatModifierPair, fourcc,
     modifier, validate_dmabuf_import,
@@ -52,6 +55,8 @@ pub struct CompositorConfig {
     pub use_gpu_renderer: bool,
     /// When true, enables zero-copy KMS direct scanout bypass for full-output 1:1 DMA-BUF surfaces.
     pub kms_direct_scanout: bool,
+    /// When true, enables zero-readback GPU-direct Vulkan-to-KMS composition via exported DMA-BUFs.
+    pub gpu_direct_kms: bool,
     /// When true, full-output opaque 1:1 surfaces bypass intermediate `framebuffer` copy on KMS present.
     pub fast_fullscreen_present: bool,
     /// Output refresh rate in millihertz (e.g. `144_000` for 144Hz, `60_000` for 60Hz).
@@ -83,6 +88,7 @@ impl CompositorConfig {
             hardware_cursor: false,
             use_gpu_renderer: false,
             kms_direct_scanout: false,
+            gpu_direct_kms: false,
             fast_fullscreen_present: false,
             refresh_mhz: 60_000,
             mm_width: (width.saturating_mul(254) / 960).max(160),
@@ -234,6 +240,7 @@ pub struct HeadlessCompositor {
     dmabuf_importer: Option<VulkanDevice>,
     dmabuf_importer_probed: bool,
     direct_scanout_sid: Option<u64>,
+    gpu_direct_frame_pending: bool,
     fast_present_sid: Option<u64>,
     active_scanout_release: Option<SyncFence>,
     retiring_scanout_release: Option<SyncFence>,
@@ -295,6 +302,7 @@ impl HeadlessCompositor {
             dmabuf_importer: None,
             dmabuf_importer_probed: false,
             direct_scanout_sid: None,
+            gpu_direct_frame_pending: false,
             fast_present_sid: None,
             active_scanout_release: None,
             retiring_scanout_release: None,
@@ -356,54 +364,250 @@ impl HeadlessCompositor {
         }
     }
 
+    /// Returns the zero-readback GPU composition scene (clear color, ordered layers, and focus
+    /// borders) when a GPU-direct KMS frame is pending.
+    pub fn gpu_direct_scene(&self) -> Option<(u32, Vec<GpuSceneLayer<'_>>, Vec<GpuBorderRect>)> {
+        if !self.gpu_direct_frame_pending {
+            return None;
+        }
+        let order = self.sorted_render_order();
+        let out_w = self.config.width;
+        let out_h = self.config.height;
+        let out_rect = Rect {
+            x: 0,
+            y: 0,
+            width: out_w,
+            height: out_h,
+        };
+        let ui_scale = if out_w >= 2560 || out_h >= 1600 { 2 } else { 1 };
+        let border_w = 2 * ui_scale;
+        let mut layers = Vec::with_capacity(order.len());
+        let mut borders = Vec::new();
+        for (stratum, sid) in order {
+            let s = &self.surfaces[&sid];
+            let l = s.committed.as_ref()?;
+            if l.transform.rotation_deg != 0 || l.clip.is_some() {
+                return None;
+            }
+            let (dst_x, dst_y) = self.effective_origin(sid);
+            let (dst_w, dst_h) = transformed_dims(l.width, l.height, l.transform);
+            let inter = intersect_rects(
+                Rect {
+                    x: dst_x,
+                    y: dst_y,
+                    width: dst_w,
+                    height: dst_h,
+                },
+                out_rect,
+            );
+            if inter.width == 0 || inter.height == 0 {
+                continue;
+            }
+            let source = if l.buffer_format.modifier != modifier::LINEAR {
+                let shm = l.scanout_buffer.as_ref()?;
+                GpuLayerSource::DmaBuf {
+                    fd: shm.as_fd(),
+                    desc: DmaBufDesc {
+                        fourcc: l.buffer_format.fourcc,
+                        modifier: l.buffer_format.modifier,
+                        width: l.width,
+                        height: l.height,
+                        planes: vec![DmaBufPlane {
+                            offset: u64::from(l.buffer_format.offset),
+                            stride: l.stride,
+                            size_bytes: (l.stride as u64).saturating_mul(l.height as u64),
+                        }],
+                        heap: DmaBufHeap::DeviceLocal,
+                        provenance_identity: IdentityId(0),
+                    },
+                }
+            } else if l.pixels_valid {
+                GpuLayerSource::CpuPixels {
+                    surface_id: sid,
+                    commit_seq: l.commit_seq,
+                    pixels: &l.pixels,
+                    damage: l.last_damage,
+                }
+            } else {
+                return None;
+            };
+            layers.push(GpuSceneLayer {
+                dst_x,
+                dst_y,
+                dst_w,
+                dst_h,
+                src_w: l.width,
+                src_h: l.height,
+                source,
+            });
+            if self.config.cursor_visible && s.parent.is_none() && stratum == Stratum::Normal {
+                let frame_rect = s.layout_override.unwrap_or(Rect {
+                    x: dst_x,
+                    y: dst_y,
+                    width: dst_w,
+                    height: dst_h,
+                });
+                let is_borderless_fullscreen = frame_rect.x <= 0
+                    && frame_rect.y <= 0
+                    && frame_rect.width >= out_w
+                    && frame_rect.height >= out_h;
+                if !is_borderless_fullscreen {
+                    borders.push(GpuBorderRect {
+                        rect: frame_rect,
+                        thickness: border_w,
+                        focused: self.focused_surface_id == Some(sid),
+                    });
+                }
+            }
+        }
+        Some((self.config.clear_color, layers, borders))
+    }
+
+    /// Marks the pending GPU-direct KMS frame as presented and releases client buffer fences
+    /// that were held across VRAM composition.
+    pub fn finish_gpu_direct_frame(&mut self) {
+        self.gpu_direct_frame_pending = false;
+        self.damage_rect = None;
+        self.full_damage = false;
+        self.last_composited_damage = Some(Rect {
+            x: 0,
+            y: 0,
+            width: self.config.width,
+            height: self.config.height,
+        });
+        for surf in self.surfaces.values_mut() {
+            if let Some(ref mut l) = surf.committed {
+                if let Some(rel) = l.pending_release_fence.take() {
+                    let _ = rel.signal();
+                }
+            }
+        }
+    }
+
+    /// Disables GPU-direct KMS mode at runtime (e.g. after a driver error) and falls back cleanly.
+    pub fn disable_gpu_direct_kms(&mut self) {
+        self.config.gpu_direct_kms = false;
+    }
+
+    fn can_gpu_direct_composite(&self) -> bool {
+        let out_rect = Rect {
+            x: 0,
+            y: 0,
+            width: self.config.width,
+            height: self.config.height,
+        };
+        for (&sid, s) in &self.surfaces {
+            let Some(ref l) = s.committed else {
+                continue;
+            };
+            let (ox, oy) = self.effective_origin(sid);
+            let (dw, dh) = transformed_dims(l.width, l.height, l.transform);
+            let inter = intersect_rects(
+                Rect {
+                    x: ox,
+                    y: oy,
+                    width: dw,
+                    height: dh,
+                },
+                out_rect,
+            );
+            if inter.width == 0 || inter.height == 0 {
+                continue;
+            }
+            if l.transform.rotation_deg != 0 || l.clip.is_some() {
+                return false;
+            }
+            if l.buffer_format.modifier != modifier::LINEAR && l.scanout_buffer.is_none() {
+                return false;
+            }
+            if l.buffer_format.modifier == modifier::LINEAR && !l.pixels_valid {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Marks the active direct-scanout surface as incompatible with KMS PRIME scanout and
     /// materializes the CPU-composited framebuffer as a seamless fallback.
     pub fn fallback_composite_framebuffer(&mut self) {
-        if let Some(sid) = self.direct_scanout_sid.take() {
+        let was_gpu_direct = self.gpu_direct_frame_pending;
+        self.gpu_direct_frame_pending = false;
+        let had_direct = if let Some(sid) = self.direct_scanout_sid.take() {
             if let Some(surf) = self.surfaces.get_mut(&sid) {
                 if let Some(ref l) = surf.committed {
                     surf.direct_scanout_rejected = true;
                     surf.last_rejected_modifier = l.buffer_format.modifier;
                 }
             }
-            if !self.framebuffer_composited {
-                // Lazily ensure Vulkan importer if needed for non-linear DMA-BUF fallback.
-                let needs_vk = self.surfaces.get(&sid).and_then(|s| s.committed.as_ref()).is_some_and(
-                    |l| !l.pixels_valid && l.buffer_format.modifier != modifier::LINEAR,
-                );
-                if needs_vk && !self.dmabuf_importer_probed {
-                    self.dmabuf_importer_probed = true;
-                    self.dmabuf_importer = VulkanDevice::try_create().ok();
+            true
+        } else {
+            false
+        };
+        if (had_direct || was_gpu_direct) && !self.framebuffer_composited {
+            self.decode_visible_undecoded_surfaces();
+            self.composite_current_frame(self.capture_indicator_active);
+        }
+    }
+
+    fn decode_visible_undecoded_surfaces(&mut self) {
+        let out_rect = Rect {
+            x: 0,
+            y: 0,
+            width: self.config.width,
+            height: self.config.height,
+        };
+        let need_decode: Vec<u64> = self
+            .surfaces
+            .iter()
+            .filter_map(|(&sid, s)| {
+                let l = s.committed.as_ref()?;
+                if l.pixels_valid || l.scanout_buffer.is_none() {
+                    return None;
                 }
-                if let Some(surf) = self.surfaces.get_mut(&sid) {
-                    if let Some(ref mut l) = surf.committed {
-                        if !l.pixels_valid {
-                            if let Some(ref shm) = l.scanout_buffer {
-                                let force_opaque = matches!(
-                                    l.buffer_format.fourcc,
-                                    fourcc::XRGB8888 | fourcc::XBGR8888
-                                );
-                                l.opaque = decode_buffer_pixels(
-                                    shm,
-                                    l.width,
-                                    l.height,
-                                    l.stride,
-                                    l.buffer_format,
-                                    force_opaque,
-                                    None,
-                                    &mut l.pixels,
-                                    &mut self.dmabuf_importer,
-                                    &mut self.dmabuf_importer_probed,
-                                );
-                                l.pixels_valid = true;
-                            }
-                        }
-                        if let Some(rel) = l.pending_release_fence.take() {
-                            let _ = rel.signal();
-                        }
+                let (ox, oy) = self.effective_origin(sid);
+                let (dw, dh) = transformed_dims(l.width, l.height, l.transform);
+                let inter = intersect_rects(
+                    Rect {
+                        x: ox,
+                        y: oy,
+                        width: dw,
+                        height: dh,
+                    },
+                    out_rect,
+                );
+                if inter.width > 0 && inter.height > 0 {
+                    Some(sid)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for sid in need_decode {
+            if let Some(surf) = self.surfaces.get_mut(&sid) {
+                if let Some(ref mut l) = surf.committed {
+                    if let Some(ref shm) = l.scanout_buffer {
+                        let force_opaque = matches!(
+                            l.buffer_format.fourcc,
+                            fourcc::XRGB8888 | fourcc::XBGR8888
+                        );
+                        l.opaque = decode_buffer_pixels(
+                            shm,
+                            l.width,
+                            l.height,
+                            l.stride,
+                            l.buffer_format,
+                            force_opaque,
+                            None,
+                            &mut l.pixels,
+                            &mut self.dmabuf_importer,
+                            &mut self.dmabuf_importer_probed,
+                        );
+                        l.pixels_valid = true;
+                    }
+                    if let Some(rel) = l.pending_release_fence.take() {
+                        let _ = rel.signal();
                     }
                 }
-                self.composite_current_frame(self.capture_indicator_active);
             }
         }
     }
@@ -1267,6 +1471,7 @@ impl HeadlessCompositor {
             .filter(|s| s.parent.is_none() || !s.sync_with_parent)
             .map(|s| s.id)
             .collect();
+        let allow_gpu_direct_skip = self.config.gpu_direct_kms && !capture_active;
         for sid in indep_ids {
             let (allow_direct_skip, is_offscreen) = {
                 let s = &self.surfaces[&sid];
@@ -1297,6 +1502,7 @@ impl HeadlessCompositor {
                 out_w,
                 out_h,
                 allow_direct_skip,
+                allow_gpu_direct_skip,
                 is_offscreen,
                 &mut self.dmabuf_importer,
                 &mut self.dmabuf_importer_probed,
@@ -1355,6 +1561,7 @@ impl HeadlessCompositor {
                     out_w,
                     out_h,
                     false,
+                    allow_gpu_direct_skip,
                     false,
                     &mut self.dmabuf_importer,
                     &mut self.dmabuf_importer_probed,
@@ -1429,6 +1636,7 @@ impl HeadlessCompositor {
         }
         self.capture_indicator_active = capture_active;
         self.direct_scanout_sid = None;
+        self.gpu_direct_frame_pending = false;
         self.framebuffer_composited = false;
 
         let direct_candidate_sid = if self.config.kms_direct_scanout && !capture_active {
@@ -1437,69 +1645,23 @@ impl HeadlessCompositor {
             None
         };
 
-        if let Some(sid) = direct_candidate_sid {
-            self.direct_scanout_sid = Some(sid);
-        } else if self.full_damage
+        let needs_present = self.full_damage
             || self.damage_rect.is_some()
             || self.last_composited_damage.is_none()
-            || capture_active
+            || capture_active;
+
+        if let Some(sid) = direct_candidate_sid {
+            self.direct_scanout_sid = Some(sid);
+        } else if self.config.gpu_direct_kms
+            && !capture_active
+            && needs_present
+            && self.can_gpu_direct_composite()
         {
-            // Materialize pixels only for visible surfaces whose readback was skipped (direct scanout
-            // or previously parked off-screen). Off-screen surfaces remain lazily undecoded.
-            let need_decode: Vec<u64> = self
-                .surfaces
-                .iter()
-                .filter_map(|(&sid, s)| {
-                    let l = s.committed.as_ref()?;
-                    if l.pixels_valid || l.scanout_buffer.is_none() {
-                        return None;
-                    }
-                    let (ox, oy) = self.effective_origin(sid);
-                    let (dw, dh) = transformed_dims(l.width, l.height, l.transform);
-                    let inter = intersect_rects(
-                        Rect {
-                            x: ox,
-                            y: oy,
-                            width: dw,
-                            height: dh,
-                        },
-                        out_rect,
-                    );
-                    if inter.width > 0 && inter.height > 0 {
-                        Some(sid)
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            for sid in need_decode {
-                if let Some(surf) = self.surfaces.get_mut(&sid) {
-                    if let Some(ref mut l) = surf.committed {
-                        if let Some(ref shm) = l.scanout_buffer {
-                            let force_opaque = matches!(
-                                l.buffer_format.fourcc,
-                                fourcc::XRGB8888 | fourcc::XBGR8888
-                            );
-                            l.opaque = decode_buffer_pixels(
-                                shm,
-                                l.width,
-                                l.height,
-                                l.stride,
-                                l.buffer_format,
-                                force_opaque,
-                                None,
-                                &mut l.pixels,
-                                &mut self.dmabuf_importer,
-                                &mut self.dmabuf_importer_probed,
-                            );
-                            l.pixels_valid = true;
-                        }
-                        if let Some(rel) = l.pending_release_fence.take() {
-                            let _ = rel.signal();
-                        }
-                    }
-                }
-            }
+            self.gpu_direct_frame_pending = true;
+        } else if needs_present {
+            // Materialize pixels only for visible surfaces whose readback was skipped (direct scanout,
+            // GPU-direct KMS, or previously parked off-screen). Off-screen surfaces remain lazily undecoded.
+            self.decode_visible_undecoded_surfaces();
             self.composite_current_frame(capture_active);
         }
 
@@ -3265,6 +3427,7 @@ fn fill_rect(fb: &mut [u32], fb_w: u32, fb_h: u32, rect: Rect, color: u32) {
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn latch_surface_pending(
     surface: &mut SurfaceState,
     frame_seq: u64,
@@ -3273,6 +3436,7 @@ fn latch_surface_pending(
     out_w: u32,
     out_h: u32,
     allow_direct_skip: bool,
+    allow_gpu_direct_skip: bool,
     is_offscreen: bool,
     dmabuf_importer: &mut Option<VulkanDevice>,
     dmabuf_importer_probed: &mut bool,
@@ -3392,7 +3556,12 @@ fn latch_surface_pending(
             && commit.transform.scale_y_fp16 == 65_536
             && commit.transform.rotation_deg == 0
             && commit.clip.is_none();
-        let skip_cpu = skip_direct || (is_offscreen && commit.buffer.is_some());
+        let skip_gpu_direct = allow_gpu_direct_skip
+            && commit.buffer.is_some()
+            && commit.buffer_format.modifier != modifier::LINEAR
+            && commit.transform.rotation_deg == 0
+            && commit.clip.is_none();
+        let skip_cpu = skip_direct || skip_gpu_direct || (is_offscreen && commit.buffer.is_some());
 
         let mut applied_damage = None;
         let (opaque, pixels_valid) = if skip_cpu {
@@ -3456,7 +3625,7 @@ fn latch_surface_pending(
             (false, true)
         };
 
-        let pending_release_fence = if skip_direct {
+        let pending_release_fence = if skip_direct || skip_gpu_direct {
             commit.release_fence
         } else {
             if let Some(ref rel) = commit.release_fence {

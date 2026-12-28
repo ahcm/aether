@@ -8,12 +8,13 @@
 
 use std::env;
 use std::fs;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsFd, AsRawFd};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use aether_compositor::{CompositorConfig, HeadlessCompositor};
+use aether_gpu::GpuKmsCompositor;
 use aether_input::{EvdevHub, InputAction};
 use aether_kms::{DisplaySink, KmsScanoutSink};
 use aether_wire::{Epoll, install_termination_handler};
@@ -52,6 +53,7 @@ struct DaemonArgs {
     natural_scroll: bool,
     use_gpu: bool,
     no_direct_scanout: bool,
+    no_gpu_scanout: bool,
     refresh_hz: Option<u32>,
     vrr_mode: VrrMode,
     width: u32,
@@ -71,6 +73,7 @@ fn parse_args() -> DaemonArgs {
             .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")),
         use_gpu: false,
         no_direct_scanout: false,
+        no_gpu_scanout: false,
         refresh_hz: None,
         vrr_mode: VrrMode::Auto,
         width: 320,
@@ -105,6 +108,7 @@ fn parse_args() -> DaemonArgs {
             "--natural-scroll" => cfg.natural_scroll = true,
             "--gpu" => cfg.use_gpu = true,
             "--no-direct-scanout" => cfg.no_direct_scanout = true,
+            "--no-gpu-scanout" => cfg.no_gpu_scanout = true,
             "--refresh" => {
                 if let Some(v) = args.next().and_then(|s| s.parse().ok()) {
                     cfg.refresh_hz = Some(v);
@@ -206,11 +210,74 @@ fn main() -> std::io::Result<()> {
         let _ = evdev.set_grab(true);
     }
 
+    let mut gpu_scanout: Option<GpuKmsCompositor> = None;
+    if !args.no_gpu_scanout {
+        if let Some(ref mut sink) = kms_sink {
+            let mut last_err: Option<std::io::Error> = None;
+            for force_linear in [false, true] {
+                match GpuKmsCompositor::try_new(args.width, args.height, force_linear) {
+                    Ok(gpu) => {
+                        let [t0, t1] = gpu.targets();
+                        let bufs = [
+                            (
+                                t0.dmabuf_fd.as_fd(),
+                                t0.width,
+                                t0.height,
+                                t0.fourcc,
+                                t0.stride,
+                                t0.offset,
+                                t0.modifier,
+                            ),
+                            (
+                                t1.dmabuf_fd.as_fd(),
+                                t1.width,
+                                t1.height,
+                                t1.fourcc,
+                                t1.stride,
+                                t1.offset,
+                                t1.modifier,
+                            ),
+                        ];
+                        match sink.register_gpu_scanout_buffers(bufs) {
+                            Ok(()) => {
+                                eprintln!(
+                                    "aether-compositord: gpu-direct-kms active {}x{} mod=0x{:x} stride={} ({})",
+                                    t0.width,
+                                    t0.height,
+                                    t0.modifier,
+                                    t0.stride,
+                                    gpu.device_name()
+                                );
+                                gpu_scanout = Some(gpu);
+                                break;
+                            }
+                            Err(e) => {
+                                last_err = Some(e);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        last_err = Some(e);
+                        break;
+                    }
+                }
+            }
+            if gpu_scanout.is_none() {
+                if let Some(e) = last_err {
+                    eprintln!(
+                        "aether-compositord: gpu-direct-kms unavailable ({e}), using dumb-buffer scanout"
+                    );
+                }
+            }
+        }
+    }
+
     let mut cfg = CompositorConfig::headless(args.width, args.height);
     cfg.cursor_visible = kms_sink.is_some() || !evdev.fds().is_empty();
     cfg.hardware_cursor = kms_sink.as_ref().is_some_and(|s| s.has_hardware_cursor());
     cfg.use_gpu_renderer = args.use_gpu;
     cfg.kms_direct_scanout = kms_sink.is_some() && !args.no_direct_scanout;
+    cfg.gpu_direct_kms = gpu_scanout.is_some();
     cfg.fast_fullscreen_present = kms_sink.is_some();
     cfg.refresh_mhz = refresh_mhz;
     if let Some((mm_w, mm_h)) = output_mm {
@@ -219,6 +286,7 @@ fn main() -> std::io::Result<()> {
     }
     cfg.frame_interval_ns = 1_000_000_000_000u64 / u64::from(refresh_mhz.max(1_000));
     let mut direct_scanout_active = false;
+    let mut gpu_slot: usize = 0;
     let mut compositor =
         HeadlessCompositor::bind_daemons(cfg, &args.comp_sock, &args.control_sock)?;
     let mut epoll = Epoll::create()?;
@@ -289,7 +357,11 @@ fn main() -> std::io::Result<()> {
                             let _ = sink.resume_from_vt_switch();
                             let _ = evdev.set_grab(true);
                             compositor.mark_dirty();
-                            let _ = sink.present_argb8888(compositor.framebuffer());
+                            if gpu_scanout.is_some() {
+                                let _ = sink.present_gpu_fb(gpu_slot);
+                            } else {
+                                let _ = sink.present_argb8888(compositor.framebuffer());
+                            }
                         }
                         evdev.reset_modifiers();
                         vt_state = VtState::Active;
@@ -303,7 +375,11 @@ fn main() -> std::io::Result<()> {
                                 evdev.reset_modifiers();
                                 vt_state = VtState::Active;
                                 compositor.mark_dirty();
-                                let _ = sink.present_argb8888(compositor.framebuffer());
+                                if gpu_scanout.is_some() {
+                                    let _ = sink.present_gpu_fb(gpu_slot);
+                                } else {
+                                    let _ = sink.present_argb8888(compositor.framebuffer());
+                                }
                             }
                         } else {
                             evdev.reset_modifiers();
@@ -425,6 +501,44 @@ fn main() -> std::io::Result<()> {
                                 eprintln!(
                                     "aether-compositord: direct-scanout fallback ({e}) mod=0x{cmod:x}"
                                 );
+                            }
+                        }
+                    }
+                    if !scanned_out {
+                        if let Some(ref mut gpu) = gpu_scanout {
+                            if let Some((clear_color, layers, borders)) =
+                                compositor.gpu_direct_scene()
+                            {
+                                let next_slot = 1 - gpu_slot;
+                                match gpu.composite_frame(next_slot, clear_color, &layers, &borders)
+                                {
+                                    Ok(()) => match sink.present_gpu_fb(next_slot) {
+                                        Ok(flipped) => {
+                                            if flipped {
+                                                gpu_slot = next_slot;
+                                            }
+                                            if direct_scanout_active {
+                                                direct_scanout_active = false;
+                                                eprintln!("aether-compositord: direct-scanout inactive");
+                                            }
+                                            compositor.finish_gpu_direct_frame();
+                                            compositor.release_scanout_fences();
+                                            scanned_out = true;
+                                        }
+                                        Err(e) => {
+                                            eprintln!(
+                                                "aether-compositord: gpu-direct-kms flip error ({e}), falling back"
+                                            );
+                                            compositor.disable_gpu_direct_kms();
+                                        }
+                                    },
+                                    Err(e) => {
+                                        eprintln!(
+                                            "aether-compositord: gpu-direct-kms composite error ({e}), falling back"
+                                        );
+                                        compositor.disable_gpu_direct_kms();
+                                    }
+                                }
                             }
                         }
                     }
