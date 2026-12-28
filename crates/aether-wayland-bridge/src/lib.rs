@@ -323,6 +323,8 @@ struct WaylandClientSession {
     next_server_id: u32,
     output_width: u32,
     output_height: u32,
+    session_scale: u32,
+    client_comm: String,
     xkb_keymap: Vec<u8>,
     altgr_is_mod5: bool,
     dmabuf_main_device: u64,
@@ -681,11 +683,7 @@ impl WaylandClientSession {
     }
 
     fn output_scale(&self) -> u32 {
-        if self.output_width >= 2560 || self.output_height >= 1600 {
-            2
-        } else {
-            1
-        }
+        self.session_scale.max(1)
     }
 
     fn send_toplevel_configure(&mut self, wl_sid: u32, size_override: Option<(u32, u32)>) {
@@ -700,6 +698,7 @@ impl WaylandClientSession {
         let full_output = size_override == Some((self.output_width, self.output_height));
         let (init_w, init_h) = match size_override {
             Some((pw, ph)) => ((pw / scale).max(64) as i32, (ph / scale).max(64) as i32),
+            None if scale == 1 && is_unscaled_client_comm(&self.client_comm) => (0, 0),
             None => {
                 let lw = (self.output_width / scale).saturating_sub(16).min(1200).max(320) as i32;
                 let lh = (self.output_height / scale).saturating_sub(40).min(800).max(200) as i32;
@@ -2209,11 +2208,12 @@ impl WaylandClientSession {
             });
             (sx, sy, clip_rect)
         } else {
-            // Upscale non-HiDPI (buffer_scale < output_scale) surfaces such as Xwayland to fill their
-            // tile on 4K displays, but cap uniformly to tile/output bounds so fullscreen games that
-            // already render at high physical resolutions are never blown up beyond the tile.
+            // Upscale non-HiDPI (buffer_scale < output_scale) surfaces to fill their tile on 4K,
+            // or uniformly scale lower-resolution fullscreen buffers (e.g. 1080p game on 4K) to fit.
             let desired_fp16 = ((u64::from(out_scale) * 65_536) / u64::from(buf_scale)).max(1);
             let (max_w, max_h) = tile_bounds.unwrap_or((self.output_width, self.output_height));
+            let is_fullscreen_tile =
+                tile_bounds == Some((self.output_width, self.output_height));
             let scale_fp16 =
                 if buf_scale < out_scale && width > 0 && height > 0 && max_w > 0 && max_h > 0 {
                     let fit_x = (u64::from(max_w) * 65_536) / u64::from(width);
@@ -2226,6 +2226,17 @@ impl WaylandClientSession {
                     } else {
                         fit.min(desired_fp16)
                     }
+                } else if is_fullscreen_tile
+                    && out_scale == 1
+                    && width > 0
+                    && height > 0
+                    && width < max_w
+                    && height < max_h
+                    && width.saturating_mul(4) >= max_w
+                {
+                    let fit_x = (u64::from(max_w) * 65_536) / u64::from(width);
+                    let fit_y = (u64::from(max_h) * 65_536) / u64::from(height);
+                    fit_x.min(fit_y).max(65_536)
                 } else {
                     desired_fp16
                 } as u32;
@@ -2247,8 +2258,8 @@ impl WaylandClientSession {
                 if s.last_logged_geom != Some(geom_key) {
                     s.last_logged_geom = Some(geom_key);
                     eprintln!(
-                        "aether-wayland-bridge: surf={wl_sid} buf={width}x{height} bscale={buf_scale} vp_src={vp_src:?} vp_dst={vp_dst:?} tile={tile_bounds:?} scale_fp16={scale_x_fp16}x{scale_y_fp16} fmt=0x{:x} mod=0x{:x}",
-                        fmt_meta.fourcc, fmt_meta.modifier
+                        "aether-wayland-bridge: comm={} oscale={out_scale} surf={wl_sid} buf={width}x{height} bscale={buf_scale} vp_src={vp_src:?} vp_dst={vp_dst:?} tile={tile_bounds:?} scale_fp16={scale_x_fp16}x{scale_y_fp16} fmt=0x{:x} mod=0x{:x}",
+                        self.client_comm, fmt_meta.fourcc, fmt_meta.modifier
                     );
                 }
             }
@@ -2300,6 +2311,24 @@ impl WaylandClientSession {
     }
 }
 
+fn read_peer_comm(stream: &UnixStreamFd) -> String {
+    let Ok(cred) = stream.peer_cred() else {
+        return String::new();
+    };
+    if cred.pid <= 0 {
+        return String::new();
+    }
+    std::fs::read_to_string(format!("/proc/{}/comm", cred.pid))
+        .map(|s| s.trim().to_owned())
+        .unwrap_or_default()
+}
+
+/// Clients that expect 1:1 physical pixel geometry across wl_output, xdg_output, and xdg_toplevel
+/// (rootful Xwayland without HiDPI scaling splits XRandR mode from logical configure size at scale=2).
+fn is_unscaled_client_comm(comm: &str) -> bool {
+    comm == "Xwayland" || comm.starts_with("Xwayland") || comm == "gamescope"
+}
+
 /// Rootless Wayland-to-Aether bridge server.
 pub struct WaylandBridgeServer {
     listener: UnixStreamListener,
@@ -2308,6 +2337,7 @@ pub struct WaylandBridgeServer {
     parent_broker: BrokerClient,
     xkb_keymap: Vec<u8>,
     altgr_is_mod5: bool,
+    wl_scale_override: Option<u32>,
     dmabuf_main_device: u64,
     dmabuf_modifiers: Vec<u64>,
     sessions: Vec<WaylandClientSession>,
@@ -2322,13 +2352,14 @@ impl WaylandBridgeServer {
         let layout = std::env::var("XKB_DEFAULT_LAYOUT").unwrap_or_else(|_| "us".to_owned());
         let variant = std::env::var("XKB_DEFAULT_VARIANT").unwrap_or_default();
         let options = std::env::var("XKB_DEFAULT_OPTIONS").unwrap_or_default();
-        Self::bind_with_keymap(
+        Self::bind_with_options(
             wayland_socket_path,
             broker_socket_path,
             compositor_socket_path,
             &layout,
             &variant,
             &options,
+            None,
         )
     }
 
@@ -2339,6 +2370,26 @@ impl WaylandBridgeServer {
         kb_layout: &str,
         kb_variant: &str,
         kb_options: &str,
+    ) -> io::Result<Self> {
+        Self::bind_with_options(
+            wayland_socket_path,
+            broker_socket_path,
+            compositor_socket_path,
+            kb_layout,
+            kb_variant,
+            kb_options,
+            None,
+        )
+    }
+
+    pub fn bind_with_options(
+        wayland_socket_path: &Path,
+        broker_socket_path: &Path,
+        compositor_socket_path: &Path,
+        kb_layout: &str,
+        kb_variant: &str,
+        kb_options: &str,
+        wl_scale_override: Option<u32>,
     ) -> io::Result<Self> {
         let mut parent_broker = BrokerClient::connect(broker_socket_path)?;
         parent_broker
@@ -2364,6 +2415,7 @@ impl WaylandBridgeServer {
             parent_broker,
             xkb_keymap,
             altgr_is_mod5,
+            wl_scale_override: wl_scale_override.map(|s| s.clamp(1, 2)),
             dmabuf_main_device,
             dmabuf_modifiers,
             sessions: Vec::new(),
@@ -2474,6 +2526,18 @@ impl WaylandBridgeServer {
         let aether_clip_read = cr_tok.and_then(&mut activate_retry);
         let aether_clip_write = cw_tok.and_then(&mut activate_retry);
 
+        let client_comm = read_peer_comm(&stream);
+        let auto_scale = if output_width >= 2560 || output_height >= 1600 {
+            2
+        } else {
+            1
+        };
+        let session_scale = match self.wl_scale_override {
+            Some(s) => s,
+            None if is_unscaled_client_comm(&client_comm) => 1,
+            None => auto_scale,
+        };
+
         let mut objects = HashMap::new();
         objects.insert(WL_DISPLAY_ID, WlObject::Display);
         Ok(WaylandClientSession {
@@ -2503,6 +2567,8 @@ impl WaylandBridgeServer {
             next_server_id: 0xFF00_0001,
             output_width,
             output_height,
+            session_scale,
+            client_comm,
             xkb_keymap: self.xkb_keymap.clone(),
             altgr_is_mod5: self.altgr_is_mod5,
             dmabuf_main_device: self.dmabuf_main_device,

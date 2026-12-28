@@ -2000,3 +2000,141 @@ fn wp_viewporter_scales_buffer_and_xdg_output_reports_logical_4k() {
     assert!(comp.wait().unwrap().success());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn wayland_bridge_wl_scale_1_reports_native_4k_logical_size() {
+    let pid = std::process::id();
+    let dir = std::env::temp_dir().join(format!("aether-wl-scale1-e2e-{pid}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let comp_sock = dir.join("compositor.sock");
+    let ctrl_sock = dir.join("control.sock");
+    let broker_sock = dir.join("broker.sock");
+    let trusted_sock = dir.join("trusted.sock");
+    let wl_sock = dir.join("wayland-0");
+
+    let mut comp = Command::new(env!("CARGO_BIN_EXE_aether-compositord"))
+        .args([
+            "--compositor-socket",
+            comp_sock.to_str().unwrap(),
+            "--control-socket",
+            ctrl_sock.to_str().unwrap(),
+            "--width",
+            "3840",
+            "--height",
+            "2160",
+            "--tick-ms",
+            "5",
+        ])
+        .spawn()
+        .expect("spawn compositord");
+    wait_for_socket(&ctrl_sock, Duration::from_secs(2));
+    wait_for_socket(&comp_sock, Duration::from_secs(2));
+
+    let mut broker = Command::new(env!("CARGO_BIN_EXE_aether-brokerd"))
+        .args([
+            "--broker-socket",
+            broker_sock.to_str().unwrap(),
+            "--control-socket",
+            ctrl_sock.to_str().unwrap(),
+            "--trusted-socket",
+            trusted_sock.to_str().unwrap(),
+        ])
+        .spawn()
+        .expect("spawn brokerd");
+    wait_for_socket(&broker_sock, Duration::from_secs(2));
+    wait_for_socket(&trusted_sock, Duration::from_secs(2));
+
+    let mut bridge = Command::new(env!("CARGO_BIN_EXE_aether-wayland-bridge"))
+        .args([
+            "--wayland-socket",
+            wl_sock.to_str().unwrap(),
+            "--broker-socket",
+            broker_sock.to_str().unwrap(),
+            "--compositor-socket",
+            comp_sock.to_str().unwrap(),
+            "--wl-scale",
+            "1",
+        ])
+        .spawn()
+        .expect("spawn wayland-bridge");
+    wait_for_socket(&wl_sock, Duration::from_secs(2));
+
+    let wl = UnixStreamFd::connect(&wl_sock).unwrap();
+    let mut b = Vec::new();
+    wl_put_u32(&mut b, 2);
+    wl.send_bytes(&wl_encode_msg(WL_DISPLAY_ID, 1, &b), &[])
+        .unwrap();
+
+    for (name, iface, ver, id) in [
+        (GLOBAL_WL_OUTPUT, "wl_output", 4u32, 3u32),
+        (GLOBAL_ZXDG_OUTPUT_MANAGER, "zxdg_output_manager_v1", 3, 4),
+    ] {
+        let mut args = Vec::new();
+        wl_put_u32(&mut args, name);
+        wl_put_str(&mut args, iface);
+        wl_put_u32(&mut args, ver);
+        wl_put_u32(&mut args, id);
+        wl.send_bytes(&wl_encode_msg(2, 0, &args), &[]).unwrap();
+    }
+
+    let mut b = Vec::new();
+    wl_put_u32(&mut b, 5);
+    wl_put_u32(&mut b, 3);
+    wl.send_bytes(&wl_encode_msg(4, 1, &b), &[]).unwrap();
+
+    let mut b = Vec::new();
+    wl_put_u32(&mut b, 6);
+    wl.send_bytes(&wl_encode_msg(WL_DISPLAY_ID, 0, &b), &[])
+        .unwrap();
+
+    wl.set_nonblocking(true).unwrap();
+    let mut rx = Vec::new();
+    let mut tmp = [0u8; 4096];
+    let mut fds = Vec::new();
+    let mut out_scale = None;
+    let mut logical_size = None;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut synced = false;
+    while Instant::now() < deadline && !synced {
+        if let Ok(n) = wl.recv_bytes(&mut tmp, &mut fds) {
+            if n > 0 {
+                rx.extend_from_slice(&tmp[..n]);
+            }
+        }
+        while rx.len() >= 8 {
+            let oid = u32::from_le_bytes(rx[0..4].try_into().unwrap());
+            let w1 = u32::from_le_bytes(rx[4..8].try_into().unwrap());
+            let op = (w1 & 0xFFFF) as u16;
+            let sz = (w1 >> 16) as usize;
+            if rx.len() < sz {
+                break;
+            }
+            if oid == 3 && op == 3 && sz >= 12 {
+                out_scale = Some(i32::from_le_bytes(rx[8..12].try_into().unwrap()));
+            }
+            if oid == 5 && op == 1 && sz >= 16 {
+                let lw = i32::from_le_bytes(rx[8..12].try_into().unwrap());
+                let lh = i32::from_le_bytes(rx[12..16].try_into().unwrap());
+                logical_size = Some((lw, lh));
+            }
+            if oid == 6 && op == 0 {
+                synced = true;
+            }
+            rx.drain(..sz);
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(out_scale, Some(1));
+    assert_eq!(logical_size, Some((3840, 2160)));
+
+    drop(wl);
+    for child in [&bridge, &broker, &comp] {
+        send_sigterm(child.id()).unwrap();
+    }
+    assert!(bridge.wait().unwrap().success());
+    assert!(broker.wait().unwrap().success());
+    assert!(comp.wait().unwrap().success());
+    let _ = std::fs::remove_dir_all(&dir);
+}

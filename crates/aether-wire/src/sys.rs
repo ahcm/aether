@@ -968,6 +968,28 @@ impl UnixStreamFd {
         set_fd_nonblocking(self.fd.as_raw_fd(), nonblocking)
     }
 
+    pub fn peer_cred(&self) -> io::Result<PeerCred> {
+        let mut cred = PeerCred {
+            pid: 0,
+            uid: 0,
+            gid: 0,
+        };
+        let mut len = size_of::<PeerCred>() as u32;
+        let rc = unsafe {
+            getsockopt(
+                self.fd.as_raw_fd(),
+                SOL_SOCKET,
+                SO_PEERCRED,
+                (&mut cred as *mut PeerCred).cast::<c_void>(),
+                &mut len,
+            )
+        };
+        if rc < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(cred)
+    }
+
     pub fn send_bytes(&self, payload: &[u8], fds: &[BorrowedFd<'_>]) -> io::Result<usize> {
         if fds.len() > crate::MAX_FDS_PER_MSG {
             return Err(io::Error::new(

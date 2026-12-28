@@ -52,6 +52,7 @@ fn main() -> std::io::Result<()> {
     let mut kb_layout = env::var("XKB_DEFAULT_LAYOUT").unwrap_or_else(|_| "us".to_owned());
     let mut kb_variant = env::var("XKB_DEFAULT_VARIANT").unwrap_or_default();
     let mut kb_options = env::var("XKB_DEFAULT_OPTIONS").unwrap_or_default();
+    let mut wl_scale: Option<String> = None;
 
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -98,6 +99,9 @@ fn main() -> std::io::Result<()> {
                 if let Some(v) = args.next() {
                     kb_options = v;
                 }
+            }
+            "--wl-scale" => {
+                wl_scale = args.next();
             }
             _ => {}
         }
@@ -205,24 +209,25 @@ fn main() -> std::io::Result<()> {
     );
 
     // 4. Isolated Rootless Wayland Compatibility Bridge.
-    children.push(
-        Command::new(sibling_bin("aether-wayland-bridge"))
-            .args([
-                "--wayland-socket",
-                wayland_sock.to_str().unwrap(),
-                "--broker-socket",
-                broker_sock.to_str().unwrap(),
-                "--compositor-socket",
-                comp_sock.to_str().unwrap(),
-                "--kb-layout",
-                &kb_layout,
-                "--kb-variant",
-                &kb_variant,
-                "--kb-options",
-                &kb_options,
-            ])
-            .spawn()?,
-    );
+    let mut bridge_cmd = Command::new(sibling_bin("aether-wayland-bridge"));
+    bridge_cmd.args([
+        "--wayland-socket",
+        wayland_sock.to_str().unwrap(),
+        "--broker-socket",
+        broker_sock.to_str().unwrap(),
+        "--compositor-socket",
+        comp_sock.to_str().unwrap(),
+        "--kb-layout",
+        &kb_layout,
+        "--kb-variant",
+        &kb_variant,
+        "--kb-options",
+        &kb_options,
+    ]);
+    if let Some(ref sc) = wl_scale {
+        bridge_cmd.args(["--wl-scale", sc]);
+    }
+    children.push(bridge_cmd.spawn()?);
     wait_for_socket(&wayland_sock, Duration::from_secs(3))?;
 
     println!("aether-session ready:");
