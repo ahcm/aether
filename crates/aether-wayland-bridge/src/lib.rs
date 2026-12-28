@@ -391,6 +391,7 @@ impl WaylandClientSession {
     /// subsurfaces (such as Firefox's MozContainer WebRender subsurface) to their parent.
     fn resolve_pointer_target(&self, aether_sid: u64, phys_x: i32, phys_y: i32) -> Option<(u32, i32, i32)> {
         let mut wl_sid = self.resolve_wl_surface(aether_sid)?;
+        let out_scale = self.output_scale().max(1) as i32;
         let mut sx = phys_x;
         let mut sy = phys_y;
         for _ in 0..8 {
@@ -398,7 +399,7 @@ impl WaylandClientSession {
             if surf.input_region_empty {
                 if let Some(parent) = surf.parent_wl_surface {
                     if let Some(psurf) = self.surfaces.get(&parent) {
-                        let pscale = psurf.buffer_scale.max(1) as i32;
+                        let pscale = psurf.buffer_scale.max(self.output_scale()).max(1) as i32;
                         sx = sx.saturating_add(surf.sub_pos_x.saturating_mul(pscale));
                         sy = sy.saturating_add(surf.sub_pos_y.saturating_mul(pscale));
                         wl_sid = parent;
@@ -408,13 +409,15 @@ impl WaylandClientSession {
             }
             break;
         }
-        let scale = self
+        // Surface-local coordinates in Wayland are always in logical pixels (physical / output_scale),
+        // whether the client rendered at buffer_scale=output_scale (1:1) or buffer_scale=1 (upscaled).
+        let div = self
             .surfaces
             .get(&wl_sid)
-            .map(|s| s.buffer_scale.max(1) as i64)
-            .unwrap_or(1);
-        let fx = (((sx as i64) * 256) / scale) as i32;
-        let fy = (((sy as i64) * 256) / scale) as i32;
+            .map(|s| s.buffer_scale.max(self.output_scale()).max(1) as i64)
+            .unwrap_or(i64::from(out_scale));
+        let fx = (((sx as i64) * 256) / div) as i32;
+        let fy = (((sy as i64) * 256) / div) as i32;
         Some((wl_sid, fx, fy))
     }
 
@@ -1871,14 +1874,8 @@ impl WaylandClientSession {
         let Ok(rel) = SyncFence::create() else { return };
         let _ = acq.signal();
 
-        let (pos_x, pos_y, damage, frame_cb) = {
-            let parent_scale = self
-                .surfaces
-                .get(&wl_sid)
-                .and_then(|s| s.parent_wl_surface)
-                .and_then(|pid| self.surfaces.get(&pid))
-                .map(|p| p.buffer_scale.max(1) as i32)
-                .unwrap_or(1);
+        let out_scale = self.output_scale().max(1);
+        let (pos_x, pos_y, damage, frame_cb, buf_scale) = {
             let s = self.surfaces.get_mut(&wl_sid).unwrap();
             let dmg = s.pending_damage.take().unwrap_or(Rect {
                 x: 0,
@@ -1887,11 +1884,20 @@ impl WaylandClientSession {
                 height,
             });
             (
-                s.sub_pos_x.saturating_mul(parent_scale),
-                s.sub_pos_y.saturating_mul(parent_scale),
+                s.sub_pos_x.saturating_mul(out_scale as i32),
+                s.sub_pos_y.saturating_mul(out_scale as i32),
                 dmg,
                 s.pending_frame_cb.take(),
+                s.buffer_scale.max(1),
             )
+        };
+        // Upscale non-HiDPI (buffer_scale < output_scale) surfaces such as Xwayland so they
+        // fill their full logical tile on 4K displays; HiDPI (buffer_scale == output_scale) stays 1:1.
+        let scale_fp16 = ((u64::from(out_scale) * 65_536) / u64::from(buf_scale)).max(1) as u32;
+        let transform = Transform2D {
+            scale_x_fp16: scale_fp16,
+            scale_y_fp16: scale_fp16,
+            rotation_deg: 0,
         };
 
         let _ = self.aether_cc.commit_surface_with_format(
@@ -1904,7 +1910,7 @@ impl WaylandClientSession {
                 pos_y,
                 damage,
                 clip: None,
-                transform: Transform2D::default(),
+                transform,
                 color: ColorMeta::default(),
                 protection: ProtectionFlags::default(),
                 semantics: Vec::new(),

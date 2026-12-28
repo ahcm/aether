@@ -2647,6 +2647,42 @@ fn blit_surface_transformed(
         return;
     }
 
+    // Fast path for exact 2x integer upscale (1x Wayland/Xwayland surfaces on 4K HiDPI displays).
+    if transform.rotation_deg == 0
+        && transform.scale_x_fp16 == 131_072
+        && transform.scale_y_fp16 == 131_072
+    {
+        let fw = fb_w as usize;
+        let sw = src_w as usize;
+        let max_sx = sw - 1;
+        let max_sy = (src_h as usize) - 1;
+        for dy in y0..y1 {
+            let sy = (((dy - dst_y) as usize) >> 1).min(max_sy);
+            let d_row = (dy as usize) * fw;
+            let s_row = sy * sw;
+            if redact {
+                fb[d_row + (x0 as usize)..d_row + (x1 as usize)].fill(REDACTED_PIXEL);
+            } else if opaque {
+                for dx in x0..x1 {
+                    let sx = (((dx - dst_x) as usize) >> 1).min(max_sx);
+                    fb[d_row + (dx as usize)] = src[s_row + sx];
+                }
+            } else {
+                for dx in x0..x1 {
+                    let sx = (((dx - dst_x) as usize) >> 1).min(max_sx);
+                    let px = src[s_row + sx];
+                    let alpha = px >> 24;
+                    if alpha == 0xFF {
+                        fb[d_row + (dx as usize)] = px;
+                    } else if alpha > 0 {
+                        fb[d_row + (dx as usize)] = blend_src_over(px, fb[d_row + (dx as usize)]);
+                    }
+                }
+            }
+        }
+        return;
+    }
+
     let (rot_w, rot_h) = if transform.rotation_deg == 90 || transform.rotation_deg == 270 {
         (src_h, src_w)
     } else {

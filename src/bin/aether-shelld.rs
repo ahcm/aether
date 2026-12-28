@@ -114,10 +114,11 @@ fn launch_terminal(args: &ShellArgs) {
     }
     candidates.push(sibling_bin("aether-demo-app").to_string_lossy().into_owned());
 
+    let wl_display = env::var("WAYLAND_DISPLAY").unwrap_or_else(|_| "wayland-0".to_owned());
     for bin in candidates {
         let res = Command::new(&bin)
             .env("XDG_RUNTIME_DIR", &args.runtime_dir)
-            .env("WAYLAND_DISPLAY", "wayland-0")
+            .env("WAYLAND_DISPLAY", &wl_display)
             .env("AETHER_BROKER_SOCKET", &args.client_broker_sock)
             .env("AETHER_COMPOSITOR_SOCKET", &args.comp_sock)
             .spawn();

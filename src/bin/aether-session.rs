@@ -162,6 +162,27 @@ fn main() -> std::io::Result<()> {
     wait_for_socket(&broker_sock, Duration::from_secs(3))?;
     wait_for_socket(&trusted_sock, Duration::from_secs(3))?;
 
+    // Preserve the host XDG_RUNTIME_DIR (for PipeWire/PulseAudio/D-Bus) by exposing a
+    // symlink `$XDG_RUNTIME_DIR/wayland-aether -> <runtime_dir>/wayland-0` when possible.
+    let (app_xdg_runtime_dir, app_wayland_display, wayland_symlink) =
+        match env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
+            Some(host_xdg) => {
+                let host_dir = PathBuf::from(&host_xdg);
+                if host_dir == runtime_dir {
+                    (host_dir, "wayland-0".to_owned(), None)
+                } else {
+                    let link = host_dir.join("wayland-aether");
+                    let _ = fs::remove_file(&link);
+                    if std::os::unix::fs::symlink(&wayland_sock, &link).is_ok() {
+                        (host_dir, "wayland-aether".to_owned(), Some(link))
+                    } else {
+                        (runtime_dir.clone(), "wayland-0".to_owned(), None)
+                    }
+                }
+            }
+            None => (runtime_dir.clone(), "wayland-0".to_owned(), None),
+        };
+
     // 3. Trusted Shell + Master-Stack Tiling WM + Hotkey Launcher (Alt+Enter / Super+Enter).
     children.push(
         Command::new(sibling_bin("aether-shelld"))
@@ -173,8 +194,10 @@ fn main() -> std::io::Result<()> {
                 "--compositor-socket",
                 comp_sock.to_str().unwrap(),
                 "--runtime-dir",
-                runtime_dir.to_str().unwrap(),
+                app_xdg_runtime_dir.to_str().unwrap(),
             ])
+            .env("XDG_RUNTIME_DIR", &app_xdg_runtime_dir)
+            .env("WAYLAND_DISPLAY", &app_wayland_display)
             .env("XKB_DEFAULT_LAYOUT", &kb_layout)
             .env("XKB_DEFAULT_VARIANT", &kb_variant)
             .env("XKB_DEFAULT_OPTIONS", &kb_options)
@@ -205,8 +228,8 @@ fn main() -> std::io::Result<()> {
     println!("aether-session ready:");
     println!("  AETHER_BROKER_SOCKET={}", broker_sock.display());
     println!("  AETHER_COMPOSITOR_SOCKET={}", comp_sock.display());
-    println!("  XDG_RUNTIME_DIR={}", runtime_dir.display());
-    println!("  WAYLAND_DISPLAY=wayland-0");
+    println!("  XDG_RUNTIME_DIR={}", app_xdg_runtime_dir.display());
+    println!("  WAYLAND_DISPLAY={app_wayland_display}");
     println!(
         "  Keyboard: layout={} variant={}",
         kb_layout,
@@ -227,8 +250,8 @@ fn main() -> std::io::Result<()> {
             let rest: Vec<&str> = parts.collect();
             match Command::new(&bin)
                 .args(&rest)
-                .env("XDG_RUNTIME_DIR", &runtime_dir)
-                .env("WAYLAND_DISPLAY", "wayland-0")
+                .env("XDG_RUNTIME_DIR", &app_xdg_runtime_dir)
+                .env("WAYLAND_DISPLAY", &app_wayland_display)
                 .env("AETHER_BROKER_SOCKET", &broker_sock)
                 .env("AETHER_COMPOSITOR_SOCKET", &comp_sock)
                 .env("XKB_DEFAULT_LAYOUT", &kb_layout)
@@ -270,6 +293,9 @@ fn main() -> std::io::Result<()> {
     }
     for mut child in children.into_iter().rev() {
         let _ = child.wait();
+    }
+    if let Some(link) = wayland_symlink {
+        let _ = fs::remove_file(link);
     }
     Ok(())
 }
