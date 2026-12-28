@@ -1528,7 +1528,22 @@ impl HeadlessCompositor {
                 .surfaces
                 .values()
                 .filter(|s| {
-                    s.parent.is_none() && s.stratum == Stratum::Normal && s.committed.is_some()
+                    if s.parent.is_some() || s.stratum != Stratum::Normal || s.committed.is_none() {
+                        return false;
+                    }
+                    let l = s.committed.as_ref().unwrap();
+                    let (ox, oy) = self.effective_origin(s.id);
+                    let (dw, dh) = transformed_dims(l.width, l.height, l.transform);
+                    let inter = intersect_rects(
+                        Rect {
+                            x: ox,
+                            y: oy,
+                            width: dw,
+                            height: dh,
+                        },
+                        out_rect,
+                    );
+                    inter.width > 0 && inter.height > 0
                 })
                 .map(|s| s.id)
                 .max();
@@ -3089,6 +3104,13 @@ impl HeadlessCompositor {
                         },
                         Vec::new(),
                     );
+                }
+                if target_surface_id == 0 {
+                    if self.focused_surface_id.is_some() {
+                        self.focused_surface_id = None;
+                        self.damage_all();
+                    }
+                    return (CompositorMsg::Ok, Vec::new());
                 }
                 let Some(surface) = self.surfaces.get(&target_surface_id) else {
                     return (

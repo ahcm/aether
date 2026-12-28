@@ -11,6 +11,9 @@
 //! - `Alt+M` / `Super+M`: swap/promote focused window to master
 //! - `Alt+F` / `Super+F`: toggle monocle layout
 //! - `Alt+Shift+F` / `Super+Shift+F`: toggle true borderless fullscreen (hides top bar)
+//! - `Alt+1..9` / `Super+1..9`: switch to workspace 1..9
+//! - `Alt+Shift+1..9` / `Super+Shift+1..9`: move focused window to workspace 1..9
+//! - `Alt+Left/Right` / `Super+Left/Right`: previous/next workspace (+Shift moves window & follows)
 //! - `Alt+Q` / `Super+Q`: close focused window
 //! - `PrintScreen` / `Alt+P` / `Super+P`: capture capability-gated PNG screenshot
 
@@ -25,12 +28,16 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aether_client::{BrokerClient, CommitParams, CompositorClient};
 use aether_input::{MOD_ALT, MOD_SHIFT, MOD_SUPER};
-use aether_shell::{MasterStackTiler, encode_argb8888_png, render_status_bar};
+use aether_shell::{
+    MasterStackTiler, WORKSPACE_COUNT, encode_argb8888_png, render_status_bar_with_workspaces,
+};
 use aether_wire::{
     CapabilityScope, ColorMeta, InputEvent, ProtectionFlags, Rect, ShmMemfd, Stratum, Transform2D,
     install_termination_handler,
 };
 
+const KEY_1: u32 = 2;
+const KEY_9: u32 = 10;
 const KEY_TAB: u32 = 15;
 const KEY_Q: u32 = 16;
 const KEY_P: u32 = 25;
@@ -42,6 +49,8 @@ const KEY_K: u32 = 37;
 const KEY_L: u32 = 38;
 const KEY_M: u32 = 50;
 const KEY_SYSRQ: u32 = 99;
+const KEY_LEFT: u32 = 105;
+const KEY_RIGHT: u32 = 106;
 const KEY_PRINT: u32 = 210;
 
 struct ShellArgs {
@@ -278,6 +287,28 @@ fn main() -> std::io::Result<()> {
             }
         }
     }
+    // Register workspace switching (Alt/Super + 1..9, Left/Right) and move-window (+Shift).
+    let mut ws_keys: Vec<u32> = (KEY_1..=KEY_9).collect();
+    ws_keys.push(KEY_LEFT);
+    ws_keys.push(KEY_RIGHT);
+    for kc in ws_keys {
+        for mods in [
+            MOD_ALT,
+            MOD_SUPER,
+            MOD_ALT | MOD_SHIFT,
+            MOD_SUPER | MOD_SHIFT,
+        ] {
+            if let Ok((_, _, tok)) = bc.request_capability(
+                CapabilityScope::RegisterHotkey {
+                    keycode: kc,
+                    modifiers: mods,
+                },
+                0,
+            ) {
+                hotkey_tokens.push(tok);
+            }
+        }
+    }
     for prt_kc in [KEY_SYSRQ, KEY_PRINT] {
         if let Ok((_, _, tok)) = bc.request_capability(
             CapabilityScope::RegisterHotkey {
@@ -305,8 +336,7 @@ fn main() -> std::io::Result<()> {
     let mut tiler = MasterStackTiler::new(out_w, out_h);
     let bar_h = tiler.bar_height.max(1);
     let mut last_applied: HashMap<u64, Rect> = HashMap::new();
-    let mut last_bar_label = String::new();
-    let mut last_bar_hidden = false;
+    let mut last_bar_state: Option<(usize, [usize; WORKSPACE_COUNT], String, bool)> = None;
     let mut status_notice: Option<(String, Instant)> = None;
 
     while !terminate.load(Ordering::Acquire) {
@@ -372,6 +402,29 @@ fn main() -> std::io::Result<()> {
                         }
                         layout_dirty = true;
                     }
+                    KEY_1..=KEY_9 => {
+                        let target_ws = (keycode - KEY_1) as usize;
+                        let next_focus = if (modifiers & MOD_SHIFT) != 0 {
+                            tiler.move_focused_to_workspace(target_ws, false)
+                        } else {
+                            tiler.switch_workspace(target_ws)
+                        };
+                        let _ = cc.focus_surface(lay_cap_h, next_focus.unwrap_or(0));
+                        layout_dirty = true;
+                    }
+                    KEY_LEFT | KEY_RIGHT => {
+                        let delta = if keycode == KEY_LEFT { -1isize } else { 1isize };
+                        let next_focus = if (modifiers & MOD_SHIFT) != 0 {
+                            let target = ((tiler.active_workspace as isize + delta)
+                                .rem_euclid(WORKSPACE_COUNT as isize))
+                                as usize;
+                            tiler.move_focused_to_workspace(target, true)
+                        } else {
+                            tiler.switch_workspace_relative(delta)
+                        };
+                        let _ = cc.focus_surface(lay_cap_h, next_focus.unwrap_or(0));
+                        layout_dirty = true;
+                    }
                     KEY_Q => {
                         if let Some(sid) = tiler.focused {
                             let _ = cc.close_surface(lay_cap_h, sid);
@@ -409,9 +462,7 @@ fn main() -> std::io::Result<()> {
             let prev_focused = tiler.focused;
             tiler.sync_windows(&surfaces);
             if tiler.focused != prev_focused {
-                if let Some(sid) = tiler.focused {
-                    let _ = cc.focus_surface(lay_cap_h, sid);
-                }
+                let _ = cc.focus_surface(lay_cap_h, tiler.focused.unwrap_or(0));
             }
 
             if status_notice
@@ -433,24 +484,35 @@ fn main() -> std::io::Result<()> {
                 None => "0/0".to_owned(),
             };
             let bar_label = if let Some((ref msg, _)) = status_notice {
-                format!("AETHER | W:{} | {} | {}", pos_tag, mode, msg)
-            } else if out_w >= 1000 {
+                format!("| W:{} | {} | {}", pos_tag, mode, msg)
+            } else if out_w >= 1200 {
                 format!(
-                    "AETHER | W:{} | {} {}% | ALT+RET:TERM  TAB/J/K:FOC  H/L:SIZE  M:SWAP  F:MONO  SHFT+F:FULL  Q:CLOSE  PRTSC:SHOT",
+                    "| W:{} | {} {}% | ALT+1-9:WS  SHFT+1-9:MOVE  RET:TERM  TAB/J/K:FOC  H/L:SIZE  M:SWAP  F:MONO  SHFT+F:FULL  Q:CLOSE  PRTSC:SHOT",
                     pos_tag,
                     mode,
                     tiler.master_ratio_pct
                 )
+            } else if out_w >= 640 {
+                format!("| W:{} | {} {}%", pos_tag, mode, tiler.master_ratio_pct)
             } else {
-                format!("AETHER W:{} {}", pos_tag, mode)
+                format!("W:{} {}", pos_tag, mode)
             };
 
+            let ws_counts = tiler.workspace_window_counts();
             let bar_hidden = tiler.fullscreen;
-            if bar_hidden != last_bar_hidden || (!bar_hidden && bar_label != last_bar_label) {
+            let cur_bar_state = (tiler.active_workspace, ws_counts, bar_label.clone(), bar_hidden);
+            if last_bar_state.as_ref() != Some(&cur_bar_state) {
                 let shm = ShmMemfd::create((out_w as usize) * (bar_h as usize) * 4)?;
                 {
                     let mut map = shm.map_mut()?;
-                    render_status_bar(out_w, bar_h, &bar_label, map.as_mut_slice());
+                    render_status_bar_with_workspaces(
+                        out_w,
+                        bar_h,
+                        tiler.active_workspace,
+                        &ws_counts,
+                        &bar_label,
+                        map.as_mut_slice(),
+                    );
                 }
                 let bar_y = if bar_hidden { -(bar_h as i32) } else { 0 };
                 let _ = cc.commit_surface(CommitParams {
@@ -475,8 +537,7 @@ fn main() -> std::io::Result<()> {
                     acquire_fence: None,
                     release_fence: None,
                 });
-                last_bar_label = bar_label;
-                last_bar_hidden = bar_hidden;
+                last_bar_state = Some(cur_bar_state);
             }
 
             for (sid, rect) in plan {
