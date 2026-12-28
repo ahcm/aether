@@ -1825,9 +1825,24 @@ impl WaylandClientSession {
                     wl_get_i32(payload, &mut off),
                 ) {
                     if w > 0 && h > 0 {
+                        let out_scale = self.output_scale().max(1);
                         if let Some(surf) = self.surfaces.get_mut(&obj_id) {
                             let scale = if opcode == 2 {
-                                surf.buffer_scale.max(1) as i32
+                                if surf.viewport_src.is_some() {
+                                    // Surface-local damage with viewport crop cannot be mapped without buffer size;
+                                    // use a large rect so commit clamps to full buffer cleanly.
+                                    surf.pending_damage = Some(Rect {
+                                        x: 0,
+                                        y: 0,
+                                        width: 65_535,
+                                        height: 65_535,
+                                    });
+                                    return;
+                                } else if surf.viewport_dst.is_some() {
+                                    out_scale.max(surf.buffer_scale).max(1) as i32
+                                } else {
+                                    surf.buffer_scale.max(1) as i32
+                                }
                             } else {
                                 1
                             };
@@ -3618,6 +3633,9 @@ impl WaylandBridgeServer {
         } else {
             1
         };
+        if let Some(ref mut xwm) = self.xwm {
+            xwm.set_hidpi_scale(self.wl_scale_override.unwrap_or(auto_scale));
+        }
         let session_scale = match self.wl_scale_override {
             Some(s) => s,
             None if is_unscaled_client_comm(&client_comm) => 1,

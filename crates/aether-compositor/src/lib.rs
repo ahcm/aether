@@ -45,6 +45,9 @@ pub struct CompositorConfig {
     pub indicator_color: u32,
     /// When true, renders a software pointer cursor over the display framebuffer.
     pub cursor_visible: bool,
+    /// When true, the DRM hardware cursor plane renders the pointer so pointer motion does not
+    /// damage or composite the primary framebuffer.
+    pub hardware_cursor: bool,
     /// When true, uses `HybridRenderer::auto()` (Vulkan GPU with software fallback).
     pub use_gpu_renderer: bool,
     /// When true, enables zero-copy KMS direct scanout bypass for full-output 1:1 DMA-BUF surfaces.
@@ -77,6 +80,7 @@ impl CompositorConfig {
             },
             indicator_color: DEFAULT_INDICATOR_COLOR,
             cursor_visible: false,
+            hardware_cursor: false,
             use_gpu_renderer: false,
             kms_direct_scanout: false,
             fast_fullscreen_present: false,
@@ -633,7 +637,7 @@ impl HeadlessCompositor {
     pub fn present_framebuffer(&self) -> (&[u32], Option<(i32, i32, u32)>) {
         if let Some(sid) = self.fast_present_sid {
             if let Some(l) = self.surfaces.get(&sid).and_then(|s| s.committed.as_ref()) {
-                let cursor = if self.config.cursor_visible {
+                let cursor = if self.config.cursor_visible && !self.config.hardware_cursor {
                     let ui_scale = if self.config.width >= 2560 || self.config.height >= 1600 {
                         2
                     } else {
@@ -699,7 +703,10 @@ impl HeadlessCompositor {
     /// hit-tested focus transitions, and scoped hotkey leases.
     pub fn inject_hardware_input(&mut self, event: InputEvent) {
         if let InputEvent::PointerMove { x, y } = event {
-            if self.config.cursor_visible && (self.pointer_x != x || self.pointer_y != y) {
+            if self.config.cursor_visible
+                && !self.config.hardware_cursor
+                && (self.pointer_x != x || self.pointer_y != y)
+            {
                 let old_box = self.cursor_bbox(self.pointer_x, self.pointer_y);
                 let new_box = self.cursor_bbox(x, y);
                 self.damage_area(old_box);
@@ -1858,7 +1865,7 @@ impl HeadlessCompositor {
             );
         }
 
-        if self.config.cursor_visible {
+        if self.config.cursor_visible && !self.config.hardware_cursor {
             let ui_scale = if out_w >= 2560 || out_h >= 1600 { 2 } else { 1 };
             draw_cursor(
                 &mut self.framebuffer,
@@ -3197,7 +3204,20 @@ fn decode_buffer_pixels(
                 heap: DmaBufHeap::DeviceLocal,
                 provenance_identity: IdentityId(0),
             };
-            if let Ok(opaque) = vk.readback_dmabuf_to_argb8888(&desc, dup_fd, force_opaque, out) {
+            let vk_dmg = damage.and_then(|d| {
+                let x0 = d.x.clamp(0, width as i32) as u32;
+                let y0 = d.y.clamp(0, height as i32) as u32;
+                let x1 = d.x.saturating_add(d.width as i32).clamp(0, width as i32) as u32;
+                let y1 = d.y.saturating_add(d.height as i32).clamp(0, height as i32) as u32;
+                if x1 > x0 && y1 > y0 {
+                    Some((x0, y0, x1 - x0, y1 - y0))
+                } else {
+                    None
+                }
+            });
+            if let Ok(opaque) =
+                vk.readback_dmabuf_to_argb8888(&desc, dup_fd, force_opaque, vk_dmg, out)
+            {
                 return opaque;
             }
         }
@@ -3381,7 +3401,6 @@ fn latch_surface_pending(
             let damage_opt = if coalesced_same_dims
                 && prev_same_dims
                 && prev_valid
-                && commit.buffer_format.modifier == modifier::LINEAR
                 && commit.damage.width > 0
                 && commit.damage.height > 0
             {

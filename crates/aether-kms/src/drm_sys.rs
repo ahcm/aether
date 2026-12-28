@@ -37,12 +37,16 @@ const fn drm_iowr<T>(nr: u32) -> u64 {
     ioc(IOC_READ | IOC_WRITE, DRM_IOCTL_BASE, nr, size_of::<T>())
 }
 
+pub const DRM_CAP_CURSOR_WIDTH: u64 = 8;
+pub const DRM_CAP_CURSOR_HEIGHT: u64 = 9;
 pub const DRM_CLIENT_CAP_UNIVERSAL_PLANES: u64 = 2;
 pub const DRM_CLIENT_CAP_ATOMIC: u64 = 3;
 pub const DRM_MODE_CONNECTED: u32 = 1;
 pub const DRM_MODE_TYPE_PREFERRED: u32 = 1 << 3;
 pub const DRM_MODE_PAGE_FLIP_EVENT: u32 = 0x01;
 pub const DRM_MODE_FB_MODIFIERS: u32 = 1 << 1;
+pub const DRM_MODE_CURSOR_BO: u32 = 0x01;
+pub const DRM_MODE_CURSOR_MOVE: u32 = 0x02;
 pub const DRM_MODE_OBJECT_CRTC: u32 = 0xcccc_cccc;
 pub const DRM_MODE_OBJECT_CONNECTOR: u32 = 0xc0c0_c0c0;
 
@@ -137,9 +141,42 @@ pub struct DrmModeRevokeLease {
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
+pub struct DrmGetCap {
+    pub capability: u64,
+    pub value: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct DrmSetClientCap {
     pub capability: u64,
     pub value: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DrmModeCursor {
+    pub flags: u32,
+    pub crtc_id: u32,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub handle: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DrmModeCursor2 {
+    pub flags: u32,
+    pub crtc_id: u32,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub handle: u32,
+    pub hot_x: i32,
+    pub hot_y: i32,
 }
 
 #[repr(C)]
@@ -357,13 +394,15 @@ pub struct DrmModeObjSetProperty {
 }
 
 pub const DRM_IOCTL_GEM_CLOSE: u64 = drm_iow::<DrmGemClose>(0x09);
+pub const DRM_IOCTL_GET_CAP: u64 = drm_iowr::<DrmGetCap>(0x0C);
+pub const DRM_IOCTL_SET_CLIENT_CAP: u64 = drm_iow::<DrmSetClientCap>(0x0D);
 pub const DRM_IOCTL_SET_MASTER: u64 = ioc(0, DRM_IOCTL_BASE, 0x1E, 0);
 pub const DRM_IOCTL_DROP_MASTER: u64 = ioc(0, DRM_IOCTL_BASE, 0x1F, 0);
 pub const DRM_IOCTL_PRIME_FD_TO_HANDLE: u64 = drm_iowr::<DrmPrimeHandle>(0x2E);
-pub const DRM_IOCTL_SET_CLIENT_CAP: u64 = drm_iow::<DrmSetClientCap>(0x0D);
 pub const DRM_IOCTL_MODE_GETRESOURCES: u64 = drm_iowr::<DrmModeCardRes>(0xA0);
 pub const DRM_IOCTL_MODE_GETCRTC: u64 = drm_iowr::<DrmModeCrtc>(0xA1);
 pub const DRM_IOCTL_MODE_SETCRTC: u64 = drm_iowr::<DrmModeCrtc>(0xA2);
+pub const DRM_IOCTL_MODE_CURSOR: u64 = drm_iowr::<DrmModeCursor>(0xA3);
 pub const DRM_IOCTL_MODE_GETENCODER: u64 = drm_iowr::<DrmModeGetEncoder>(0xA6);
 pub const DRM_IOCTL_MODE_GETCONNECTOR: u64 = drm_iowr::<DrmModeGetConnector>(0xA7);
 pub const DRM_IOCTL_MODE_GETPROPERTY: u64 = drm_iowr::<DrmModeGetProperty>(0xAA);
@@ -375,6 +414,7 @@ pub const DRM_IOCTL_MODE_DESTROY_DUMB: u64 = drm_iowr::<DrmModeDestroyDumb>(0xB4
 pub const DRM_IOCTL_MODE_ADDFB2: u64 = drm_iowr::<DrmModeFbCmd2>(0xB8);
 pub const DRM_IOCTL_MODE_OBJ_GETPROPERTIES: u64 = drm_iowr::<DrmModeObjGetProperties>(0xB9);
 pub const DRM_IOCTL_MODE_OBJ_SETPROPERTY: u64 = drm_iowr::<DrmModeObjSetProperty>(0xBA);
+pub const DRM_IOCTL_MODE_CURSOR2: u64 = drm_iowr::<DrmModeCursor2>(0xBB);
 pub const DRM_IOCTL_MODE_ATOMIC: u64 = drm_iowr::<DrmModeAtomic>(0xBC);
 pub const DRM_IOCTL_SYNCOBJ_CREATE: u64 = drm_iowr::<DrmSyncobjCreate>(0xBF);
 pub const DRM_IOCTL_SYNCOBJ_DESTROY: u64 = drm_iowr::<DrmSyncobjDestroy>(0xC0);
@@ -530,6 +570,12 @@ impl DumbBufferMap {
                 }
             }
         }
+    }
+
+    /// Populates a transparent ARGB8888 hardware cursor BO with the crisp arrow sprite at `(0, 0)`.
+    pub fn draw_cursor_plane_bo(&mut self, width: u32, height: u32, pitch: usize, scale: u32) {
+        self.as_mut_slice().fill(0);
+        self.draw_cursor_overlay(width, height, pitch, 0, 0, scale);
     }
 }
 
@@ -735,9 +781,66 @@ impl DrmNode {
         self.do_ioctl(DRM_IOCTL_MODE_REVOKE_LEASE, &mut arg)
     }
 
+    pub fn get_cap(&self, capability: u64) -> io::Result<u64> {
+        let mut arg = DrmGetCap {
+            capability,
+            value: 0,
+        };
+        self.do_ioctl(DRM_IOCTL_GET_CAP, &mut arg)?;
+        Ok(arg.value)
+    }
+
     pub fn set_client_cap(&self, capability: u64, value: u64) -> io::Result<()> {
         let mut arg = DrmSetClientCap { capability, value };
         self.do_ioctl(DRM_IOCTL_SET_CLIENT_CAP, &mut arg)
+    }
+
+    pub fn set_cursor_bo(
+        &self,
+        crtc_id: u32,
+        handle: u32,
+        width: u32,
+        height: u32,
+        hot_x: i32,
+        hot_y: i32,
+    ) -> io::Result<()> {
+        let mut arg2 = DrmModeCursor2 {
+            flags: DRM_MODE_CURSOR_BO,
+            crtc_id,
+            x: 0,
+            y: 0,
+            width,
+            height,
+            handle,
+            hot_x,
+            hot_y,
+        };
+        if self.do_ioctl(DRM_IOCTL_MODE_CURSOR2, &mut arg2).is_ok() {
+            return Ok(());
+        }
+        let mut arg = DrmModeCursor {
+            flags: DRM_MODE_CURSOR_BO,
+            crtc_id,
+            x: 0,
+            y: 0,
+            width,
+            height,
+            handle,
+        };
+        self.do_ioctl(DRM_IOCTL_MODE_CURSOR, &mut arg)
+    }
+
+    pub fn move_cursor(&self, crtc_id: u32, x: i32, y: i32) -> io::Result<()> {
+        let mut arg = DrmModeCursor {
+            flags: DRM_MODE_CURSOR_MOVE,
+            crtc_id,
+            x,
+            y,
+            width: 0,
+            height: 0,
+            handle: 0,
+        };
+        self.do_ioctl(DRM_IOCTL_MODE_CURSOR, &mut arg)
     }
 
     pub fn get_resources(&self) -> io::Result<(Vec<u32>, Vec<u32>, Vec<u32>)> {
@@ -1042,13 +1145,19 @@ mod tests {
     fn prime_and_gem_close_abi_matches_linux_headers() {
         assert_eq!(size_of::<DrmGemClose>(), 8);
         assert_eq!(size_of::<DrmPrimeHandle>(), 12);
+        assert_eq!(size_of::<DrmGetCap>(), 16);
+        assert_eq!(size_of::<DrmModeCursor>(), 28);
+        assert_eq!(size_of::<DrmModeCursor2>(), 36);
         assert_eq!(size_of::<DrmModeGetProperty>(), 64);
         assert_eq!(size_of::<DrmModeObjGetProperties>(), 32);
         assert_eq!(size_of::<DrmModeObjSetProperty>(), 24);
         assert_eq!(DRM_IOCTL_GEM_CLOSE, 0x4008_6409);
+        assert_eq!(DRM_IOCTL_GET_CAP, 0xC010_640C);
         assert_eq!(DRM_IOCTL_PRIME_FD_TO_HANDLE, 0xC00C_642E);
+        assert_eq!(DRM_IOCTL_MODE_CURSOR, 0xC01C_64A3);
         assert_eq!(DRM_IOCTL_MODE_GETPROPERTY, 0xC040_64AA);
         assert_eq!(DRM_IOCTL_MODE_OBJ_GETPROPERTIES, 0xC020_64B9);
         assert_eq!(DRM_IOCTL_MODE_OBJ_SETPROPERTY, 0xC018_64BA);
+        assert_eq!(DRM_IOCTL_MODE_CURSOR2, 0xC024_64BB);
     }
 }

@@ -11,6 +11,8 @@ use std::os::fd::{AsFd, BorrowedFd};
 use aether_wire::{Rect, UnixStreamFd};
 
 const X11_ATOM_ATOM: u32 = 4;
+const X11_ATOM_RESOURCE_MANAGER: u32 = 23;
+const X11_ATOM_STRING: u32 = 31;
 const X11_ATOM_WINDOW: u32 = 33;
 
 const CW_EVENT_MASK: u32 = 0x0000_0800;
@@ -25,7 +27,7 @@ const CONFIG_HEIGHT: u16 = 1 << 3;
 const CONFIG_BORDER_WIDTH: u16 = 1 << 4;
 const CONFIG_STACK_MODE: u16 = 1 << 6;
 
-const ATOM_NAMES: [&str; 15] = [
+const ATOM_NAMES: [&str; 17] = [
     "WM_PROTOCOLS",
     "WM_DELETE_WINDOW",
     "WM_TAKE_FOCUS",
@@ -41,7 +43,11 @@ const ATOM_NAMES: [&str; 15] = [
     "_NET_WM_STATE_MAXIMIZED_VERT",
     "_NET_WM_STATE_MAXIMIZED_HORZ",
     "_NET_CLOSE_WINDOW",
+    "_XSETTINGS_S0",
+    "_XSETTINGS_SETTINGS",
 ];
+
+pub const INIT_ATOM_COUNT: usize = ATOM_NAMES.len();
 
 #[derive(Default, Clone, Copy)]
 struct XwmAtoms {
@@ -60,6 +66,8 @@ struct XwmAtoms {
     net_wm_state_maximized_vert: u32,
     net_wm_state_maximized_horz: u32,
     net_close_window: u32,
+    xsettings_s0: u32,
+    xsettings_settings: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -122,6 +130,10 @@ pub struct XwmClient {
     rx_buf: Vec<u8>,
     tx_buf: VecDeque<u8>,
     root_window: u32,
+    screen_width: u16,
+    screen_height: u16,
+    hidpi_scale: u32,
+    xsettings_serial: u32,
     resource_id_base: u32,
     composite_major: u8,
     atoms: XwmAtoms,
@@ -138,6 +150,10 @@ impl XwmClient {
             rx_buf: Vec::with_capacity(4096),
             tx_buf: VecDeque::with_capacity(4096),
             root_window: 0,
+            screen_width: 0,
+            screen_height: 0,
+            hidpi_scale: 0,
+            xsettings_serial: 0,
             resource_id_base: 0,
             composite_major: 0,
             atoms: XwmAtoms::default(),
@@ -152,6 +168,20 @@ impl XwmClient {
 
     pub fn is_ready(&self) -> bool {
         self.phase == XwmPhase::Running
+    }
+
+    /// Sets the X11 HiDPI scale factor (`1` = 96 DPI, `2` = 192 DPI) and publishes
+    /// `RESOURCE_MANAGER` (`Xft.dpi`) + `_XSETTINGS_S0` (`Gdk/WindowScalingFactor`, `Xft/DPI`).
+    pub fn set_hidpi_scale(&mut self, scale: u32) {
+        let clamped = scale.clamp(1, 4);
+        if self.hidpi_scale == clamped {
+            return;
+        }
+        self.hidpi_scale = clamped;
+        if self.phase == XwmPhase::Running {
+            self.publish_hidpi_settings();
+            let _ = self.flush_tx();
+        }
     }
 
     pub fn window(&self, x11_win: u32) -> Option<&X11WinState> {
@@ -230,6 +260,14 @@ impl XwmClient {
                     self.root_window = u32::from_le_bytes(
                         setup[screen_off..screen_off + 4].try_into().unwrap(),
                     );
+                    if screen_off + 24 <= setup.len() {
+                        self.screen_width = u16::from_le_bytes(
+                            setup[screen_off + 20..screen_off + 22].try_into().unwrap(),
+                        );
+                        self.screen_height = u16::from_le_bytes(
+                            setup[screen_off + 22..screen_off + 24].try_into().unwrap(),
+                        );
+                    }
                     self.send_init_queries();
                     self.phase = XwmPhase::InitReplies { received: 0 };
                 }
@@ -319,6 +357,8 @@ impl XwmClient {
             12 => self.atoms.net_wm_state_maximized_vert = atom,
             13 => self.atoms.net_wm_state_maximized_horz = atom,
             14 => self.atoms.net_close_window = atom,
+            15 => self.atoms.xsettings_s0 = atom,
+            16 => self.atoms.xsettings_settings = atom,
             _ => {}
         }
     }
@@ -401,10 +441,58 @@ impl XwmClient {
             X11_ATOM_ATOM,
             &supported,
         );
+        if self.hidpi_scale == 0 {
+            self.hidpi_scale = if self.screen_width >= 2560 || self.screen_height >= 1600 {
+                2
+            } else {
+                1
+            };
+        }
+        self.publish_hidpi_settings();
         eprintln!(
-            "aether-xwm: ready root=0x{:x} composite_opcode={}",
-            self.root_window, self.composite_major
+            "aether-xwm: ready root=0x{:x} composite_opcode={} hidpi_scale={} (Xft.dpi={})",
+            self.root_window,
+            self.composite_major,
+            self.hidpi_scale,
+            self.hidpi_scale * 96
         );
+    }
+
+    /// Publishes X11 HiDPI properties so Steam (`steamwebhelper`/CEF), GTK-X11, Qt-X11, and Xft
+    /// applications scale cleanly on 4K displays even when EDID reports a large TV physical size.
+    fn publish_hidpi_settings(&mut self) {
+        let scale = self.hidpi_scale.max(1);
+        let dpi = 96 * scale;
+        let cursor_size = 24 * scale;
+        let xrdb = format!("Xft.dpi:\t{dpi}\nXcursor.size:\t{cursor_size}\n");
+        self.send_change_property_bytes(
+            self.root_window,
+            X11_ATOM_RESOURCE_MANAGER,
+            X11_ATOM_STRING,
+            xrdb.as_bytes(),
+        );
+
+        let wm_win = self.resource_id_base | 1;
+        if self.atoms.xsettings_s0 != 0 && self.atoms.xsettings_settings != 0 {
+            self.xsettings_serial = self.xsettings_serial.wrapping_add(1);
+            let serial = self.xsettings_serial;
+            let blob = build_xsettings_blob(
+                serial,
+                &[
+                    ("Gdk/UnscaledDPI", 96 * 1024),
+                    ("Gdk/WindowScalingFactor", scale as i32),
+                    ("Gtk/CursorThemeSize", cursor_size as i32),
+                    ("Xft/DPI", (dpi * 1024) as i32),
+                ],
+            );
+            self.send_change_property_bytes(
+                wm_win,
+                self.atoms.xsettings_settings,
+                self.atoms.xsettings_settings,
+                &blob,
+            );
+            self.send_set_selection_owner(wm_win, self.atoms.xsettings_s0);
+        }
     }
 
     fn handle_event(&mut self, ev: &[u8; 32], out_actions: &mut Vec<XwmAction>) {
@@ -800,6 +888,16 @@ impl XwmClient {
         self.queue_tx(&req);
     }
 
+    fn send_set_selection_owner(&mut self, owner: u32, selection: u32) {
+        let mut req = [0u8; 16];
+        req[0] = 22; // SetSelectionOwner
+        req[2..4].copy_from_slice(&4u16.to_le_bytes());
+        req[4..8].copy_from_slice(&owner.to_le_bytes());
+        req[8..12].copy_from_slice(&selection.to_le_bytes());
+        req[12..16].copy_from_slice(&0u32.to_le_bytes()); // CurrentTime
+        self.queue_tx(&req);
+    }
+
     fn send_map_window(&mut self, win: u32) {
         let mut req = [0u8; 8];
         req[0] = 8; // MapWindow
@@ -900,6 +998,28 @@ impl AsFd for XwmClient {
     }
 }
 
+/// Encodes a freedesktop XSETTINGS 0.5 little-endian (`byte_order = 0`) integer property payload.
+fn build_xsettings_blob(serial: u32, settings: &[(&str, i32)]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(12 + settings.len() * 32);
+    out.push(0); // LSBFirst per XSETTINGS 0.5 spec
+    out.extend_from_slice(&[0u8; 3]);
+    out.extend_from_slice(&serial.to_le_bytes());
+    out.extend_from_slice(&(settings.len() as u32).to_le_bytes());
+    for &(name, val) in settings {
+        let nb = name.as_bytes();
+        out.push(0); // XSettingsTypeInteger
+        out.push(0); // unused
+        out.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+        out.extend_from_slice(nb);
+        while out.len() % 4 != 0 {
+            out.push(0);
+        }
+        out.extend_from_slice(&serial.to_le_bytes());
+        out.extend_from_slice(&val.to_le_bytes());
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -997,5 +1117,21 @@ mod tests {
         };
         xwm.configure_tiled_window(0x4001, tile);
         assert_eq!(xwm.window(0x4001).unwrap().aether_tiled_rect, Some(tile));
+
+        // 5. HiDPI XSETTINGS payload encodes LSBFirst header and 4-byte aligned integer entries.
+        let blob = build_xsettings_blob(
+            1,
+            &[
+                ("Gdk/WindowScalingFactor", 2),
+                ("Xft/DPI", 192 * 1024),
+            ],
+        );
+        assert_eq!(blob[0], 0); // LSBFirst
+        assert_eq!(u32::from_le_bytes(blob[4..8].try_into().unwrap()), 1);
+        assert_eq!(u32::from_le_bytes(blob[8..12].try_into().unwrap()), 2);
+        assert_eq!(blob.len() % 4, 0);
+        xwm.set_hidpi_scale(2);
+        let drained = read_exact_nb(&srv_sock, 16);
+        assert!(!drained.is_empty());
     }
 }

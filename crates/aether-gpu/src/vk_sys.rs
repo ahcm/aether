@@ -1208,16 +1208,41 @@ impl VulkanDevice {
 
     /// Imports a GPU DMA-BUF (linear, tiled, or DCC compressed), detiles via GPU copy into a
     /// persistent host-visible staging buffer, and copies ARGB8888 pixels into `dst`.
-    /// Returns whether all pixels are opaque.
+    /// When `damage` (`(x, y, width, height)`) is provided and `dst` already holds the previous
+    /// frame of matching dimensions, only that damaged sub-rectangle is copied over PCIe.
+    /// Returns whether all copied pixels are opaque.
     pub fn readback_dmabuf_to_argb8888(
         &mut self,
         desc: &DmaBufDesc,
         dmabuf_fd: OwnedFd,
         force_opaque: bool,
+        damage: Option<(u32, u32, u32, u32)>,
         dst: &mut Vec<u32>,
     ) -> io::Result<bool> {
-        let pixel_count = (desc.width as usize).saturating_mul(desc.height as usize);
-        let byte_len = pixel_count.saturating_mul(4);
+        let full_w = desc.width as usize;
+        let full_h = desc.height as usize;
+        let pixel_count = full_w.saturating_mul(full_h);
+        if pixel_count == 0 {
+            return Ok(true);
+        }
+        let (rx, ry, rw, rh, partial) = match damage {
+            Some((x, y, w, h)) if dst.len() == pixel_count => {
+                let x0 = x.min(desc.width);
+                let y0 = y.min(desc.height);
+                let x1 = x.saturating_add(w).min(desc.width);
+                let y1 = y.saturating_add(h).min(desc.height);
+                if x1 <= x0 || y1 <= y0 {
+                    return Ok(true);
+                }
+                let rw = x1 - x0;
+                let rh = y1 - y0;
+                let is_partial = x0 != 0 || y0 != 0 || rw != desc.width || rh != desc.height;
+                (x0, y0, rw, rh, is_partial)
+            }
+            _ => (0, 0, desc.width, desc.height, false),
+        };
+        let copy_pixels = (rw as usize).saturating_mul(rh as usize);
+        let byte_len = copy_pixels.saturating_mul(4);
         if byte_len == 0 {
             return Ok(true);
         }
@@ -1257,10 +1282,14 @@ impl VulkanDevice {
                 base_array_layer: 0,
                 layer_count: 1,
             },
-            image_offset: VkOffset3D { x: 0, y: 0, z: 0 },
+            image_offset: VkOffset3D {
+                x: rx as i32,
+                y: ry as i32,
+                z: 0,
+            },
             image_extent: VkExtent3D {
-                width: desc.width,
-                height: desc.height,
+                width: rw,
+                height: rh,
                 depth: 1,
             },
         };
@@ -1335,56 +1364,102 @@ impl VulkanDevice {
         }
         let swap_rb = matches!(desc.fourcc, fourcc::ABGR8888 | fourcc::XBGR8888);
         let mut all_opaque = true;
-        if force_opaque && !swap_rb {
-            // XRGB8888 (XR24): KMS scanout, opaque blit, and RGB PNG ignore the alpha byte;
-            // copy directly with SIMD memcpy instead of an 8.3M-pixel scalar unpack loop.
-            unsafe {
-                ptr::copy_nonoverlapping(
-                    self.readback_ptr,
-                    dst.as_mut_ptr().cast::<u8>(),
-                    byte_len,
-                );
-            }
-        } else if swap_rb {
-            let src = unsafe { std::slice::from_raw_parts(self.readback_ptr, byte_len) };
-            if force_opaque {
-                for (d, ch) in dst.iter_mut().zip(src.chunks_exact(4)) {
-                    *d = u32::from_le_bytes([ch[2], ch[1], ch[0], 0xFF]);
+
+        if !partial {
+            if force_opaque && !swap_rb {
+                unsafe {
+                    ptr::copy_nonoverlapping(
+                        self.readback_ptr,
+                        dst.as_mut_ptr().cast::<u8>(),
+                        byte_len,
+                    );
+                }
+            } else if swap_rb {
+                let src = unsafe { std::slice::from_raw_parts(self.readback_ptr, byte_len) };
+                if force_opaque {
+                    for (d, ch) in dst.iter_mut().zip(src.chunks_exact(4)) {
+                        *d = u32::from_le_bytes([ch[2], ch[1], ch[0], 0xFF]);
+                    }
+                } else {
+                    let mut alpha_and = 0xFF00_0000u32;
+                    for (d, ch) in dst.iter_mut().zip(src.chunks_exact(4)) {
+                        let px = u32::from_le_bytes([ch[2], ch[1], ch[0], ch[3]]);
+                        alpha_and &= px;
+                        *d = px;
+                    }
+                    if (alpha_and & 0xFF00_0000) != 0xFF00_0000 {
+                        all_opaque = false;
+                    }
                 }
             } else {
-                let mut alpha_and = 0xFF00_0000u32;
-                for (d, ch) in dst.iter_mut().zip(src.chunks_exact(4)) {
-                    let px = u32::from_le_bytes([ch[2], ch[1], ch[0], ch[3]]);
-                    alpha_and &= px;
-                    *d = px;
+                unsafe {
+                    ptr::copy_nonoverlapping(
+                        self.readback_ptr,
+                        dst.as_mut_ptr().cast::<u8>(),
+                        byte_len,
+                    );
                 }
-                if (alpha_and & 0xFF00_0000) != 0xFF00_0000 {
-                    all_opaque = false;
+                let chunks = dst.chunks_exact(8);
+                let rem = chunks.remainder();
+                for c in chunks {
+                    let a = c[0] & c[1] & c[2] & c[3] & c[4] & c[5] & c[6] & c[7];
+                    if (a & 0xFF00_0000) != 0xFF00_0000 {
+                        all_opaque = false;
+                        break;
+                    }
+                }
+                if all_opaque {
+                    for &px in rem {
+                        if (px & 0xFF00_0000) != 0xFF00_0000 {
+                            all_opaque = false;
+                            break;
+                        }
+                    }
                 }
             }
         } else {
-            // Fast SIMD memcpy + 8-pixel-unrolled alpha scan with early exit (10x faster than scalar unpack).
-            unsafe {
-                ptr::copy_nonoverlapping(
-                    self.readback_ptr,
-                    dst.as_mut_ptr().cast::<u8>(),
-                    byte_len,
-                );
-            }
-            let chunks = dst.chunks_exact(8);
-            let rem = chunks.remainder();
-            for c in chunks {
-                let a = c[0] & c[1] & c[2] & c[3] & c[4] & c[5] & c[6] & c[7];
-                if (a & 0xFF00_0000) != 0xFF00_0000 {
-                    all_opaque = false;
-                    break;
-                }
-            }
-            if all_opaque {
-                for &px in rem {
-                    if (px & 0xFF00_0000) != 0xFF00_0000 {
-                        all_opaque = false;
-                        break;
+            let rw_us = rw as usize;
+            let rh_us = rh as usize;
+            let rx_us = rx as usize;
+            let ry_us = ry as usize;
+            let row_bytes = rw_us * 4;
+            let src = unsafe { std::slice::from_raw_parts(self.readback_ptr, byte_len) };
+            for y in 0..rh_us {
+                let s_off = y * row_bytes;
+                let d_off = (ry_us + y) * full_w + rx_us;
+                let d_row = &mut dst[d_off..d_off + rw_us];
+                if !swap_rb {
+                    unsafe {
+                        ptr::copy_nonoverlapping(
+                            self.readback_ptr.add(s_off),
+                            d_row.as_mut_ptr().cast::<u8>(),
+                            row_bytes,
+                        );
+                    }
+                    if !force_opaque && all_opaque {
+                        for &px in d_row.iter() {
+                            if (px & 0xFF00_0000) != 0xFF00_0000 {
+                                all_opaque = false;
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    let s_row = &src[s_off..s_off + row_bytes];
+                    if force_opaque {
+                        for (d, ch) in d_row.iter_mut().zip(s_row.chunks_exact(4)) {
+                            *d = u32::from_le_bytes([ch[2], ch[1], ch[0], 0xFF]);
+                        }
+                    } else {
+                        let mut alpha_and = 0xFF00_0000u32;
+                        for (d, ch) in d_row.iter_mut().zip(s_row.chunks_exact(4)) {
+                            let px = u32::from_le_bytes([ch[2], ch[1], ch[0], ch[3]]);
+                            alpha_and &= px;
+                            *d = px;
+                        }
+                        if (alpha_and & 0xFF00_0000) != 0xFF00_0000 {
+                            all_opaque = false;
+                        }
                     }
                 }
             }

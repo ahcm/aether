@@ -8,9 +8,9 @@ use aether_wire::Rect;
 
 use crate::dmabuf::fourcc;
 use crate::drm_sys::{
-    DRM_CLIENT_CAP_UNIVERSAL_PLANES, DRM_MODE_CONNECTED, DRM_MODE_OBJECT_CONNECTOR,
-    DRM_MODE_OBJECT_CRTC, DRM_MODE_TYPE_PREFERRED, DrmModeCrtc, DrmModeModeInfo, DrmNode,
-    DumbBufferMap,
+    DRM_CAP_CURSOR_HEIGHT, DRM_CAP_CURSOR_WIDTH, DRM_CLIENT_CAP_UNIVERSAL_PLANES,
+    DRM_MODE_CONNECTED, DRM_MODE_OBJECT_CONNECTOR, DRM_MODE_OBJECT_CRTC, DRM_MODE_TYPE_PREFERRED,
+    DrmModeCrtc, DrmModeModeInfo, DrmNode, DumbBufferMap,
 };
 
 pub trait DisplaySink {
@@ -30,6 +30,15 @@ struct DumbFb {
 struct ImportedFb {
     handle: u32,
     fb_id: u32,
+}
+
+struct HwCursor {
+    handle: u32,
+    width: u32,
+    height: u32,
+    x: i32,
+    y: i32,
+    visible: bool,
 }
 
 /// Live GBM-free DRM/KMS double-buffered scanout output targeting `/dev/dri/cardN`.
@@ -55,6 +64,7 @@ pub struct KmsScanoutSink {
     buf_dirty: [Option<Rect>; 2],
     active_dmabuf_fb: Option<ImportedFb>,
     retiring_dmabuf_fb: Option<ImportedFb>,
+    hw_cursor: Option<HwCursor>,
     modeset_done: bool,
     connector_disconnected: bool,
 }
@@ -231,6 +241,7 @@ impl KmsScanoutSink {
 
         let fb0 = alloc_dumb_fb(&node, w, h)?;
         let fb1 = alloc_dumb_fb(&node, w, h)?;
+        let hw_cursor = init_hw_cursor(&node, crtc_id, w, h);
 
         Ok(Self {
             node,
@@ -251,9 +262,60 @@ impl KmsScanoutSink {
             buf_dirty: [None, None],
             active_dmabuf_fb: None,
             retiring_dmabuf_fb: None,
+            hw_cursor,
             modeset_done: false,
             connector_disconnected: false,
         })
+    }
+
+    pub fn has_hardware_cursor(&self) -> bool {
+        self.hw_cursor.is_some()
+    }
+
+    /// Updates the DRM hardware cursor plane position directly without touching the primary FB.
+    pub fn move_hardware_cursor(&mut self, x: i32, y: i32) {
+        if let Some(ref mut cur) = self.hw_cursor {
+            if cur.x == x && cur.y == y {
+                return;
+            }
+            cur.x = x;
+            cur.y = y;
+            if cur.visible && self.modeset_done {
+                let _ = self.node.move_cursor(self.crtc_id, x, y);
+            }
+        }
+    }
+
+    pub fn set_hardware_cursor_visible(&mut self, visible: bool) {
+        if let Some(ref mut cur) = self.hw_cursor {
+            if cur.visible == visible {
+                return;
+            }
+            cur.visible = visible;
+            if self.modeset_done {
+                if visible {
+                    let _ = self
+                        .node
+                        .set_cursor_bo(self.crtc_id, cur.handle, cur.width, cur.height, 0, 0);
+                    let _ = self.node.move_cursor(self.crtc_id, cur.x, cur.y);
+                } else {
+                    let _ = self.node.set_cursor_bo(self.crtc_id, 0, 0, 0, 0, 0);
+                }
+            }
+        }
+    }
+
+    fn apply_hardware_cursor_state(&self) {
+        if let Some(ref cur) = self.hw_cursor {
+            if cur.visible {
+                let _ = self
+                    .node
+                    .set_cursor_bo(self.crtc_id, cur.handle, cur.width, cur.height, 0, 0);
+                let _ = self.node.move_cursor(self.crtc_id, cur.x, cur.y);
+            } else {
+                let _ = self.node.set_cursor_bo(self.crtc_id, 0, 0, 0, 0, 0);
+            }
+        }
     }
 
     pub fn refresh_mhz(&self) -> u32 {
@@ -347,6 +409,7 @@ impl KmsScanoutSink {
             self.modeset_done = true;
             self.buf_needs_full = [true, true];
             self.buf_dirty = [None, None];
+            self.apply_hardware_cursor_state();
             return true;
         }
         false
@@ -420,6 +483,7 @@ impl KmsScanoutSink {
                     self.connector_disconnected = false;
                     self.front_idx = back_idx;
                     self.rotate_dmabuf_fb(None);
+                    self.apply_hardware_cursor_state();
                 }
                 Err(_) => {
                     self.connector_disconnected = true;
@@ -573,6 +637,9 @@ impl KmsScanoutSink {
 
     /// Restores the saved console CRTC and drops DRM master so another VT can take over display.
     pub fn suspend_for_vt_switch(&mut self) {
+        if self.hw_cursor.is_some() {
+            let _ = self.node.set_cursor_bo(self.crtc_id, 0, 0, 0, 0, 0);
+        }
         if self.modeset_done && self.saved_crtc.mode_valid != 0 {
             let _ = self.node.set_crtc(
                 self.saved_crtc.crtc_id,
@@ -601,6 +668,48 @@ impl KmsScanoutSink {
         self.buf_dirty = [None, None];
         Ok(())
     }
+}
+
+fn init_hw_cursor(node: &DrmNode, crtc_id: u32, out_w: u32, out_h: u32) -> Option<HwCursor> {
+    let cw = node
+        .get_cap(DRM_CAP_CURSOR_WIDTH)
+        .ok()
+        .filter(|&v| (64..=256).contains(&v))
+        .unwrap_or(64) as u32;
+    let ch = node
+        .get_cap(DRM_CAP_CURSOR_HEIGHT)
+        .ok()
+        .filter(|&v| (64..=256).contains(&v))
+        .unwrap_or(64) as u32;
+    let dumb = node.create_dumb(cw, ch, 32).ok()?;
+    let scale = if out_w >= 2560 || out_h >= 1600 { 2 } else { 1 };
+    let mapped = match node.map_dumb(dumb.handle, dumb.size as usize) {
+        Ok(mut m) => {
+            m.draw_cursor_plane_bo(cw, ch, dumb.pitch as usize, scale);
+            drop(m);
+            true
+        }
+        Err(_) => false,
+    };
+    if !mapped {
+        let _ = node.destroy_dumb(dumb.handle);
+        return None;
+    }
+    if node.set_cursor_bo(crtc_id, dumb.handle, cw, ch, 0, 0).is_err() {
+        let _ = node.destroy_dumb(dumb.handle);
+        return None;
+    }
+    let init_x = (out_w / 2) as i32;
+    let init_y = (out_h / 2) as i32;
+    let _ = node.move_cursor(crtc_id, init_x, init_y);
+    Some(HwCursor {
+        handle: dumb.handle,
+        width: cw,
+        height: ch,
+        x: init_x,
+        y: init_y,
+        visible: true,
+    })
 }
 
 fn alloc_dumb_fb(node: &DrmNode, width: u32, height: u32) -> io::Result<DumbFb> {
@@ -648,6 +757,10 @@ impl DisplaySink for KmsScanoutSink {
 
 impl Drop for KmsScanoutSink {
     fn drop(&mut self) {
+        if let Some(cur) = self.hw_cursor.take() {
+            let _ = self.node.set_cursor_bo(self.crtc_id, 0, 0, 0, 0, 0);
+            let _ = self.node.destroy_dumb(cur.handle);
+        }
         if self.modeset_done && self.saved_crtc.mode_valid != 0 {
             let _ = self.node.set_crtc(
                 self.saved_crtc.crtc_id,

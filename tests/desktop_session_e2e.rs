@@ -2241,7 +2241,7 @@ fn rootless_xwayland_shell_pairs_managed_and_override_redirect_windows_with_xwm(
     comp_rep[8] = 1;
     comp_rep[9] = 142;
     mock_x11_srv.send_bytes(&comp_rep, &[]).unwrap();
-    for idx in 0..15u32 {
+    for idx in 0..aether_wayland_bridge::xwm::INIT_ATOM_COUNT as u32 {
         let mut rep = [0u8; 32];
         rep[0] = 1;
         rep[8..12].copy_from_slice(&(100 + idx).to_le_bytes());

@@ -161,7 +161,7 @@ fn main() -> std::io::Result<()> {
                 .map(|hz| format!("{hz}Hz"))
                 .collect();
             eprintln!(
-                "aether-compositord: kms mode {}x{}@{}Hz ({}x{}mm, available: {}) vrr={} (capable={} active={})",
+                "aether-compositord: kms mode {}x{}@{}Hz ({}x{}mm, available: {}) vrr={} (capable={} active={}) hw_cursor={}",
                 args.width,
                 args.height,
                 sink.refresh_hz(),
@@ -170,7 +170,8 @@ fn main() -> std::io::Result<()> {
                 avail.join(", "),
                 args.vrr_mode.as_str(),
                 sink.vrr_capable(),
-                sink.vrr_enabled()
+                sink.vrr_enabled(),
+                sink.has_hardware_cursor()
             );
             Some(sink)
         }
@@ -207,6 +208,7 @@ fn main() -> std::io::Result<()> {
 
     let mut cfg = CompositorConfig::headless(args.width, args.height);
     cfg.cursor_visible = kms_sink.is_some() || !evdev.fds().is_empty();
+    cfg.hardware_cursor = kms_sink.as_ref().is_some_and(|s| s.has_hardware_cursor());
     cfg.use_gpu_renderer = args.use_gpu;
     cfg.kms_direct_scanout = kms_sink.is_some() && !args.no_direct_scanout;
     cfg.fast_fullscreen_present = kms_sink.is_some();
@@ -317,7 +319,14 @@ fn main() -> std::io::Result<()> {
 
         for action in evdev.poll_actions() {
             match action {
-                InputAction::Compositor(ev) => compositor.inject_hardware_input(ev),
+                InputAction::Compositor(ev) => {
+                    if let aether_wire::InputEvent::PointerMove { x, y } = ev {
+                        if let Some(ref mut sink) = kms_sink {
+                            sink.move_hardware_cursor(x, y);
+                        }
+                    }
+                    compositor.inject_hardware_input(ev);
+                }
                 InputAction::SwitchVt(vt) => {
                     let current = aether_wire::active_vt();
                     if session_vt.is_none() {
