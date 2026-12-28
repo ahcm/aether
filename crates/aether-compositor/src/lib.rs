@@ -104,6 +104,7 @@ struct PendingCommit {
     stride: u32,
     pos_x: i32,
     pos_y: i32,
+    damage: Rect,
     clip: Option<Rect>,
     transform: Transform2D,
     buffer_format: BufferFormatMeta,
@@ -127,6 +128,7 @@ struct LatchedSurface {
     color: ColorMeta,
     protection: ProtectionFlags,
     semantics: Vec<SemanticNode>,
+    opaque: bool,
     /// ARGB8888 pixels copied from client ShmMemfd upon latch before signaling release_fence.
     pixels: Vec<u32>,
 }
@@ -189,6 +191,8 @@ pub struct HeadlessCompositor {
     clipboard: Option<(String, Vec<u8>)>,
     gpu_renderer: Option<HybridRenderer>,
     dirty: bool,
+    rx_buf: Vec<u8>,
+    ctrl_buf: Vec<u8>,
 }
 
 impl HeadlessCompositor {
@@ -238,6 +242,8 @@ impl HeadlessCompositor {
             clipboard: None,
             gpu_renderer,
             dirty: true,
+            rx_buf: vec![0u8; MAX_PAYLOAD_BYTES + FRAME_HEADER_LEN],
+            ctrl_buf: vec![0u8; MAX_PAYLOAD_BYTES + FRAME_HEADER_LEN],
         })
     }
 
@@ -659,7 +665,7 @@ impl HeadlessCompositor {
         }
 
         let mut processed = 0usize;
-        let mut buf = vec![0u8; MAX_PAYLOAD_BYTES + FRAME_HEADER_LEN];
+        let mut rx_buf = std::mem::take(&mut self.rx_buf);
         let mut ring_buf = Vec::new();
         let mut fds = Vec::new();
         let mut disconnected = Vec::new();
@@ -708,7 +714,7 @@ impl HeadlessCompositor {
             }
 
             loop {
-                match self.conns[idx].stream.recv_packet(&mut buf, &mut fds) {
+                match self.conns[idx].stream.recv_packet(&mut rx_buf, &mut fds) {
                     Ok(0) => {
                         disconnected.push(idx);
                         break;
@@ -717,7 +723,7 @@ impl HeadlessCompositor {
                         processed += 1;
                         let incoming_fds = std::mem::take(&mut fds);
                         let (reply, reply_fds) =
-                            match CompositorMsg::decode(&buf[..n], incoming_fds.len()) {
+                            match CompositorMsg::decode(&rx_buf[..n], incoming_fds.len()) {
                                 Ok(msg) => self.handle_client_msg(idx, msg, incoming_fds),
                                 Err(e) => (
                                     CompositorMsg::Error {
@@ -740,6 +746,7 @@ impl HeadlessCompositor {
                 }
             }
         }
+        self.rx_buf = rx_buf;
 
         for idx in disconnected.into_iter().rev() {
             let conn = self.conns.swap_remove(idx);
@@ -775,20 +782,20 @@ impl HeadlessCompositor {
             }
         }
 
-        let mut buf = vec![0u8; MAX_PAYLOAD_BYTES + FRAME_HEADER_LEN];
+        let mut ctrl_buf = std::mem::take(&mut self.ctrl_buf);
         let mut fds = Vec::new();
         let mut disconnected = false;
         let mut pending_msgs = Vec::new();
 
         if let Some(ref link) = self.control_link {
             loop {
-                match link.recv_packet(&mut buf, &mut fds) {
+                match link.recv_packet(&mut ctrl_buf, &mut fds) {
                     Ok(0) => {
                         disconnected = true;
                         break;
                     }
                     Ok(n) => {
-                        if let Ok(msg) = ControlMsg::decode(&buf[..n], fds.len()) {
+                        if let Ok(msg) = ControlMsg::decode(&ctrl_buf[..n], fds.len()) {
                             pending_msgs.push(msg);
                         }
                     }
@@ -800,6 +807,7 @@ impl HeadlessCompositor {
                 }
             }
         }
+        self.ctrl_buf = ctrl_buf;
 
         for msg in pending_msgs {
             self.apply_control_msg(msg);
@@ -1073,6 +1081,7 @@ impl HeadlessCompositor {
                     latched.width,
                     latched.height,
                     &latched.pixels,
+                    latched.opaque,
                     false,
                 );
             }
@@ -1118,6 +1127,7 @@ impl HeadlessCompositor {
                     latched.width,
                     latched.height,
                     &latched.pixels,
+                    latched.opaque,
                     redact,
                 );
             }
@@ -1599,7 +1609,7 @@ impl HeadlessCompositor {
                 stride,
                 pos_x,
                 pos_y,
-                damage: _,
+                damage,
                 clip,
                 transform,
                 buffer_format,
@@ -1775,6 +1785,7 @@ impl HeadlessCompositor {
                     stride,
                     pos_x,
                     pos_y,
+                    damage,
                     clip,
                     transform,
                     buffer_format,
@@ -2321,33 +2332,72 @@ impl HeadlessCompositor {
     }
 }
 
-fn read_argb_pixels(
+/// Copies ARGB8888 pixels from `shm` into reusable `out` buffer, updating only `damage`
+/// when reusing an identically sized buffer, and returns whether all copied pixels are opaque.
+#[allow(clippy::too_many_arguments)]
+fn copy_argb_pixels_into(
     shm: &ShmMemfd,
     width: u32,
     height: u32,
     stride: u32,
     base_offset: usize,
     force_opaque: bool,
-) -> Vec<u32> {
-    let mut out = vec![0u32; (width as usize) * (height as usize)];
+    damage: Option<Rect>,
+    out: &mut Vec<u32>,
+) -> bool {
+    let w = width as usize;
+    let h = height as usize;
+    let total = w * h;
+    let full_copy = out.len() != total || damage.is_none();
+    if out.len() != total {
+        out.resize(total, 0);
+    }
+
+    let (x0, y0, x1, y1) = if full_copy {
+        (0usize, 0usize, w, h)
+    } else {
+        let d = damage.unwrap();
+        let dx0 = d.x.clamp(0, width as i32) as usize;
+        let dy0 = d.y.clamp(0, height as i32) as usize;
+        let dx1 = d.x.saturating_add(d.width as i32).clamp(0, width as i32) as usize;
+        let dy1 = d.y.saturating_add(d.height as i32).clamp(0, height as i32) as usize;
+        if dx1 <= dx0 || dy1 <= dy0 {
+            return force_opaque;
+        }
+        (dx0, dy0, dx1, dy1)
+    };
+
+    let mut all_opaque = true;
     if let Ok(map) = shm.map_read_only() {
         let src = map.as_slice();
-        for y in 0..height as usize {
-            let row_off = base_offset + y * (stride as usize);
-            for x in 0..width as usize {
-                let off = row_off + x * 4;
-                if off + 4 <= src.len() {
-                    let mut px =
-                        u32::from_le_bytes([src[off], src[off + 1], src[off + 2], src[off + 3]]);
-                    if force_opaque {
-                        px |= 0xFF00_0000;
-                    }
-                    out[y * (width as usize) + x] = px;
+        let s_stride = stride as usize;
+        let span = x1 - x0;
+        for y in y0..y1 {
+            let row_byte_start = base_offset + y * s_stride + x0 * 4;
+            let row_byte_end = row_byte_start + span * 4;
+            if row_byte_end > src.len() {
+                continue;
+            }
+            let src_row = &src[row_byte_start..row_byte_end];
+            let dst_row = &mut out[y * w + x0..y * w + x1];
+            if force_opaque {
+                for (dst, ch) in dst_row.iter_mut().zip(src_row.chunks_exact(4)) {
+                    *dst = u32::from_le_bytes([ch[0], ch[1], ch[2], 0xFF]);
+                }
+            } else {
+                let mut row_and = 0xFF00_0000u32;
+                for (dst, ch) in dst_row.iter_mut().zip(src_row.chunks_exact(4)) {
+                    let px = u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
+                    row_and &= px;
+                    *dst = px;
+                }
+                if (row_and & 0xFF00_0000) != 0xFF00_0000 {
+                    all_opaque = false;
                 }
             }
         }
     }
-    out
+    force_opaque || all_opaque
 }
 
 fn export_pixels_memfd(pixels: &[u32]) -> io::Result<OwnedFd> {
@@ -2392,19 +2442,42 @@ fn latch_surface_pending(
         };
         if ready {
             let commit = surface.pending.pop_front().unwrap();
-            let pixels = if let Some(ref shm) = commit.buffer {
-                read_argb_pixels(
+            let prev = surface.committed.take();
+            let (mut pixels, prev_same_dims, prev_opaque) = match prev {
+                Some(p) => {
+                    let same = p.width == commit.width && p.height == commit.height;
+                    (p.pixels, same, p.opaque)
+                }
+                None => (Vec::new(), false, false),
+            };
+            let force_opaque = commit.buffer_format.fourcc == fourcc::XRGB8888;
+            let opaque = if let Some(ref shm) = commit.buffer {
+                let damage_opt = if prev_same_dims && commit.damage.width > 0 && commit.damage.height > 0 {
+                    Some(commit.damage)
+                } else {
+                    None
+                };
+                let region_opaque = copy_argb_pixels_into(
                     shm,
                     commit.width,
                     commit.height,
                     commit.stride,
                     commit.buffer_format.offset as usize,
-                    commit.buffer_format.fourcc == fourcc::XRGB8888,
-                )
-            } else if let Some(ref prev) = surface.committed {
-                prev.pixels.clone()
+                    force_opaque,
+                    damage_opt,
+                    &mut pixels,
+                );
+                if damage_opt.is_some() {
+                    prev_opaque && region_opaque
+                } else {
+                    region_opaque
+                }
+            } else if prev_same_dims {
+                prev_opaque
             } else {
-                vec![0u32; (commit.width as usize) * (commit.height as usize)]
+                pixels.clear();
+                pixels.resize((commit.width as usize) * (commit.height as usize), 0);
+                false
             };
             surface.committed = Some(LatchedSurface {
                 commit_seq: commit.commit_seq,
@@ -2418,6 +2491,7 @@ fn latch_surface_pending(
                 color: commit.color,
                 protection: commit.protection,
                 semantics: commit.semantics,
+                opaque,
                 pixels,
             });
             if let Some(ref rel) = commit.release_fence {
@@ -2498,6 +2572,7 @@ fn blit_surface_transformed(
     src_w: u32,
     src_h: u32,
     src: &[u32],
+    opaque: bool,
     redact: bool,
 ) {
     if src_w == 0 || src_h == 0 || clip.width == 0 || clip.height == 0 {
@@ -2535,22 +2610,37 @@ fn blit_surface_transformed(
     let y1 = y0 + dst_rect.height as i32;
 
     if identity_xform {
-        for dy in y0..y1 {
-            let sy = (dy - dst_y) as usize;
-            let d_row = (dy as usize) * (fb_w as usize);
-            let s_row = sy * (src_w as usize);
-            for dx in x0..x1 {
-                if redact {
-                    fb[d_row + dx as usize] = REDACTED_PIXEL;
-                    continue;
-                }
-                let sx = (dx - dst_x) as usize;
-                let px = src[s_row + sx];
-                let alpha = (px >> 24) & 0xFF;
-                if alpha == 0xFF {
-                    fb[d_row + dx as usize] = px;
-                } else if alpha > 0 {
-                    fb[d_row + dx as usize] = blend_src_over(px, fb[d_row + dx as usize]);
+        let span = (x1 - x0) as usize;
+        let sx0 = (x0 - dst_x) as usize;
+        let dx0 = x0 as usize;
+        let fw = fb_w as usize;
+        let sw = src_w as usize;
+        if redact {
+            for dy in y0..y1 {
+                let d_off = (dy as usize) * fw + dx0;
+                fb[d_off..d_off + span].fill(REDACTED_PIXEL);
+            }
+        } else if opaque {
+            for dy in y0..y1 {
+                let sy = (dy - dst_y) as usize;
+                let d_off = (dy as usize) * fw + dx0;
+                let s_off = sy * sw + sx0;
+                fb[d_off..d_off + span].copy_from_slice(&src[s_off..s_off + span]);
+            }
+        } else {
+            for dy in y0..y1 {
+                let sy = (dy - dst_y) as usize;
+                let d_off = (dy as usize) * fw + dx0;
+                let s_off = sy * sw + sx0;
+                let d_row = &mut fb[d_off..d_off + span];
+                let s_row = &src[s_off..s_off + span];
+                for (dst, &px) in d_row.iter_mut().zip(s_row.iter()) {
+                    let alpha = px >> 24;
+                    if alpha == 0xFF {
+                        *dst = px;
+                    } else if alpha > 0 {
+                        *dst = blend_src_over(px, *dst);
+                    }
                 }
             }
         }

@@ -140,6 +140,7 @@ pub struct PolicyBroker {
     started_at: Instant,
     clock_offset_ms: u64,
     audit_log: Vec<AuditEvent>,
+    rx_buf: Vec<u8>,
 }
 
 impl PolicyBroker {
@@ -172,6 +173,7 @@ impl PolicyBroker {
             started_at: Instant::now(),
             clock_offset_ms: 0,
             audit_log: Vec::new(),
+            rx_buf: vec![0u8; MAX_PAYLOAD_BYTES + aether_wire::FRAME_HEADER_LEN],
         })
     }
 
@@ -390,13 +392,13 @@ impl PolicyBroker {
         }
 
         let mut processed = 0usize;
-        let mut buf = vec![0u8; MAX_PAYLOAD_BYTES + aether_wire::FRAME_HEADER_LEN];
+        let mut rx_buf = std::mem::take(&mut self.rx_buf);
         let mut fds = Vec::new();
         let mut disconnected = Vec::new();
 
         for idx in 0..self.conns.len() {
             loop {
-                match self.conns[idx].stream.recv_packet(&mut buf, &mut fds) {
+                match self.conns[idx].stream.recv_packet(&mut rx_buf, &mut fds) {
                     Ok(0) => {
                         disconnected.push(idx);
                         break;
@@ -409,7 +411,7 @@ impl PolicyBroker {
                                 reason: "broker request rate limit exceeded".to_owned(),
                             }
                         } else {
-                            match BrokerMsg::decode(&buf[..n], fds.len()) {
+                            match BrokerMsg::decode(&rx_buf[..n], fds.len()) {
                                 Ok(msg) => self.handle_client_msg(idx, msg),
                                 Err(e) => BrokerMsg::Denied {
                                     code: ErrorCode::ProtocolError,
@@ -429,6 +431,7 @@ impl PolicyBroker {
                 }
             }
         }
+        self.rx_buf = rx_buf;
 
         for idx in disconnected.into_iter().rev() {
             self.conns.swap_remove(idx);

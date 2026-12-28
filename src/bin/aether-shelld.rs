@@ -152,7 +152,7 @@ fn capture_screenshot(bc: &mut BrokerClient, cc: &mut CompositorClient) -> Resul
     let mut frame_res = cc.poll_capture(cap_h);
     if matches!(frame_res, Ok(None)) {
         for _ in 0..10 {
-            thread::sleep(Duration::from_millis(10));
+            thread::sleep(Duration::from_millis(25));
             frame_res = cc.poll_capture(cap_h);
             if !matches!(frame_res, Ok(None)) {
                 break;
@@ -436,7 +436,7 @@ fn main() -> std::io::Result<()> {
                 }
             }
         }
-        thread::sleep(Duration::from_millis(10));
+        thread::sleep(Duration::from_millis(25));
     }
 
     Ok(())

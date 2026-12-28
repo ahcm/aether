@@ -153,11 +153,17 @@ fn main() -> std::io::Result<()> {
             watched.extend(evdev.fds());
             epoll.sync_fds(&watched)?;
         }
+        let needs_frame = compositor.frame_seq() == 0
+            || compositor.is_dirty()
+            || compositor.has_pending_commits()
+            || compositor.has_expiring_grants();
         // Poll shorter timeout when clients have active zero-syscall shm rings.
         let wait_ms = if vt_state != VtState::Active {
             50
         } else if compositor.has_registered_shm_rings() {
             1
+        } else if !needs_frame {
+            50
         } else {
             next_frame
                 .saturating_duration_since(Instant::now())

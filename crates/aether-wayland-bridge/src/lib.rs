@@ -259,7 +259,8 @@ struct WlSurfaceState {
     pending_buffer_changed: bool,
     pending_damage: Option<Rect>,
     pending_frame_cb: Option<u32>,
-    inflight_releases: Vec<(u32, SyncFence)>,
+    /// In-flight commits awaiting compositor latch: `(buf_id, optional frame_cb_id, release_fence)`.
+    inflight_releases: Vec<(u32, Option<u32>, SyncFence)>,
 }
 
 struct WaylandClientSession {
@@ -287,6 +288,7 @@ struct WaylandClientSession {
     keyboard_entered_surface: Option<u32>,
     data_device_id: Option<u32>,
     last_xkb_mods: u32,
+    last_layout_poll: Instant,
     serial: u32,
     next_server_id: u32,
     output_width: u32,
@@ -668,10 +670,14 @@ impl WaylandClientSession {
 
     fn poll_aether_feedback_and_input(&mut self) {
         let mut to_release = Vec::new();
+        let mut ready_frame_cbs = Vec::new();
         for surf in self.surfaces.values_mut() {
-            surf.inflight_releases.retain(|(buf_id, fence)| {
+            surf.inflight_releases.retain(|(buf_id, frame_cb, fence)| {
                 if fence.is_signaled().unwrap_or(false) {
                     to_release.push(*buf_id);
+                    if let Some(cb_id) = *frame_cb {
+                        ready_frame_cbs.push(cb_id);
+                    }
                     false
                 } else {
                     true
@@ -683,60 +689,72 @@ impl WaylandClientSession {
                 self.send_event(buf_id, 0, &[]); // wl_buffer::release
             }
         }
+        if !ready_frame_cbs.is_empty() {
+            let ts = self.time_ms();
+            for cb_id in ready_frame_cbs {
+                let mut args = Vec::new();
+                wl_put_u32(&mut args, ts);
+                self.send_event(cb_id, 0, &args); // wl_callback::done
+                self.send_delete_id(cb_id);
+            }
+        }
 
-        // Propagate compositor tiling resizes, focus transitions, and WM close requests.
-        let toplevel_checks: Vec<(u32, Handle, Option<(u32, u32)>, Option<u32>, bool, bool)> = self
-            .surfaces
-            .iter()
-            .filter_map(|(&wl_sid, s)| {
-                let h = s.aether_handle?;
-                s.xdg_toplevel_id.map(|tid| {
-                    (
-                        wl_sid,
-                        h,
-                        s.last_tile_size,
-                        Some(tid),
-                        s.close_sent,
-                        s.mapped,
-                    )
-                })
-            })
-            .collect();
-        for (wl_sid, handle, last_sz, top_id_opt, close_sent, mapped) in toplevel_checks {
-            match self.aether_cc.get_surface_layout(handle) {
-                Ok((rect_opt, is_focused)) => {
-                    if let Some(rect) = rect_opt {
-                        let cur = (rect.width, rect.height);
-                        if last_sz != Some(cur) && rect.width >= 32 && rect.height >= 32 {
-                            self.send_toplevel_configure(wl_sid, Some(cur));
+        // Propagate compositor tiling resizes, focus transitions, and WM close requests at 20Hz.
+        if self.last_layout_poll.elapsed() >= std::time::Duration::from_millis(50) {
+            self.last_layout_poll = Instant::now();
+            let toplevel_checks: Vec<(u32, Handle, Option<(u32, u32)>, Option<u32>, bool, bool)> =
+                self.surfaces
+                    .iter()
+                    .filter_map(|(&wl_sid, s)| {
+                        let h = s.aether_handle?;
+                        s.xdg_toplevel_id.map(|tid| {
+                            (
+                                wl_sid,
+                                h,
+                                s.last_tile_size,
+                                Some(tid),
+                                s.close_sent,
+                                s.mapped,
+                            )
+                        })
+                    })
+                    .collect();
+            for (wl_sid, handle, last_sz, top_id_opt, close_sent, mapped) in toplevel_checks {
+                match self.aether_cc.get_surface_layout(handle) {
+                    Ok((rect_opt, is_focused)) => {
+                        if let Some(rect) = rect_opt {
+                            let cur = (rect.width, rect.height);
+                            if last_sz != Some(cur) && rect.width >= 32 && rect.height >= 32 {
+                                self.send_toplevel_configure(wl_sid, Some(cur));
+                            }
+                        }
+                        if mapped && is_focused && self.keyboard_entered_surface != Some(wl_sid) {
+                            self.ensure_keyboard_entered(wl_sid);
+                        } else if !is_focused && self.keyboard_entered_surface == Some(wl_sid) {
+                            let kbds = self.keyboards.clone();
+                            let serial = self.next_serial();
+                            let mut leave = Vec::new();
+                            wl_put_u32(&mut leave, serial);
+                            wl_put_u32(&mut leave, wl_sid);
+                            for &(kid, _) in &kbds {
+                                self.send_event(kid, 2, &leave); // wl_keyboard::leave
+                            }
+                            self.keyboard_entered_surface = None;
                         }
                     }
-                    if mapped && is_focused && self.keyboard_entered_surface != Some(wl_sid) {
-                        self.ensure_keyboard_entered(wl_sid);
-                    } else if !is_focused && self.keyboard_entered_surface == Some(wl_sid) {
-                        let kbds = self.keyboards.clone();
-                        let serial = self.next_serial();
-                        let mut leave = Vec::new();
-                        wl_put_u32(&mut leave, serial);
-                        wl_put_u32(&mut leave, wl_sid);
-                        for &(kid, _) in &kbds {
-                            self.send_event(kid, 2, &leave); // wl_keyboard::leave
+                    Err(aether_client::ClientError::Denied {
+                        code: aether_wire::ErrorCode::NotFound,
+                        ..
+                    }) if !close_sent => {
+                        if let Some(tid) = top_id_opt {
+                            self.send_event(tid, 1, &[]); // xdg_toplevel::close
+                            if let Some(s) = self.surfaces.get_mut(&wl_sid) {
+                                s.close_sent = true;
+                            }
                         }
-                        self.keyboard_entered_surface = None;
                     }
+                    _ => {}
                 }
-                Err(aether_client::ClientError::Denied {
-                    code: aether_wire::ErrorCode::NotFound,
-                    ..
-                }) if !close_sent => {
-                    if let Some(tid) = top_id_opt {
-                        self.send_event(tid, 1, &[]); // xdg_toplevel::close
-                        if let Some(s) = self.surfaces.get_mut(&wl_sid) {
-                            s.close_sent = true;
-                        }
-                    }
-                }
-                _ => {}
             }
         }
 
@@ -1221,7 +1239,7 @@ impl WaylandClientSession {
                     }
                 }
             }
-            // wl_surface::damage / damage_buffer
+            // wl_surface::damage (surface-local) / damage_buffer (buffer-local)
             (WlObject::Surface, 2 | 9) => {
                 if let (Some(x), Some(y), Some(w), Some(h)) = (
                     wl_get_i32(payload, &mut off),
@@ -1229,13 +1247,41 @@ impl WaylandClientSession {
                     wl_get_i32(payload, &mut off),
                     wl_get_i32(payload, &mut off),
                 ) {
-                    if let Some(surf) = self.surfaces.get_mut(&obj_id) {
-                        surf.pending_damage = Some(Rect {
-                            x,
-                            y,
-                            width: w.max(0) as u32,
-                            height: h.max(0) as u32,
-                        });
+                    if w > 0 && h > 0 {
+                        if let Some(surf) = self.surfaces.get_mut(&obj_id) {
+                            let scale = if opcode == 2 {
+                                surf.buffer_scale.max(1) as i32
+                            } else {
+                                1
+                            };
+                            let r = Rect {
+                                x: x.saturating_mul(scale),
+                                y: y.saturating_mul(scale),
+                                width: (w as u32).saturating_mul(scale as u32),
+                                height: (h as u32).saturating_mul(scale as u32),
+                            };
+                            surf.pending_damage = Some(match surf.pending_damage {
+                                None => r,
+                                Some(prev) => {
+                                    let x0 = prev.x.min(r.x);
+                                    let y0 = prev.y.min(r.y);
+                                    let x1 = prev
+                                        .x
+                                        .saturating_add(prev.width as i32)
+                                        .max(r.x.saturating_add(r.width as i32));
+                                    let y1 = prev
+                                        .y
+                                        .saturating_add(prev.height as i32)
+                                        .max(r.y.saturating_add(r.height as i32));
+                                    Rect {
+                                        x: x0,
+                                        y: y0,
+                                        width: (x1 - x0).max(0) as u32,
+                                        height: (y1 - y0).max(0) as u32,
+                                    }
+                                }
+                            });
+                        }
                     }
                 }
             }
@@ -1755,34 +1801,28 @@ impl WaylandClientSession {
                 if offset.saturating_add(total_bytes) > pool.shm.len() {
                     return;
                 }
-                let Ok(copy_shm) = ShmMemfd::create(total_bytes) else {
+                // Zero-copy fd forwarding: dup the client's wl_shm_pool memfd directly and
+                // pass the exact buffer offset; wl_buffer::release waits for release_fence.
+                let Ok(dup_fd) = pool.shm.as_fd().try_clone_to_owned() else {
                     return;
                 };
-                {
-                    let Ok(src_map) = pool.shm.map_read_only() else {
-                        return;
-                    };
-                    let Ok(mut dst_map) = copy_shm.map_mut() else {
-                        return;
-                    };
-                    dst_map
-                        .as_mut_slice()
-                        .copy_from_slice(&src_map.as_slice()[*offset..*offset + total_bytes]);
-                }
+                let Ok(dup_shm) = ShmMemfd::from_owned_fd(dup_fd, offset + total_bytes) else {
+                    return;
+                };
                 let fourcc_code = if *format == WL_SHM_FORMAT_XRGB8888 {
                     fourcc::XRGB8888
                 } else {
                     fourcc::ARGB8888
                 };
                 (
-                    copy_shm,
+                    dup_shm,
                     *width,
                     *height,
                     *stride,
                     BufferFormatMeta {
                         fourcc: fourcc_code,
                         modifier: modifier::LINEAR,
-                        offset: 0,
+                        offset: *offset as u32,
                     },
                 )
             }
@@ -1859,7 +1899,9 @@ impl WaylandClientSession {
 
         let parent_wl = if let Some(s) = self.surfaces.get_mut(&wl_sid) {
             s.mapped = true;
-            s.inflight_releases.push((buf_id, rel));
+            // Pace wl_surface::frame callbacks to compositor latch via release_fence so
+            // Wayland clients render at display refresh rate instead of spinning at 100% CPU.
+            s.inflight_releases.push((buf_id, frame_cb, rel));
             s.parent_wl_surface
         } else {
             None
@@ -1872,15 +1914,6 @@ impl WaylandClientSession {
         }
 
         self.maybe_send_enter_events(wl_sid);
-
-        if let Some(cb_id) = frame_cb {
-            let mut args = Vec::new();
-            wl_put_u32(&mut args, self.time_ms());
-            self.send_event(cb_id, 0, &args);
-            let mut del = Vec::new();
-            wl_put_u32(&mut del, cb_id);
-            self.send_event(WL_DISPLAY_ID, 1, &del);
-        }
     }
 }
 
@@ -2045,6 +2078,7 @@ impl WaylandBridgeServer {
             keyboard_entered_surface: None,
             data_device_id: None,
             last_xkb_mods: 0,
+            last_layout_poll: Instant::now() - std::time::Duration::from_secs(1),
             serial: 1,
             next_server_id: 0xFF00_0001,
             output_width,
