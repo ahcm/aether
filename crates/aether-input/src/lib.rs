@@ -367,6 +367,18 @@ impl EvdevHub {
         self.translator.reset_modifiers();
     }
 
+    /// Acquires or releases exclusive `EVIOCGRAB` on all opened `/dev/input/event*` devices.
+    /// Returns the number of devices updated successfully.
+    pub fn set_grab(&self, grab: bool) -> usize {
+        let mut count = 0usize;
+        for dev in &self.devices {
+            if aether_wire::evdev_set_grab(dev.as_fd(), grab).is_ok() {
+                count += 1;
+            }
+        }
+        count
+    }
+
     pub fn poll_actions(&mut self) -> Vec<InputAction> {
         let mut actions = Vec::new();
         let mut buf = [0u8; EVDEV_EVENT_SIZE * 16];

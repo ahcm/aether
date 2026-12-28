@@ -45,6 +45,8 @@ const O_RDWR: i32 = 2;
 const O_CLOEXEC: i32 = 0o2000000;
 const VT_GETSTATE: u64 = 0x5603;
 const VT_ACTIVATE: u64 = 0x5606;
+// _IOW('E', 0x90, int): Linux evdev passes 1/0 directly as the ioctl scalar argument.
+const EVIOCGRAB: u64 = (1u64 << 30) | (4u64 << 16) | ((b'E' as u64) << 8) | 0x90;
 
 #[repr(C)]
 struct VtStat {
@@ -766,6 +768,19 @@ pub fn install_termination_handler() -> &'static std::sync::atomic::AtomicBool {
 /// Sends SIGTERM to a child daemon process for graceful shutdown testing.
 pub fn send_sigterm(pid: u32) -> io::Result<()> {
     let rc = unsafe { kill(pid as i32, SIGTERM) };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Acquires or releases exclusive Linux `evdev` grab (`EVIOCGRAB`) on an input device fd.
+///
+/// While grabbed, kernel VT line disciplines do not receive keystrokes (preventing Ctrl+C
+/// or typed text from leaking to the underlying console). Automatically released on fd close.
+pub fn evdev_set_grab(fd: BorrowedFd<'_>, grab: bool) -> io::Result<()> {
+    let arg: usize = if grab { 1 } else { 0 };
+    let rc = unsafe { ioctl(fd.as_raw_fd(), EVIOCGRAB, arg) };
     if rc < 0 {
         return Err(io::Error::last_os_error());
     }

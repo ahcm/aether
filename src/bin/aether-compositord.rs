@@ -106,7 +106,14 @@ fn main() -> std::io::Result<()> {
     let mut evdev = EvdevHub::new(args.width, args.height);
     if args.evdev_auto {
         let (opened, denied) = evdev.add_all_readable();
-        eprintln!("aether-compositord: evdev opened={opened} permission_denied={denied}");
+        let grabbed = if kms_sink.is_some() {
+            evdev.set_grab(true)
+        } else {
+            0
+        };
+        eprintln!(
+            "aether-compositord: evdev opened={opened} grabbed={grabbed} permission_denied={denied}"
+        );
         if opened == 0 && denied > 0 {
             eprintln!(
                 "aether-compositord: WARNING no input devices readable; add user to 'input' group (sudo usermod -aG input $USER) or run with sudo"
@@ -118,6 +125,9 @@ fn main() -> std::io::Result<()> {
             Ok(()) => eprintln!("aether-compositord: opened input {}", path.display()),
             Err(e) => eprintln!("aether-compositord: failed input {}: {e}", path.display()),
         }
+    }
+    if kms_sink.is_some() && !args.evdev_paths.is_empty() {
+        let _ = evdev.set_grab(true);
     }
 
     let mut cfg = CompositorConfig::headless(args.width, args.height);
@@ -167,9 +177,10 @@ fn main() -> std::io::Result<()> {
                     if cur_vt.is_some() && cur_vt != session_vt {
                         vt_state = VtState::Away;
                     } else if started.elapsed() >= Duration::from_secs(1) {
-                        // Kernel did not switch away; restore KMS so display is not stuck.
+                        // Kernel did not switch away; restore KMS and evdev grab so session is not stuck.
                         if let Some(ref mut sink) = kms_sink {
                             let _ = sink.resume_from_vt_switch();
+                            let _ = evdev.set_grab(true);
                             compositor.mark_dirty();
                             let _ = sink.present_argb8888(compositor.framebuffer());
                         }
@@ -181,6 +192,7 @@ fn main() -> std::io::Result<()> {
                     if session_vt.is_some() && cur_vt == session_vt {
                         if let Some(ref mut sink) = kms_sink {
                             if sink.resume_from_vt_switch().is_ok() {
+                                let _ = evdev.set_grab(true);
                                 evdev.reset_modifiers();
                                 vt_state = VtState::Active;
                                 compositor.mark_dirty();
@@ -210,6 +222,7 @@ fn main() -> std::io::Result<()> {
                         continue;
                     }
                     if let Some(ref mut sink) = kms_sink {
+                        let _ = evdev.set_grab(false);
                         sink.suspend_for_vt_switch();
                     }
                     match aether_wire::switch_vt(vt) {
@@ -223,6 +236,7 @@ fn main() -> std::io::Result<()> {
                             eprintln!("aether-compositord: switch_vt({vt}) failed: {e}");
                             if let Some(ref mut sink) = kms_sink {
                                 let _ = sink.resume_from_vt_switch();
+                                let _ = evdev.set_grab(true);
                                 compositor.mark_dirty();
                             }
                         }
@@ -255,6 +269,9 @@ fn main() -> std::io::Result<()> {
         }
     }
 
+    if kms_sink.is_some() {
+        let _ = evdev.set_grab(false);
+    }
     let _ = fs::remove_file(&args.comp_sock);
     let _ = fs::remove_file(&args.control_sock);
     Ok(())
