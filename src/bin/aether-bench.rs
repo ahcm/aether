@@ -468,6 +468,7 @@ fn bench_desktop_input_and_tiler() {
             height: 480,
             pos_x: 0,
             pos_y: 0,
+            focused: id == 1,
         })
         .collect();
     let tile_iters = 50_000usize;

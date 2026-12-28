@@ -353,6 +353,7 @@ struct WlSurfaceState {
     x11_override_redirect: bool,
     x11_pos: (i32, i32),
     fullscreen: bool,
+    activated: bool,
     initial_configure_sent: bool,
     mapped: bool,
     entered_output: bool,
@@ -815,11 +816,14 @@ impl WaylandClientSession {
     }
 
     fn send_toplevel_configure(&mut self, wl_sid: u32, size_override: Option<(u32, u32)>) {
-        let Some((xdg_id, top_id, is_fs)) = self
-            .surfaces
-            .get(&wl_sid)
-            .and_then(|s| Some((s.xdg_surface_id?, s.xdg_toplevel_id?, s.fullscreen)))
-        else {
+        let Some((xdg_id, top_id, is_fs, is_act)) = self.surfaces.get(&wl_sid).and_then(|s| {
+            Some((
+                s.xdg_surface_id?,
+                s.xdg_toplevel_id?,
+                s.fullscreen,
+                s.activated,
+            ))
+        }) else {
             return;
         };
         let scale = self.output_scale();
@@ -836,12 +840,18 @@ impl WaylandClientSession {
         let mut top_args = Vec::new();
         wl_put_i32(&mut top_args, init_w);
         wl_put_i32(&mut top_args, init_h);
-        // XDG_TOPLEVEL_STATE_FULLSCREEN = 2, XDG_TOPLEVEL_STATE_ACTIVATED = 4
-        let mut states = Vec::with_capacity(8);
+        // XDG_TOPLEVEL_STATE: FULLSCREEN=2, ACTIVATED=4, TILED_LEFT=5, TILED_RIGHT=6, TILED_TOP=7, TILED_BOTTOM=8
+        let mut states = Vec::with_capacity(24);
         if is_fs || full_output {
             states.extend_from_slice(&2u32.to_le_bytes());
+        } else if size_override.is_some() {
+            for st in [5u32, 6, 7, 8] {
+                states.extend_from_slice(&st.to_le_bytes());
+            }
         }
-        states.extend_from_slice(&4u32.to_le_bytes());
+        if is_act {
+            states.extend_from_slice(&4u32.to_le_bytes());
+        }
         wl_put_array(&mut top_args, &states);
         self.send_event(top_id, 0, &top_args);
 
@@ -1049,6 +1059,8 @@ impl WaylandClientSession {
             {
                 match self.aether_cc.get_surface_layout(handle) {
                     Ok((rect_opt, is_focused)) => {
+                        let mut need_cfg = false;
+                        let mut cfg_sz = last_sz;
                         if let Some(rect) = rect_opt {
                             let cur = (rect.width, rect.height);
                             if top_id_opt.is_some()
@@ -1056,7 +1068,8 @@ impl WaylandClientSession {
                                 && rect.width >= 32
                                 && rect.height >= 32
                             {
-                                self.send_toplevel_configure(wl_sid, Some(cur));
+                                need_cfg = true;
+                                cfg_sz = Some(cur);
                             }
                             if let Some(x11_win) = x11_win_opt {
                                 if last_rect != Some(rect)
@@ -1071,6 +1084,17 @@ impl WaylandClientSession {
                                         .push(XwmOutCmd::ConfigureTiled(x11_win, rect));
                                 }
                             }
+                        }
+                        if mapped && top_id_opt.is_some() {
+                            if let Some(s) = self.surfaces.get_mut(&wl_sid) {
+                                if s.activated != is_focused {
+                                    s.activated = is_focused;
+                                    need_cfg = true;
+                                }
+                            }
+                        }
+                        if need_cfg && top_id_opt.is_some() {
+                            self.send_toplevel_configure(wl_sid, cfg_sz);
                         }
                         if mapped && is_focused && self.keyboard_entered_surface != Some(wl_sid) {
                             self.ensure_keyboard_entered(wl_sid);
@@ -1204,10 +1228,16 @@ impl WaylandClientSession {
                     modifiers,
                     pressed,
                 } => {
-                    if !self.keyboards.is_empty() {
-                        if let Some(wl_sid) =
-                            self.resolve_toplevel_wl_surface(deliv.target_surface_id)
-                        {
+                    if self.keyboards.is_empty() {
+                        if pressed {
+                            eprintln!(
+                                "aether-wayland-bridge: drop key={} for comm={} (no wl_keyboard bound)",
+                                keycode, self.client_comm
+                            );
+                        }
+                    } else if let Some(wl_sid) =
+                        self.resolve_toplevel_wl_surface(deliv.target_surface_id)
+                    {
                             self.ensure_keyboard_entered(wl_sid);
                             // Translate Aether modifier bits -> XKB mask (Shift=1, Ctrl=4, Mod1=8, Mod4=64, Mod5/AltGr=128).
                             let altgr_bit = if self.altgr_is_mod5 { 128 } else { 8 };
@@ -1239,7 +1269,6 @@ impl WaylandClientSession {
                             for &(kid, _) in &kbds {
                                 self.send_event(kid, 3, &args);
                             }
-                        }
                     }
                 }
             }
@@ -1316,7 +1345,7 @@ impl WaylandClientSession {
                         (GLOBAL_WL_SUBCOMPOSITOR, "wl_subcompositor", 1u32),
                         (GLOBAL_WL_SHM, "wl_shm", 1u32),
                         (GLOBAL_XDG_WM_BASE, "xdg_wm_base", 2u32),
-                        (GLOBAL_WL_SEAT, "wl_seat", 5u32),
+                        (GLOBAL_WL_SEAT, "wl_seat", 7u32),
                         (GLOBAL_WL_OUTPUT, "wl_output", 4u32),
                         (
                             GLOBAL_ZXDG_DECORATION_MANAGER,
@@ -1383,16 +1412,18 @@ impl WaylandClientSession {
                         self.objects.insert(new_id, WlObject::XdgWmBase);
                     }
                     GLOBAL_WL_SEAT => {
-                        let sver = ver.clamp(1, 5);
+                        let sver = ver.clamp(1, 7);
                         self.objects.insert(new_id, WlObject::Seat { version: sver });
-                        let mut caps = Vec::new();
-                        wl_put_u32(&mut caps, 1 | 2);
-                        self.send_event(new_id, 0, &caps);
+                        // Emit wl_seat::name before capabilities so sctk SeatHandler sees seat name
+                        // when new_capability triggers get_keyboard/get_pointer.
                         if sver >= 2 {
                             let mut sname = Vec::new();
                             wl_put_str(&mut sname, "aether-seat0");
                             self.send_event(new_id, 1, &sname);
                         }
+                        let mut caps = Vec::new();
+                        wl_put_u32(&mut caps, 1 | 2);
+                        self.send_event(new_id, 0, &caps);
                     }
                     GLOBAL_WL_OUTPUT => {
                         self.objects.insert(new_id, WlObject::Output);
@@ -1525,6 +1556,7 @@ impl WaylandClientSession {
                             x11_override_redirect: false,
                             x11_pos: (0, 0),
                             fullscreen: false,
+                            activated: true,
                             initial_configure_sent: false,
                             mapped: false,
                             entered_output: false,

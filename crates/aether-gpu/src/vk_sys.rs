@@ -6,7 +6,7 @@
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::io;
 use std::mem::{transmute, zeroed};
-use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::ptr;
 
 use aether_kms::{DmaBufDesc, fourcc, modifier};
@@ -43,6 +43,7 @@ const VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO: u32 = 39;
 const VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO: u32 = 40;
 const VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO: u32 = 42;
 const VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER: u32 = 45;
+const VK_STRUCTURE_TYPE_MEMORY_BARRIER: u32 = 46;
 const VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2: u32 = 1_000_059_002;
 const VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO: u32 = 1_000_072_001;
 const VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR: u32 = 1_000_074_000;
@@ -78,8 +79,30 @@ const VK_COMMAND_BUFFER_LEVEL_PRIMARY: i32 = 0;
 const VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT: u32 = 0x1;
 const VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT: u32 = 0x1;
 const VK_PIPELINE_STAGE_TRANSFER_BIT: u32 = 0x1000;
+const VK_PIPELINE_STAGE_HOST_BIT: u32 = 0x4000;
 const VK_ACCESS_TRANSFER_READ_BIT: u32 = 0x0800;
 const VK_ACCESS_TRANSFER_WRITE_BIT: u32 = 0x1000;
+const VK_ACCESS_HOST_READ_BIT: u32 = 0x2000;
+const POLLIN: i16 = 0x0001;
+
+#[repr(C)]
+struct PollFd {
+    fd: i32,
+    events: i16,
+    revents: i16,
+}
+
+#[repr(C)]
+struct VkMemoryBarrier {
+    s_type: u32,
+    p_next: *const c_void,
+    src_access_mask: u32,
+    dst_access_mask: u32,
+}
+
+unsafe extern "C" {
+    fn poll(fds: *mut PollFd, nfds: usize, timeout: i32) -> i32;
+}
 const VK_FILTER_NEAREST: i32 = 0;
 const VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT: u32 = 0x0000_0200;
 const VK_QUEUE_FAMILY_IGNORED: u32 = !0u32;
@@ -1187,6 +1210,16 @@ impl VulkanDevice {
             return Ok(true);
         }
         self.ensure_readback_resources(byte_len)?;
+        // Wait for kernel dma_resv implicit write fences on the DMA-BUF before reading it back
+        // so asynchronous client GPU draws (NVIDIA EGL/GL/Vulkan) never tear or flicker mid-frame.
+        let mut pfd = PollFd {
+            fd: dmabuf_fd.as_raw_fd(),
+            events: POLLIN,
+            revents: 0,
+        };
+        unsafe {
+            let _ = poll(&mut pfd, 1, 16);
+        }
         let (img, img_mem) = self.import_dmabuf_image(desc, dmabuf_fd)?;
 
         let begin_ci = VkCommandBufferBeginInfo {
@@ -1241,6 +1274,24 @@ impl VulkanDevice {
                 self.readback_buf,
                 1,
                 &copy,
+            );
+            let mem_barrier = VkMemoryBarrier {
+                s_type: VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                p_next: ptr::null(),
+                src_access_mask: VK_ACCESS_TRANSFER_WRITE_BIT,
+                dst_access_mask: VK_ACCESS_HOST_READ_BIT,
+            };
+            (self.fns.cmd_barrier)(
+                cmd,
+                VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_PIPELINE_STAGE_HOST_BIT,
+                0,
+                1,
+                (&mem_barrier as *const VkMemoryBarrier).cast::<c_void>(),
+                0,
+                ptr::null(),
+                0,
+                ptr::null(),
             );
             (self.fns.end_cmd)(cmd);
 

@@ -31,6 +31,7 @@ use aether_wire::{
     install_termination_handler,
 };
 
+const KEY_TAB: u32 = 15;
 const KEY_Q: u32 = 16;
 const KEY_P: u32 = 25;
 const KEY_ENTER: u32 = 28;
@@ -246,8 +247,10 @@ fn main() -> std::io::Result<()> {
         .request_capability(CapabilityScope::LayoutControl, 0)
         .expect("shell layout cap");
 
-    // Register scoped global WM hotkeys (Alt + key, Super + key, Shift+F fullscreen, PrintScreen).
-    let wm_keys = [KEY_ENTER, KEY_J, KEY_K, KEY_H, KEY_L, KEY_M, KEY_F, KEY_Q, KEY_P];
+    // Register scoped global WM hotkeys (Alt + key, Super + key, Shift+F fullscreen, Shift+Tab reverse, PrintScreen).
+    let wm_keys = [
+        KEY_TAB, KEY_ENTER, KEY_J, KEY_K, KEY_H, KEY_L, KEY_M, KEY_F, KEY_Q, KEY_P,
+    ];
     let mut hotkey_tokens = Vec::new();
     for kc in wm_keys {
         for mods in [MOD_ALT, MOD_SUPER] {
@@ -262,15 +265,17 @@ fn main() -> std::io::Result<()> {
             }
         }
     }
-    for mods in [MOD_ALT | MOD_SHIFT, MOD_SUPER | MOD_SHIFT] {
-        if let Ok((_, _, tok)) = bc.request_capability(
-            CapabilityScope::RegisterHotkey {
-                keycode: KEY_F,
-                modifiers: mods,
-            },
-            0,
-        ) {
-            hotkey_tokens.push(tok);
+    for kc in [KEY_F, KEY_TAB] {
+        for mods in [MOD_ALT | MOD_SHIFT, MOD_SUPER | MOD_SHIFT] {
+            if let Ok((_, _, tok)) = bc.request_capability(
+                CapabilityScope::RegisterHotkey {
+                    keycode: kc,
+                    modifiers: mods,
+                },
+                0,
+            ) {
+                hotkey_tokens.push(tok);
+            }
         }
     }
     for prt_kc in [KEY_SYSRQ, KEY_PRINT] {
@@ -318,6 +323,17 @@ fn main() -> std::io::Result<()> {
             {
                 match keycode {
                     KEY_ENTER => launch_terminal(&args),
+                    KEY_TAB => {
+                        let next = if (modifiers & MOD_SHIFT) != 0 {
+                            tiler.focus_prev()
+                        } else {
+                            tiler.focus_next()
+                        };
+                        if let Some(sid) = next {
+                            let _ = cc.focus_surface(lay_cap_h, sid);
+                            layout_dirty = true;
+                        }
+                    }
                     KEY_J => {
                         if let Some(sid) = tiler.focus_next() {
                             let _ = cc.focus_surface(lay_cap_h, sid);
@@ -339,7 +355,13 @@ fn main() -> std::io::Result<()> {
                         layout_dirty = true;
                     }
                     KEY_M => {
-                        tiler.promote_focused_to_master();
+                        if tiler.monocle || tiler.fullscreen {
+                            if let Some(sid) = tiler.focus_next() {
+                                let _ = cc.focus_surface(lay_cap_h, sid);
+                            }
+                        } else {
+                            tiler.promote_focused_to_master();
+                        }
                         layout_dirty = true;
                     }
                     KEY_F => {
@@ -406,17 +428,21 @@ fn main() -> std::io::Result<()> {
             } else {
                 "TILE"
             };
+            let pos_tag = match tiler.focused_position() {
+                Some((i, n)) => format!("{i}/{n}"),
+                None => "0/0".to_owned(),
+            };
             let bar_label = if let Some((ref msg, _)) = status_notice {
-                format!("AETHER | W:{} | {} | {}", plan.len(), mode, msg)
+                format!("AETHER | W:{} | {} | {}", pos_tag, mode, msg)
             } else if out_w >= 1000 {
                 format!(
-                    "AETHER | W:{} | {} {}% | ALT+RET:TERM  J/K:FOC  H/L:SIZE  M:SWAP  F:MONO  SHFT+F:FULL  Q:CLOSE  PRTSC:SHOT",
-                    plan.len(),
+                    "AETHER | W:{} | {} {}% | ALT+RET:TERM  TAB/J/K:FOC  H/L:SIZE  M:SWAP  F:MONO  SHFT+F:FULL  Q:CLOSE  PRTSC:SHOT",
+                    pos_tag,
                     mode,
                     tiler.master_ratio_pct
                 )
             } else {
-                format!("AETHER W:{} {}", plan.len(), mode)
+                format!("AETHER W:{} {}", pos_tag, mode)
             };
 
             let bar_hidden = tiler.fullscreen;

@@ -2530,6 +2530,7 @@ impl HeadlessCompositor {
                             height,
                             pos_x,
                             pos_y,
+                            focused: self.focused_surface_id == Some(self.root_surface_id(s.id)),
                         }
                     })
                     .collect();

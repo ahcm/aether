@@ -288,7 +288,7 @@ fn main() -> std::io::Result<()> {
         kb_layout,
         if kb_variant.is_empty() { "default" } else { &kb_variant }
     );
-    println!("  Hotkeys: Alt/Super + Enter (aether-term) | J/K (focus) | H/L (resize) | M (swap) | F (monocle) | Shift+F (fullscreen) | Q (close) | PrtSc/Alt+P (screenshot)");
+    println!("  Hotkeys: Alt/Super + Enter (aether-term) | Tab/J/K (focus) | H/L (resize) | M (swap/next) | F (monocle) | Shift+F (fullscreen) | Q (close) | PrtSc/Alt+P (screenshot)");
     println!("  Session: Ctrl+Alt+Backspace to exit | Ctrl+Alt+F1..F12 to switch VT");
 
     // Launch any user-specified startup applications (--exec <cmd>).

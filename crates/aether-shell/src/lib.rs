@@ -64,6 +64,11 @@ impl MasterStackTiler {
             .collect();
         live.sort_unstable();
 
+        let compositor_focused = surfaces
+            .iter()
+            .find(|s| s.stratum == Stratum::Normal && s.parent_id.is_none() && s.focused)
+            .map(|s| s.surface_id);
+
         self.order.retain(|id| live.contains(id));
         let mut newly_added = None;
         for id in live {
@@ -74,12 +79,28 @@ impl MasterStackTiler {
         }
         if let Some(new_id) = newly_added {
             self.focused = Some(new_id);
+        } else if let Some(comp_f) = compositor_focused {
+            if self.order.contains(&comp_f) {
+                self.focused = Some(comp_f);
+            }
         } else if self.focused.is_none_or(|f| !self.order.contains(&f)) {
             self.focused = self.order.first().copied();
         }
         if self.order.is_empty() {
             self.fullscreen = false;
         }
+    }
+
+    /// Returns 1-based `(active_index, total_windows)` for status bar display.
+    pub fn focused_position(&self) -> Option<(usize, usize)> {
+        if self.order.is_empty() {
+            return None;
+        }
+        let idx = self
+            .focused
+            .and_then(|f| self.order.iter().position(|&id| id == f))
+            .unwrap_or(0);
+        Some((idx + 1, self.order.len()))
     }
 
     pub fn focus_next(&mut self) -> Option<u64> {
@@ -423,6 +444,7 @@ mod tests {
                 height: 24,
                 pos_x: 0,
                 pos_y: 0,
+                focused: false,
             },
             SurfaceInfo {
                 surface_id: 2,
@@ -432,6 +454,7 @@ mod tests {
                 height: 100,
                 pos_x: 0,
                 pos_y: 0,
+                focused: true,
             },
             SurfaceInfo {
                 surface_id: 3,
@@ -441,6 +464,7 @@ mod tests {
                 height: 100,
                 pos_x: 0,
                 pos_y: 0,
+                focused: false,
             },
             SurfaceInfo {
                 surface_id: 4,
@@ -450,6 +474,7 @@ mod tests {
                 height: 100,
                 pos_x: 0,
                 pos_y: 0,
+                focused: false,
             },
         ];
 
@@ -482,6 +507,7 @@ mod tests {
                 height: 200,
                 pos_x: 0,
                 pos_y: 0,
+                focused: false,
             },
             SurfaceInfo {
                 surface_id: 20,
@@ -491,34 +517,54 @@ mod tests {
                 height: 200,
                 pos_x: 0,
                 pos_y: 0,
+                focused: true,
+            },
+            SurfaceInfo {
+                surface_id: 30,
+                stratum: Stratum::Normal,
+                parent_id: None,
+                width: 200,
+                height: 200,
+                pos_x: 0,
+                pos_y: 0,
+                focused: false,
             },
         ];
         tiler.sync_windows(&surfaces);
-        assert_eq!(tiler.focused, Some(20));
+        assert_eq!(tiler.focused, Some(30));
 
-        // Promote focused (20) to master slot.
+        // Simulate mouse-click focusing tile 3 (id=30) after syncing, then promoting to master.
+        let mut clicked_30 = surfaces.clone();
+        clicked_30[1].focused = false;
+        clicked_30[2].focused = true;
+        tiler.sync_windows(&clicked_30);
+        assert_eq!(tiler.focused, Some(30));
         tiler.promote_focused_to_master();
-        let plan = tiler.compute_layout(&surfaces);
-        assert_eq!(plan[0].0, 20);
-        assert_eq!(plan[1].0, 10);
+        let plan = tiler.compute_layout(&clicked_30);
+        assert_eq!(plan[0].0, 30);
+        assert_eq!(plan[1].0, 20);
+        assert_eq!(plan[2].0, 10);
 
         // Grow master pane ratio +10% (50 -> 60%).
         tiler.adjust_master_ratio(10);
-        let wide = tiler.compute_layout(&surfaces);
+        let wide = tiler.compute_layout(&clicked_30);
         assert!(wide[0].1.width > plan[0].1.width);
 
-        // Focus next cycles back to 10; monocle places active window full-width.
-        assert_eq!(tiler.focus_next(), Some(10));
+        // Focus next cycles across all 3 windows (30 -> 20 -> 10 -> 30) in monocle mode.
+        assert_eq!(tiler.focus_next(), Some(20));
+        assert_eq!(tiler.focused_position(), Some((2, 3)));
         tiler.toggle_monocle();
-        let mono = tiler.compute_layout(&surfaces);
-        let active_rect = mono.iter().find(|(id, _)| *id == 10).unwrap().1;
+        let mono = tiler.compute_layout(&clicked_30);
+        let active_rect = mono.iter().find(|(id, _)| *id == 20).unwrap().1;
         assert_eq!(active_rect.x, tiler.gap as i32);
         assert_eq!(active_rect.width, 3840 - tiler.gap * 2);
+        assert_eq!(tiler.focus_next(), Some(10));
+        assert_eq!(tiler.focused_position(), Some((3, 3)));
 
         // Borderless fullscreen gives active window exact 0,0,3840,2160 and parks others off-screen.
         tiler.toggle_fullscreen();
         assert!(tiler.fullscreen);
-        let fs = tiler.compute_layout(&surfaces);
+        let fs = tiler.compute_layout(&clicked_30);
         let fs_active = fs.iter().find(|(id, _)| *id == 10).unwrap().1;
         let fs_other = fs.iter().find(|(id, _)| *id == 20).unwrap().1;
         assert_eq!(

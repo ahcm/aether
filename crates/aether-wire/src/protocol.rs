@@ -120,6 +120,7 @@ pub struct SurfaceInfo {
     pub height: u32,
     pub pos_x: i32,
     pub pos_y: i32,
+    pub focused: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1121,6 +1122,7 @@ impl CompositorMsg {
                     enc.put_u32(s.height);
                     enc.put_i32(s.pos_x);
                     enc.put_i32(s.pos_y);
+                    enc.put_bool(s.focused);
                 }
                 128u16
             }
@@ -1389,6 +1391,7 @@ impl CompositorMsg {
                     let height = dec.get_u32()?;
                     let pos_x = dec.get_i32()?;
                     let pos_y = dec.get_i32()?;
+                    let focused = dec.get_bool()?;
                     surfaces.push(SurfaceInfo {
                         surface_id,
                         stratum,
@@ -1397,6 +1400,7 @@ impl CompositorMsg {
                         height,
                         pos_x,
                         pos_y,
+                        focused,
                     });
                 }
                 Self::SurfaceList { surfaces }
