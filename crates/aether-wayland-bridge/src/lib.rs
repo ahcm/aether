@@ -184,9 +184,9 @@ enum WlObject {
     XdgSurface { wl_surface_id: u32 },
     XdgToplevel { xdg_surface_id: u32, wl_surface_id: u32 },
     XdgPopup { xdg_surface_id: u32, wl_surface_id: u32 },
-    Seat,
-    Pointer,
-    Keyboard,
+    Seat { version: u32 },
+    Pointer { version: u32 },
+    Keyboard { version: u32 },
     Output,
     DecorationManager,
     ToplevelDecoration,
@@ -256,6 +256,7 @@ struct WlSurfaceState {
     last_tile_size: Option<(u32, u32)>,
     close_sent: bool,
     pending_buffer: Option<u32>,
+    pending_buffer_changed: bool,
     pending_damage: Option<Rect>,
     pending_frame_cb: Option<u32>,
     inflight_releases: Vec<(u32, SyncFence)>,
@@ -275,13 +276,15 @@ struct WaylandClientSession {
     regions: HashMap<u32, RegionState>,
     surfaces: HashMap<u32, WlSurfaceState>,
     aether_to_wl_surface: HashMap<u64, u32>,
-    pointer_id: Option<u32>,
-    keyboard_id: Option<u32>,
-    seat_version: u32,
+    /// All active `wl_pointer` resources `(obj_id, seat_version)` bound by this client.
+    pointers: Vec<(u32, u32)>,
+    /// All active `wl_keyboard` resources `(obj_id, seat_version)` bound by this client.
+    keyboards: Vec<(u32, u32)>,
+    /// All active `wl_output` resources bound by this client.
+    outputs: Vec<u32>,
     pointer_entered_surface: Option<u32>,
     last_pointer_fixed: (i32, i32),
     keyboard_entered_surface: Option<u32>,
-    output_id: Option<u32>,
     data_device_id: Option<u32>,
     last_xkb_mods: u32,
     serial: u32,
@@ -424,28 +427,31 @@ impl WaylandClientSession {
             .map(|(&id, _)| id)
     }
 
-    fn send_pointer_frame(&self, pid: u32) {
+    fn send_pointer_frame(&self, pid: u32, ver: u32) {
         // wl_pointer::frame was added in wl_seat version 5; emitting it to v1..v4 clients
         // overflows their wl_pointer_listener vtable in libwayland-client.
-        if self.seat_version >= 5 {
+        if ver >= 5 {
             self.send_event(pid, 5, &[]);
         }
     }
 
     fn ensure_pointer_entered_fixed(&mut self, wl_sid: u32, fx: i32, fy: i32) {
-        let Some(pid) = self.pointer_id else {
+        if self.pointers.is_empty() {
             return;
-        };
+        }
         if self.pointer_entered_surface == Some(wl_sid) {
             return;
         }
+        let ptrs = self.pointers.clone();
         if let Some(old_sid) = self.pointer_entered_surface.take() {
             if self.surfaces.contains_key(&old_sid) {
                 let serial = self.next_serial();
                 let mut leave = Vec::new();
                 wl_put_u32(&mut leave, serial);
                 wl_put_u32(&mut leave, old_sid);
-                self.send_event(pid, 1, &leave); // wl_pointer::leave
+                for &(pid, _) in &ptrs {
+                    self.send_event(pid, 1, &leave); // wl_pointer::leave
+                }
             }
         }
         let serial = self.next_serial();
@@ -454,28 +460,15 @@ impl WaylandClientSession {
         wl_put_u32(&mut enter, wl_sid);
         wl_put_i32(&mut enter, fx);
         wl_put_i32(&mut enter, fy);
-        self.send_event(pid, 0, &enter); // wl_pointer::enter
-        self.send_pointer_frame(pid);
+        for &(pid, ver) in &ptrs {
+            self.send_event(pid, 0, &enter); // wl_pointer::enter
+            self.send_pointer_frame(pid, ver);
+        }
         self.pointer_entered_surface = Some(wl_sid);
         self.last_pointer_fixed = (fx, fy);
     }
 
-    fn ensure_keyboard_entered(&mut self, wl_sid: u32) {
-        let Some(kid) = self.keyboard_id else {
-            return;
-        };
-        if self.keyboard_entered_surface == Some(wl_sid) {
-            return;
-        }
-        if let Some(old_sid) = self.keyboard_entered_surface.take() {
-            if self.surfaces.contains_key(&old_sid) {
-                let serial = self.next_serial();
-                let mut leave = Vec::new();
-                wl_put_u32(&mut leave, serial);
-                wl_put_u32(&mut leave, old_sid);
-                self.send_event(kid, 2, &leave); // wl_keyboard::leave
-            }
-        }
+    fn send_keyboard_enter_to(&mut self, kid: u32, wl_sid: u32) {
         let serial = self.next_serial();
         let mut args = Vec::new();
         wl_put_u32(&mut args, serial);
@@ -490,6 +483,30 @@ impl WaylandClientSession {
         wl_put_u32(&mut mods, 0);
         wl_put_u32(&mut mods, 0);
         self.send_event(kid, 4, &mods); // wl_keyboard::modifiers
+    }
+
+    fn ensure_keyboard_entered(&mut self, wl_sid: u32) {
+        if self.keyboards.is_empty() {
+            return;
+        }
+        if self.keyboard_entered_surface == Some(wl_sid) {
+            return;
+        }
+        let kbds = self.keyboards.clone();
+        if let Some(old_sid) = self.keyboard_entered_surface.take() {
+            if self.surfaces.contains_key(&old_sid) {
+                let serial = self.next_serial();
+                let mut leave = Vec::new();
+                wl_put_u32(&mut leave, serial);
+                wl_put_u32(&mut leave, old_sid);
+                for &(kid, _) in &kbds {
+                    self.send_event(kid, 2, &leave); // wl_keyboard::leave
+                }
+            }
+        }
+        for &(kid, _) in &kbds {
+            self.send_keyboard_enter_to(kid, wl_sid);
+        }
         if let Some(s) = self.surfaces.get_mut(&wl_sid) {
             s.keyboard_entered = true;
         }
@@ -595,25 +612,28 @@ impl WaylandClientSession {
     }
 
     fn maybe_send_enter_events(&mut self, wl_sid: u32) {
-        if let Some(out_id) = self.output_id {
+        if !self.outputs.is_empty() {
             let need_out = self
                 .surfaces
                 .get(&wl_sid)
                 .is_some_and(|s| !s.entered_output && !s.is_cursor);
             if need_out {
-                let mut args = Vec::new();
-                wl_put_u32(&mut args, out_id);
-                self.send_event(wl_sid, 0, &args); // wl_surface::enter(output)
+                let outs = self.outputs.clone();
+                for out_id in outs {
+                    let mut args = Vec::new();
+                    wl_put_u32(&mut args, out_id);
+                    self.send_event(wl_sid, 0, &args); // wl_surface::enter(output)
+                }
                 if let Some(s) = self.surfaces.get_mut(&wl_sid) {
                     s.entered_output = true;
                 }
             }
         }
-        let is_toplevel = self
+        let is_mapped_toplevel = self
             .surfaces
             .get(&wl_sid)
-            .is_some_and(|s| s.xdg_toplevel_id.is_some());
-        if is_toplevel {
+            .is_some_and(|s| s.mapped && s.xdg_toplevel_id.is_some());
+        if is_mapped_toplevel {
             self.ensure_keyboard_entered(wl_sid);
         }
     }
@@ -694,11 +714,12 @@ impl WaylandClientSession {
                     if mapped && is_focused && self.keyboard_entered_surface != Some(wl_sid) {
                         self.ensure_keyboard_entered(wl_sid);
                     } else if !is_focused && self.keyboard_entered_surface == Some(wl_sid) {
-                        if let Some(kid) = self.keyboard_id {
-                            let serial = self.next_serial();
-                            let mut leave = Vec::new();
-                            wl_put_u32(&mut leave, serial);
-                            wl_put_u32(&mut leave, wl_sid);
+                        let kbds = self.keyboards.clone();
+                        let serial = self.next_serial();
+                        let mut leave = Vec::new();
+                        wl_put_u32(&mut leave, serial);
+                        wl_put_u32(&mut leave, wl_sid);
+                        for &(kid, _) in &kbds {
                             self.send_event(kid, 2, &leave); // wl_keyboard::leave
                         }
                         self.keyboard_entered_surface = None;
@@ -726,35 +747,43 @@ impl WaylandClientSession {
             };
             match deliv.event {
                 InputEvent::PointerMove { x, y } => {
-                    if let (Some(pid), Some((wl_sid, fx, fy))) = (
-                        self.pointer_id,
-                        self.resolve_pointer_target(deliv.target_surface_id, x, y),
-                    ) {
-                        self.ensure_pointer_entered_fixed(wl_sid, fx, fy);
-                        self.last_pointer_fixed = (fx, fy);
-                        let mut args = Vec::new();
-                        wl_put_u32(&mut args, now_ms);
-                        wl_put_i32(&mut args, fx);
-                        wl_put_i32(&mut args, fy);
-                        self.send_event(pid, 2, &args);
-                        self.send_pointer_frame(pid);
+                    if !self.pointers.is_empty() {
+                        if let Some((wl_sid, fx, fy)) =
+                            self.resolve_pointer_target(deliv.target_surface_id, x, y)
+                        {
+                            self.ensure_pointer_entered_fixed(wl_sid, fx, fy);
+                            self.last_pointer_fixed = (fx, fy);
+                            let mut args = Vec::new();
+                            wl_put_u32(&mut args, now_ms);
+                            wl_put_i32(&mut args, fx);
+                            wl_put_i32(&mut args, fy);
+                            let ptrs = self.pointers.clone();
+                            for &(pid, ver) in &ptrs {
+                                self.send_event(pid, 2, &args);
+                                self.send_pointer_frame(pid, ver);
+                            }
+                        }
                     }
                 }
                 InputEvent::PointerButton { button, pressed } => {
-                    if let (Some(pid), Some((wl_sid, _, _))) = (
-                        self.pointer_id,
-                        self.resolve_pointer_target(deliv.target_surface_id, 0, 0),
-                    ) {
-                        let (fx, fy) = self.last_pointer_fixed;
-                        self.ensure_pointer_entered_fixed(wl_sid, fx, fy);
-                        let serial = self.next_serial();
-                        let mut args = Vec::new();
-                        wl_put_u32(&mut args, serial);
-                        wl_put_u32(&mut args, now_ms);
-                        wl_put_u32(&mut args, button);
-                        wl_put_u32(&mut args, u32::from(pressed));
-                        self.send_event(pid, 3, &args);
-                        self.send_pointer_frame(pid);
+                    if !self.pointers.is_empty() {
+                        if let Some((wl_sid, _, _)) =
+                            self.resolve_pointer_target(deliv.target_surface_id, 0, 0)
+                        {
+                            let (fx, fy) = self.last_pointer_fixed;
+                            self.ensure_pointer_entered_fixed(wl_sid, fx, fy);
+                            let serial = self.next_serial();
+                            let mut args = Vec::new();
+                            wl_put_u32(&mut args, serial);
+                            wl_put_u32(&mut args, now_ms);
+                            wl_put_u32(&mut args, button);
+                            wl_put_u32(&mut args, u32::from(pressed));
+                            let ptrs = self.pointers.clone();
+                            for &(pid, ver) in &ptrs {
+                                self.send_event(pid, 3, &args);
+                                self.send_pointer_frame(pid, ver);
+                            }
+                        }
                     }
                 }
                 InputEvent::Key {
@@ -762,34 +791,40 @@ impl WaylandClientSession {
                     modifiers,
                     pressed,
                 } => {
-                    if let (Some(kid), Some(wl_sid)) = (
-                        self.keyboard_id,
-                        self.resolve_toplevel_wl_surface(deliv.target_surface_id),
-                    ) {
-                        self.ensure_keyboard_entered(wl_sid);
-                        // Translate Aether modifier bits -> XKB modifier mask (Shift=1, Ctrl=4, Mod1=8, Mod4=64).
-                        let xkb_mods = (if (modifiers & 1) != 0 { 1 } else { 0 })
-                            | (if (modifiers & 2) != 0 { 4 } else { 0 })
-                            | (if (modifiers & 4) != 0 { 8 } else { 0 })
-                            | (if (modifiers & 8) != 0 { 64 } else { 0 });
-                        if xkb_mods != self.last_xkb_mods {
-                            self.last_xkb_mods = xkb_mods;
-                            let mser = self.next_serial();
-                            let mut m = Vec::new();
-                            wl_put_u32(&mut m, mser);
-                            wl_put_u32(&mut m, xkb_mods);
-                            wl_put_u32(&mut m, 0);
-                            wl_put_u32(&mut m, 0);
-                            wl_put_u32(&mut m, 0);
-                            self.send_event(kid, 4, &m);
+                    if !self.keyboards.is_empty() {
+                        if let Some(wl_sid) =
+                            self.resolve_toplevel_wl_surface(deliv.target_surface_id)
+                        {
+                            self.ensure_keyboard_entered(wl_sid);
+                            // Translate Aether modifier bits -> XKB modifier mask (Shift=1, Ctrl=4, Mod1=8, Mod4=64).
+                            let xkb_mods = (if (modifiers & 1) != 0 { 1 } else { 0 })
+                                | (if (modifiers & 2) != 0 { 4 } else { 0 })
+                                | (if (modifiers & 4) != 0 { 8 } else { 0 })
+                                | (if (modifiers & 8) != 0 { 64 } else { 0 });
+                            let kbds = self.keyboards.clone();
+                            if xkb_mods != self.last_xkb_mods {
+                                self.last_xkb_mods = xkb_mods;
+                                let mser = self.next_serial();
+                                let mut m = Vec::new();
+                                wl_put_u32(&mut m, mser);
+                                wl_put_u32(&mut m, xkb_mods);
+                                wl_put_u32(&mut m, 0);
+                                wl_put_u32(&mut m, 0);
+                                wl_put_u32(&mut m, 0);
+                                for &(kid, _) in &kbds {
+                                    self.send_event(kid, 4, &m);
+                                }
+                            }
+                            let serial = self.next_serial();
+                            let mut args = Vec::new();
+                            wl_put_u32(&mut args, serial);
+                            wl_put_u32(&mut args, now_ms);
+                            wl_put_u32(&mut args, keycode);
+                            wl_put_u32(&mut args, u32::from(pressed));
+                            for &(kid, _) in &kbds {
+                                self.send_event(kid, 3, &args);
+                            }
                         }
-                        let serial = self.next_serial();
-                        let mut args = Vec::new();
-                        wl_put_u32(&mut args, serial);
-                        wl_put_u32(&mut args, now_ms);
-                        wl_put_u32(&mut args, keycode);
-                        wl_put_u32(&mut args, u32::from(pressed));
-                        self.send_event(kid, 3, &args);
                     }
                 }
             }
@@ -898,12 +933,12 @@ impl WaylandClientSession {
                         self.objects.insert(new_id, WlObject::XdgWmBase);
                     }
                     GLOBAL_WL_SEAT => {
-                        self.objects.insert(new_id, WlObject::Seat);
-                        self.seat_version = ver.clamp(1, 5);
+                        let sver = ver.clamp(1, 5);
+                        self.objects.insert(new_id, WlObject::Seat { version: sver });
                         let mut caps = Vec::new();
                         wl_put_u32(&mut caps, 1 | 2);
                         self.send_event(new_id, 0, &caps);
-                        if self.seat_version >= 2 {
+                        if sver >= 2 {
                             let mut sname = Vec::new();
                             wl_put_str(&mut sname, "aether-seat0");
                             self.send_event(new_id, 1, &sname);
@@ -911,7 +946,7 @@ impl WaylandClientSession {
                     }
                     GLOBAL_WL_OUTPUT => {
                         self.objects.insert(new_id, WlObject::Output);
-                        self.output_id = Some(new_id);
+                        self.outputs.push(new_id);
                         let out_ver = ver.clamp(1, 4);
                         let mut g = Vec::new();
                         wl_put_i32(&mut g, 0);
@@ -998,6 +1033,7 @@ impl WaylandClientSession {
                             last_tile_size: None,
                             close_sent: false,
                             pending_buffer: None,
+                            pending_buffer_changed: false,
                             pending_damage: None,
                             pending_frame_cb: None,
                             inflight_releases: Vec::new(),
@@ -1143,22 +1179,24 @@ impl WaylandClientSession {
             // wl_surface::destroy()
             (WlObject::Surface, 0) => {
                 if self.pointer_entered_surface == Some(obj_id) {
-                    if let Some(pid) = self.pointer_id {
-                        let serial = self.next_serial();
-                        let mut leave = Vec::new();
-                        wl_put_u32(&mut leave, serial);
-                        wl_put_u32(&mut leave, obj_id);
+                    let ptrs = self.pointers.clone();
+                    let serial = self.next_serial();
+                    let mut leave = Vec::new();
+                    wl_put_u32(&mut leave, serial);
+                    wl_put_u32(&mut leave, obj_id);
+                    for &(pid, ver) in &ptrs {
                         self.send_event(pid, 1, &leave);
-                        self.send_pointer_frame(pid);
+                        self.send_pointer_frame(pid, ver);
                     }
                     self.pointer_entered_surface = None;
                 }
                 if self.keyboard_entered_surface == Some(obj_id) {
-                    if let Some(kid) = self.keyboard_id {
-                        let serial = self.next_serial();
-                        let mut leave = Vec::new();
-                        wl_put_u32(&mut leave, serial);
-                        wl_put_u32(&mut leave, obj_id);
+                    let kbds = self.keyboards.clone();
+                    let serial = self.next_serial();
+                    let mut leave = Vec::new();
+                    wl_put_u32(&mut leave, serial);
+                    wl_put_u32(&mut leave, obj_id);
+                    for &(kid, _) in &kbds {
                         self.send_event(kid, 2, &leave);
                     }
                     self.keyboard_entered_surface = None;
@@ -1179,6 +1217,7 @@ impl WaylandClientSession {
                 if let Some(buf_id) = wl_get_u32(payload, &mut off) {
                     if let Some(surf) = self.surfaces.get_mut(&obj_id) {
                         surf.pending_buffer = if buf_id == 0 { None } else { Some(buf_id) };
+                        surf.pending_buffer_changed = true;
                     }
                 }
             }
@@ -1286,7 +1325,8 @@ impl WaylandClientSession {
                     if let Some(s) = self.surfaces.get_mut(&wl_surface_id) {
                         s.xdg_toplevel_id = Some(top_id);
                     }
-                    let _ = self.ensure_aether_surface(wl_surface_id);
+                    // Defer Aether surface creation until first buffer commit so hidden/probe
+                    // xdg_toplevels (such as GTK3/Firefox leader windows) are not tiled or focused.
                     self.send_toplevel_configure(wl_surface_id, None);
                 }
             }
@@ -1425,14 +1465,14 @@ impl WaylandClientSession {
                 let _ = self.finalize_dmabuf_params(obj_id, buf_id, width, height, fmt);
             }
             // wl_seat::get_pointer(id)
-            (WlObject::Seat, 0) => {
+            (WlObject::Seat { version }, 0) => {
                 if let Some(pid) = wl_get_u32(payload, &mut off) {
-                    self.objects.insert(pid, WlObject::Pointer);
-                    self.pointer_id = Some(pid);
+                    self.objects.insert(pid, WlObject::Pointer { version });
+                    self.pointers.push((pid, version));
                 }
             }
             // wl_pointer::set_cursor(serial, surface, hot_x, hot_y) -> mark cursor surface so it isn't tiled
-            (WlObject::Pointer, 0) => {
+            (WlObject::Pointer { .. }, 0) => {
                 let _serial = wl_get_u32(payload, &mut off);
                 if let Some(surf_id) = wl_get_u32(payload, &mut off) {
                     if surf_id != 0 {
@@ -1443,19 +1483,19 @@ impl WaylandClientSession {
                 }
             }
             // wl_pointer::release()
-            (WlObject::Pointer, 1) => {
-                if self.pointer_id == Some(obj_id) {
-                    self.pointer_id = None;
+            (WlObject::Pointer { .. }, 1) => {
+                self.pointers.retain(|&(id, _)| id != obj_id);
+                if self.pointers.is_empty() {
                     self.pointer_entered_surface = None;
                 }
                 self.objects.remove(&obj_id);
                 self.send_delete_id(obj_id);
             }
             // wl_seat::get_keyboard(id) -> send XKB v1 keymap memfd + repeat_info
-            (WlObject::Seat, 1) => {
+            (WlObject::Seat { version }, 1) => {
                 if let Some(kid) = wl_get_u32(payload, &mut off) {
-                    self.objects.insert(kid, WlObject::Keyboard);
-                    self.keyboard_id = Some(kid);
+                    self.objects.insert(kid, WlObject::Keyboard { version });
+                    self.keyboards.push((kid, version));
                     if let Ok(shm) = ShmMemfd::create(self.xkb_keymap.len()) {
                         if let Ok(mut map) = shm.map_mut() {
                             map.as_mut_slice().copy_from_slice(&self.xkb_keymap);
@@ -1465,36 +1505,43 @@ impl WaylandClientSession {
                         wl_put_u32(&mut args, self.xkb_keymap.len() as u32);
                         self.send_event_with_fd(kid, 0, &args, shm.as_fd());
                     }
-                    if self.seat_version >= 4 {
+                    if version >= 4 {
                         let mut rep = Vec::new();
                         wl_put_i32(&mut rep, 25);
                         wl_put_i32(&mut rep, 400);
                         self.send_event(kid, 5, &rep);
                     }
-                    if let Some(top_wl) = self.resolve_toplevel_wl_surface(0) {
+                    if let Some(entered_wl) = self.keyboard_entered_surface {
+                        if self.surfaces.contains_key(&entered_wl) {
+                            self.send_keyboard_enter_to(kid, entered_wl);
+                        }
+                    } else if let Some(top_wl) = self
+                        .surfaces
+                        .iter()
+                        .find(|(_, s)| s.mapped && s.xdg_toplevel_id.is_some() && !s.is_cursor)
+                        .map(|(&id, _)| id)
+                    {
                         self.ensure_keyboard_entered(top_wl);
                     }
                 }
             }
             // wl_keyboard::release()
-            (WlObject::Keyboard, 0) => {
-                if self.keyboard_id == Some(obj_id) {
-                    self.keyboard_id = None;
+            (WlObject::Keyboard { .. }, 0) => {
+                self.keyboards.retain(|&(id, _)| id != obj_id);
+                if self.keyboards.is_empty() {
                     self.keyboard_entered_surface = None;
                 }
                 self.objects.remove(&obj_id);
                 self.send_delete_id(obj_id);
             }
             // wl_seat::release()
-            (WlObject::Seat, 3) => {
+            (WlObject::Seat { .. }, 3) => {
                 self.objects.remove(&obj_id);
                 self.send_delete_id(obj_id);
             }
             // wl_output::release()
             (WlObject::Output, 0) => {
-                if self.output_id == Some(obj_id) {
-                    self.output_id = None;
-                }
+                self.outputs.retain(|&id| id != obj_id);
                 self.objects.remove(&obj_id);
                 self.send_delete_id(obj_id);
             }
@@ -1649,11 +1696,25 @@ impl WaylandClientSession {
             return;
         }
 
-        let Some(buf_id) = self
-            .surfaces
-            .get_mut(&wl_sid)
-            .and_then(|s| s.pending_buffer.take())
-        else {
+        let (buf_id_opt, buf_changed) = {
+            let s = self.surfaces.get_mut(&wl_sid).unwrap();
+            let changed = s.pending_buffer_changed;
+            s.pending_buffer_changed = false;
+            (s.pending_buffer.take(), changed)
+        };
+        let Some(buf_id) = buf_id_opt else {
+            // Explicit attach(NULL) + commit unmaps the surface and releases its Aether tile.
+            if buf_changed {
+                if let Some(s) = self.surfaces.get_mut(&wl_sid) {
+                    s.mapped = false;
+                    if let Some(h) = s.aether_handle.take() {
+                        let _ = self.aether_cc.destroy_surface(h);
+                    }
+                    if let Some(sid) = s.aether_surface_id.take() {
+                        self.aether_to_wl_surface.remove(&sid);
+                    }
+                }
+            }
             // Buffer-less commit: send xdg_surface configure while unmapped and fire any frame callback.
             let (need_cfg, frame_cb) = {
                 let s = self.surfaces.get_mut(&wl_sid).unwrap();
@@ -1796,9 +1857,18 @@ impl WaylandClientSession {
             fmt_meta,
         );
 
-        if let Some(s) = self.surfaces.get_mut(&wl_sid) {
+        let parent_wl = if let Some(s) = self.surfaces.get_mut(&wl_sid) {
             s.mapped = true;
             s.inflight_releases.push((buf_id, rel));
+            s.parent_wl_surface
+        } else {
+            None
+        };
+        if let Some(pid) = parent_wl {
+            if let Some(p) = self.surfaces.get_mut(&pid) {
+                p.mapped = true;
+            }
+            self.maybe_send_enter_events(pid);
         }
 
         self.maybe_send_enter_events(wl_sid);
@@ -1967,13 +2037,12 @@ impl WaylandBridgeServer {
             regions: HashMap::new(),
             surfaces: HashMap::new(),
             aether_to_wl_surface: HashMap::new(),
-            pointer_id: None,
-            keyboard_id: None,
-            seat_version: 5,
+            pointers: Vec::new(),
+            keyboards: Vec::new(),
+            outputs: Vec::new(),
             pointer_entered_surface: None,
             last_pointer_fixed: (0, 0),
             keyboard_entered_surface: None,
-            output_id: None,
             data_device_id: None,
             last_xkb_mods: 0,
             serial: 1,

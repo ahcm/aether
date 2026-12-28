@@ -1148,10 +1148,14 @@ fn wayland_bridge_forwards_empty_input_region_subsurface_and_scales_hidpi_pointe
         wl_put_u32(&mut args, id);
         wl.send_bytes(&wl_encode_msg(2, 0, &args), &[]).unwrap();
     }
-    // Bind wl_pointer(8).
+    // Bind wl_pointer(8) and a second temporary wl_pointer(15) + release(15) (Firefox/GTK3 pattern).
     let mut b = Vec::new();
     wl_put_u32(&mut b, 8);
     wl.send_bytes(&wl_encode_msg(7, 0, &b), &[]).unwrap();
+    let mut b = Vec::new();
+    wl_put_u32(&mut b, 15);
+    wl.send_bytes(&wl_encode_msg(7, 0, &b), &[]).unwrap();
+    wl.send_bytes(&wl_encode_msg(15, 1, &[]), &[]).unwrap(); // wl_pointer::release(15)
 
     // Parent toplevel wl_surface(9) with buffer_scale=2, xdg_surface(10), xdg_toplevel(11).
     let mut b = Vec::new();
