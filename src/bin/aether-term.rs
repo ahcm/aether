@@ -5,8 +5,10 @@
 //! Features:
 //! - Direct Aether OCap connection (zero Wayland overhead).
 //! - Real Linux PTY spawning `$SHELL` (`TERM=xterm-256color`, `COLORTERM=truecolor`).
-//! - Automatic 4K HiDPI scaling (`scale = 3` on >=2560px displays, `2` on 1080p) plus
-//!   runtime zoom (`Ctrl++`/`Ctrl+=`, `Ctrl+-`, `Ctrl+0`, numpad & German layout aware).
+//! - Dynamic FreeType2 TrueType/OpenType font rendering (`--font <name|path|bitmap>`,
+//!   `--font-size <px>`, `--list-fonts`, or `AETHER_TERM_FONT` / `AETHER_TERM_FONT_SIZE`),
+//!   runtime font cycling (`Ctrl+Shift+F` / `Ctrl+Shift+B`), and smooth HiDPI zoom
+//!   (`Ctrl++`/`Ctrl+=`, `Ctrl+-`, `Ctrl+0`, numpad & German layout aware).
 //! - Mouse drag selection + double-click word selection, `Ctrl+Shift+C`/`Ctrl+Shift+V` &
 //!   middle-click paste via Aether capability-gated clipboard, and mouse wheel scrollback.
 //! - Dynamic tile resize tracking via `CompositorClient::get_surface_layout` + `TIOCSWINSZ`.
@@ -20,8 +22,10 @@ use std::time::{Duration, Instant};
 
 use aether_client::{BrokerClient, ClientError, CommitParams, CompositorClient};
 use aether_input::{MOD_CTRL, MOD_SHIFT};
-use aether_term::font::{GLYPH_H, GLYPH_W};
-use aether_term::{KeyboardLayout, PtyShell, TerminalGrid, evdev_key_to_ansi_layout};
+use aether_term::{
+    FontRenderer, KeyboardLayout, PtyShell, TerminalGrid, discover_monospace_fonts,
+    evdev_key_to_ansi_layout,
+};
 use aether_wire::{
     BufferFormatMeta, CapabilityScope, ColorMeta, Epoll, ErrorCode, InputEvent, ProtectionFlags,
     Rect, ShmMemfd, Stratum, Transform2D, install_termination_handler,
@@ -31,8 +35,10 @@ const KEY_0: u32 = 11;
 const KEY_MINUS: u32 = 12;
 const KEY_EQUAL: u32 = 13;
 const KEY_RIGHTBRACE: u32 = 27; // '+' on German QWERTZ
+const KEY_F: u32 = 33;
 const KEY_C: u32 = 46;
 const KEY_V: u32 = 47;
+const KEY_B: u32 = 48;
 const KEY_SLASH: u32 = 53; // '-' on German QWERTZ
 const KEY_KPMINUS: u32 = 74;
 const KEY_KPPLUS: u32 = 78;
@@ -51,37 +57,86 @@ fn is_modifier_keycode(kc: u32) -> bool {
 fn pixel_to_cell(
     x: i32,
     y: i32,
-    scale: u32,
+    cell_w: u32,
+    cell_h: u32,
     pad: u32,
     cols: usize,
     rows: usize,
 ) -> (usize, usize) {
-    let cw = (GLYPH_W * scale).max(1) as i32;
-    let ch = (GLYPH_H * scale).max(1) as i32;
+    let cw = cell_w.max(1) as i32;
+    let ch = cell_h.max(1) as i32;
     let col = ((x - pad as i32).max(0) / cw) as usize;
     let row = ((y - pad as i32).max(0) / ch) as usize;
     (col.min(cols.saturating_sub(1)), row.min(rows.saturating_sub(1)))
 }
 
-fn default_scale(out_w: u32, out_h: u32) -> u32 {
+fn default_font_size(out_w: u32, out_h: u32) -> u32 {
     if out_w >= 2560 || out_h >= 1600 {
-        3
+        28
+    } else if out_w >= 1600 {
+        20
     } else if out_w >= 1280 {
-        2
+        16
     } else {
-        1
+        14
     }
 }
 
-fn grid_dims_for(width: u32, height: u32, scale: u32, pad: u32) -> (usize, usize) {
-    let cw = (GLYPH_W * scale).max(1);
-    let ch = (GLYPH_H * scale).max(1);
+fn grid_dims_for(width: u32, height: u32, cell_w: u32, cell_h: u32, pad: u32) -> (usize, usize) {
+    let cw = cell_w.max(1);
+    let ch = cell_h.max(1);
     let cols = (width.saturating_sub(pad * 2) / cw).max(10) as usize;
     let rows = (height.saturating_sub(pad * 2) / ch).max(4) as usize;
     (cols, rows)
 }
 
+struct TermArgs {
+    font_spec: String,
+    font_size: Option<u32>,
+    list_fonts: bool,
+}
+
+fn parse_term_args() -> TermArgs {
+    let mut font_spec = env::var("AETHER_TERM_FONT")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "monospace".to_owned());
+    let mut font_size = env::var("AETHER_TERM_FONT_SIZE")
+        .ok()
+        .and_then(|s| s.parse::<u32>().ok());
+    let mut list_fonts = false;
+    let mut args = env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--font" | "-f" => {
+                if let Some(v) = args.next() {
+                    font_spec = v;
+                }
+            }
+            "--font-size" | "-s" => {
+                if let Some(v) = args.next().and_then(|s| s.parse::<u32>().ok()) {
+                    font_size = Some(v);
+                }
+            }
+            "--list-fonts" => list_fonts = true,
+            _ => {}
+        }
+    }
+    TermArgs {
+        font_spec,
+        font_size,
+        list_fonts,
+    }
+}
+
 fn main() -> std::io::Result<()> {
+    let term_args = parse_term_args();
+    if term_args.list_fonts {
+        for family in discover_monospace_fonts() {
+            println!("{family}");
+        }
+        return Ok(());
+    }
     let terminate = install_termination_handler();
     let default_dir = env::var_os("XDG_RUNTIME_DIR")
         .filter(|v| !v.is_empty())
@@ -150,12 +205,28 @@ fn main() -> std::io::Result<()> {
 
     let kb_layout = KeyboardLayout::from_env();
     let is_de_layout = matches!(kb_layout, KeyboardLayout::DeNodeadkeys);
-    let base_scale = default_scale(out_w, out_h);
-    let mut font_scale = base_scale;
-    let pad = 6 * base_scale.min(2);
+    let base_font_size = term_args
+        .font_size
+        .unwrap_or_else(|| default_font_size(out_w, out_h));
+    let mut font = FontRenderer::open(&term_args.font_spec, base_font_size);
+    let available_fonts = discover_monospace_fonts();
+    let mut font_cycle_idx = available_fonts
+        .iter()
+        .position(|f| f.eq_ignore_ascii_case(font.name()))
+        .unwrap_or(0);
+    let pad = if out_w >= 2560 || out_h >= 1600 { 12 } else { 8 };
     let mut surf_w = out_w.saturating_sub(32).min(out_w).max(320);
     let mut surf_h_px = out_h.saturating_sub(80).min(out_h).max(200);
-    let (init_cols, init_rows) = grid_dims_for(surf_w, surf_h_px, font_scale, pad);
+    let (cw, ch) = font.cell_size();
+    let (init_cols, init_rows) = grid_dims_for(surf_w, surf_h_px, cw, ch, pad);
+    eprintln!(
+        "aether-term: font='{}' size={}px cell={}x{} ({})",
+        font.name(),
+        font.pixel_size(),
+        cw,
+        ch,
+        if font.is_freetype() { "freetype" } else { "bitmap" }
+    );
 
     let mut grid = TerminalGrid::new(init_cols, init_rows);
     let mut pty = PtyShell::spawn(init_cols as u16, init_rows as u16)?;
@@ -212,7 +283,8 @@ fn main() -> std::io::Result<()> {
                 InputEvent::PointerMove { x, y } => {
                     pointer_px = (x, y);
                     if selecting {
-                        let cell = pixel_to_cell(x, y, font_scale, pad, grid.cols, grid.rows);
+                        let (cw, ch) = font.cell_size();
+                        let cell = pixel_to_cell(x, y, cw, ch, pad, grid.cols, grid.rows);
                         if cell != sel_anchor {
                             sel_dragged = true;
                         }
@@ -222,10 +294,12 @@ fn main() -> std::io::Result<()> {
                 }
                 InputEvent::PointerButton { button, pressed } => match (button, pressed) {
                     (BTN_LEFT, true) => {
+                        let (cw, ch) = font.cell_size();
                         let cell = pixel_to_cell(
                             pointer_px.0,
                             pointer_px.1,
-                            font_scale,
+                            cw,
+                            ch,
                             pad,
                             grid.cols,
                             grid.rows,
@@ -355,6 +429,30 @@ fn main() -> std::io::Result<()> {
                                 }
                                 continue;
                             }
+                            KEY_F | KEY_B => {
+                                held_key = None;
+                                if !available_fonts.is_empty() {
+                                    font_cycle_idx = if keycode == KEY_F {
+                                        (font_cycle_idx + 1) % available_fonts.len()
+                                    } else {
+                                        (font_cycle_idx + available_fonts.len() - 1)
+                                            % available_fonts.len()
+                                    };
+                                    let spec = &available_fonts[font_cycle_idx];
+                                    font.switch_font(spec);
+                                    let (cw, ch) = font.cell_size();
+                                    eprintln!(
+                                        "aether-term: font='{}' size={}px cell={}x{}",
+                                        font.name(),
+                                        font.pixel_size(),
+                                        cw,
+                                        ch
+                                    );
+                                    scale_changed = true;
+                                    dirty = true;
+                                }
+                                continue;
+                            }
                             _ => {}
                         }
                     }
@@ -370,16 +468,19 @@ fn main() -> std::io::Result<()> {
                             || (is_de_layout && keycode == KEY_SLASH);
                         let is_zoom_reset = keycode == KEY_0 || keycode == KEY_KP0;
                         if is_zoom_in {
-                            font_scale = (font_scale + 1).min(6);
-                            scale_changed = true;
+                            if font.zoom_in() {
+                                scale_changed = true;
+                            }
                             continue;
                         } else if is_zoom_out {
-                            font_scale = font_scale.saturating_sub(1).max(1);
-                            scale_changed = true;
+                            if font.zoom_out() {
+                                scale_changed = true;
+                            }
                             continue;
                         } else if is_zoom_reset {
-                            font_scale = base_scale;
-                            scale_changed = true;
+                            if font.set_pixel_size(base_font_size) {
+                                scale_changed = true;
+                            }
                             continue;
                         }
                     }
@@ -431,12 +532,14 @@ fn main() -> std::io::Result<()> {
                             || keycode == KEY_KPMINUS
                             || (is_de_layout && keycode == KEY_SLASH);
                         if is_zoom_in {
-                            font_scale = (font_scale + 1).min(6);
-                            scale_changed = true;
+                            if font.zoom_in() {
+                                scale_changed = true;
+                            }
                             continue;
                         } else if is_zoom_out {
-                            font_scale = font_scale.saturating_sub(1).max(1);
-                            scale_changed = true;
+                            if font.zoom_out() {
+                                scale_changed = true;
+                            }
                             continue;
                         }
                     }
@@ -500,7 +603,8 @@ fn main() -> std::io::Result<()> {
                         }
                     }
                     if resized {
-                        let (cols, rows) = grid_dims_for(surf_w, surf_h_px, font_scale, pad);
+                        let (cw, ch) = font.cell_size();
+                        let (cols, rows) = grid_dims_for(surf_w, surf_h_px, cw, ch, pad);
                         grid.resize(cols, rows);
                         pty.resize(cols as u16, rows as u16);
                         dirty = true;
@@ -522,11 +626,11 @@ fn main() -> std::io::Result<()> {
         if dirty {
             let dmg_opt = {
                 let mut map = shm.map_mut()?;
-                grid.render_argb8888_incremental(
+                grid.render_argb8888_incremental_with_font(
                     map.as_mut_slice(),
                     surf_w,
                     surf_h_px,
-                    font_scale,
+                    &mut font,
                     pad,
                     focused,
                 )

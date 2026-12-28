@@ -49,6 +49,7 @@ struct DaemonArgs {
     kms_device: Option<PathBuf>,
     evdev_paths: Vec<PathBuf>,
     evdev_auto: bool,
+    natural_scroll: bool,
     use_gpu: bool,
     no_direct_scanout: bool,
     refresh_hz: Option<u32>,
@@ -65,6 +66,9 @@ fn parse_args() -> DaemonArgs {
         kms_device: None,
         evdev_paths: Vec::new(),
         evdev_auto: false,
+        natural_scroll: env::var("AETHER_NATURAL_SCROLL")
+            .ok()
+            .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")),
         use_gpu: false,
         no_direct_scanout: false,
         refresh_hz: None,
@@ -98,6 +102,7 @@ fn parse_args() -> DaemonArgs {
                 }
             }
             "--evdev-auto" => cfg.evdev_auto = true,
+            "--natural-scroll" => cfg.natural_scroll = true,
             "--gpu" => cfg.use_gpu = true,
             "--no-direct-scanout" => cfg.no_direct_scanout = true,
             "--refresh" => {
@@ -173,6 +178,7 @@ fn main() -> std::io::Result<()> {
     };
 
     let mut evdev = EvdevHub::new(args.width, args.height);
+    evdev.set_natural_scroll(args.natural_scroll);
     if args.evdev_auto {
         let (opened, denied) = evdev.add_all_readable();
         let grabbed = if kms_sink.is_some() {

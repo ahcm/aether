@@ -64,6 +64,9 @@ fn main() -> std::io::Result<()> {
         .unwrap_or_else(|| PathBuf::from("/tmp/aether-session"));
     let mut kms_dev: Option<String> = None;
     let mut evdev_auto = false;
+    let mut natural_scroll = env::var("AETHER_NATURAL_SCROLL")
+        .ok()
+        .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"));
     let mut use_gpu = false;
     let mut no_direct_scanout = false;
     let mut no_xwayland = false;
@@ -77,6 +80,8 @@ fn main() -> std::io::Result<()> {
     let mut wl_scale: Option<String> = None;
     let mut refresh_hz: Option<String> = None;
     let mut vrr_mode: Option<String> = None;
+    let mut term_font: Option<String> = env::var("AETHER_TERM_FONT").ok().filter(|v| !v.is_empty());
+    let mut term_font_size: Option<String> = env::var("AETHER_TERM_FONT_SIZE").ok().filter(|v| !v.is_empty());
 
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -88,6 +93,7 @@ fn main() -> std::io::Result<()> {
             }
             "--kms" => kms_dev = args.next(),
             "--evdev-auto" => evdev_auto = true,
+            "--natural-scroll" => natural_scroll = true,
             "--gpu" => use_gpu = true,
             "--no-direct-scanout" => no_direct_scanout = true,
             "--no-xwayland" => no_xwayland = true,
@@ -135,6 +141,12 @@ fn main() -> std::io::Result<()> {
             "--vrr" => {
                 vrr_mode = args.next();
             }
+            "--term-font" => {
+                term_font = args.next();
+            }
+            "--term-font-size" => {
+                term_font_size = args.next();
+            }
             _ => {}
         }
     }
@@ -171,6 +183,9 @@ fn main() -> std::io::Result<()> {
     }
     if evdev_auto {
         comp_cmd.arg("--evdev-auto");
+    }
+    if natural_scroll {
+        comp_cmd.arg("--natural-scroll");
     }
     if use_gpu {
         comp_cmd.arg("--gpu");
@@ -255,6 +270,12 @@ fn main() -> std::io::Result<()> {
     if let Some(ref disp) = x11_display {
         shell_cmd.env("DISPLAY", disp);
     }
+    if let Some(ref f) = term_font {
+        shell_cmd.env("AETHER_TERM_FONT", f);
+    }
+    if let Some(ref sz) = term_font_size {
+        shell_cmd.env("AETHER_TERM_FONT_SIZE", sz);
+    }
     children.push(shell_cmd.spawn()?);
 
     // 4. Isolated Rootless Wayland Compatibility Bridge (+ built-in rootless Xwayland XWM).
@@ -295,6 +316,16 @@ fn main() -> std::io::Result<()> {
         kb_layout,
         if kb_variant.is_empty() { "default" } else { &kb_variant }
     );
+    if natural_scroll {
+        println!("  Scroll: natural (reversed)");
+    }
+    if term_font.is_some() || term_font_size.is_some() {
+        println!(
+            "  Terminal font: {} size={}",
+            term_font.as_deref().unwrap_or("monospace"),
+            term_font_size.as_deref().unwrap_or("auto")
+        );
+    }
     println!("  Hotkeys: Alt/Super + Enter (aether-term) | Tab/J/K (focus) | H/L (resize) | M (swap/next) | F (monocle) | Shift+F (fullscreen) | Q (close) | PrtSc/Alt+P (screenshot)");
     println!("  Session: Ctrl+Alt+Backspace to exit | Ctrl+Alt+F1..F12 to switch VT");
 
@@ -320,6 +351,12 @@ fn main() -> std::io::Result<()> {
                 .env("XKB_DEFAULT_OPTIONS", &kb_options);
             if let Some(ref disp) = x11_display {
                 exec_cmd.env("DISPLAY", disp);
+            }
+            if let Some(ref f) = term_font {
+                exec_cmd.env("AETHER_TERM_FONT", f);
+            }
+            if let Some(ref sz) = term_font_size {
+                exec_cmd.env("AETHER_TERM_FONT_SIZE", sz);
             }
             match exec_cmd.spawn()
             {

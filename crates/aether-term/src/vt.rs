@@ -7,7 +7,7 @@ use std::collections::VecDeque;
 
 use aether_input::{MOD_ALT, MOD_ALTGR, MOD_CTRL, MOD_SHIFT};
 
-use crate::font::{GLYPH_H, GLYPH_W, glyph_8x12};
+use crate::font::FontRenderer;
 
 pub const DEFAULT_BG: u32 = 0xFF0F_172A;
 pub const DEFAULT_FG: u32 = 0xFFE2_E8F0;
@@ -108,7 +108,7 @@ pub struct TerminalGrid {
     utf8_len: usize,
     utf8_need: usize,
     replies: Vec<u8>,
-    last_render_geom: Option<(u32, u32, u32, u32)>,
+    last_render_geom: Option<(u32, u32, u32, u32, u32, u64)>,
     last_render_cells: Vec<(Cell, bool, bool, bool)>,
 }
 
@@ -790,7 +790,7 @@ impl TerminalGrid {
         }
     }
 
-    /// Renders the terminal grid into an ARGB8888/XRGB8888 byte buffer (`width * height * 4`).
+    /// Renders the terminal grid into an ARGB8888/XRGB8888 byte buffer using the built-in 8x12 font.
     pub fn render_argb8888(
         &self,
         out: &mut [u8],
@@ -800,11 +800,26 @@ impl TerminalGrid {
         pad: u32,
         focused: bool,
     ) {
+        let mut font = FontRenderer::bitmap(scale.max(1));
+        self.render_argb8888_with_font(out, width, height, &mut font, pad, focused);
+    }
+
+    /// Renders the terminal grid into an ARGB8888/XRGB8888 byte buffer (`width * height * 4`)
+    /// using the supplied `FontRenderer` (FreeType TrueType/OpenType or built-in bitmap).
+    pub fn render_argb8888_with_font(
+        &self,
+        out: &mut [u8],
+        width: u32,
+        height: u32,
+        font: &mut FontRenderer,
+        pad: u32,
+        focused: bool,
+    ) {
         let w = width as usize;
         let h = height as usize;
-        let s = scale.max(1) as usize;
-        let cell_w = (GLYPH_W as usize) * s;
-        let cell_h = (GLYPH_H as usize) * s;
+        let (cw_u, ch_u) = font.cell_size();
+        let cell_w = cw_u.max(1) as usize;
+        let cell_h = ch_u.max(1) as usize;
         let pad_px = pad as usize;
 
         let bg_bytes = DEFAULT_BG.to_le_bytes();
@@ -828,16 +843,15 @@ impl TerminalGrid {
                     && row == self.cur_row
                     && col == self.cur_col;
                 let selected = self.is_selected(col, row);
-                Self::draw_cell(
-                    out, w, h, s, x0, y0, cell_w, cell_h, cell, is_cursor, focused, selected,
+                Self::draw_cell_with_font(
+                    out, w, h, font, x0, y0, cell_w, cell_h, cell, is_cursor, focused, selected,
                     false,
                 );
             }
         }
     }
 
-    /// Incrementally renders only changed cells since the previous frame and returns the exact
-    /// bounding damage rectangle `(x, y, width, height)`, or `None` if nothing changed.
+    /// Incrementally renders only changed cells using the built-in 8x12 bitmap font.
     pub fn render_argb8888_incremental(
         &mut self,
         out: &mut [u8],
@@ -847,16 +861,31 @@ impl TerminalGrid {
         pad: u32,
         focused: bool,
     ) -> Option<(i32, i32, u32, u32)> {
-        let geom = (width, height, scale, pad);
+        let mut font = FontRenderer::bitmap(scale.max(1));
+        self.render_argb8888_incremental_with_font(out, width, height, &mut font, pad, focused)
+    }
+
+    /// Incrementally renders only changed cells since the previous frame using `font` and returns
+    /// the exact bounding damage rectangle `(x, y, width, height)`, or `None` if nothing changed.
+    pub fn render_argb8888_incremental_with_font(
+        &mut self,
+        out: &mut [u8],
+        width: u32,
+        height: u32,
+        font: &mut FontRenderer,
+        pad: u32,
+        focused: bool,
+    ) -> Option<(i32, i32, u32, u32)> {
+        let (cw_u, ch_u) = font.cell_size();
+        let geom = (width, height, cw_u, ch_u, pad, font.generation());
         let total = self.rows * self.cols;
         let full_redraw = self.last_render_geom != Some(geom)
             || self.last_render_cells.len() != total;
 
         let w = width as usize;
         let h = height as usize;
-        let s = scale.max(1) as usize;
-        let cell_w = (GLYPH_W as usize) * s;
-        let cell_h = (GLYPH_H as usize) * s;
+        let cell_w = cw_u.max(1) as usize;
+        let cell_h = ch_u.max(1) as usize;
         let pad_px = pad as usize;
 
         if full_redraw {
@@ -880,8 +909,8 @@ impl TerminalGrid {
                         .push((cell, is_cursor, focused, selected));
                     let x0 = pad_px + col * cell_w;
                     if y0 < h && x0 < w {
-                        Self::draw_cell(
-                            out, w, h, s, x0, y0, cell_w, cell_h, cell, is_cursor, focused,
+                        Self::draw_cell_with_font(
+                            out, w, h, font, x0, y0, cell_w, cell_h, cell, is_cursor, focused,
                             selected, false,
                         );
                     }
@@ -918,8 +947,9 @@ impl TerminalGrid {
                     continue;
                 }
                 self.last_render_cells[idx] = snap;
-                Self::draw_cell(
-                    out, w, h, s, x0, y0, cell_w, cell_h, cell, is_cursor, focused, selected, true,
+                Self::draw_cell_with_font(
+                    out, w, h, font, x0, y0, cell_w, cell_h, cell, is_cursor, focused, selected,
+                    true,
                 );
                 let x_end = (x0 + cell_w).min(w);
                 min_x = min_x.min(x0);
@@ -942,11 +972,11 @@ impl TerminalGrid {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn draw_cell(
+    fn draw_cell_with_font(
         out: &mut [u8],
         w: usize,
         h: usize,
-        s: usize,
+        font: &mut FontRenderer,
         x0: usize,
         y0: usize,
         cell_w: usize,
@@ -969,7 +999,6 @@ impl TerminalGrid {
             fg = DEFAULT_BG;
         }
 
-        let fg_px = fg.to_le_bytes();
         let bg_px = bg.to_le_bytes();
 
         if clear_default_bg || bg != DEFAULT_BG {
@@ -984,46 +1013,22 @@ impl TerminalGrid {
         }
 
         if cell.ch != ' ' {
-            let glyph = glyph_8x12(cell.ch);
-            for (gy, &bits) in glyph.iter().enumerate() {
-                if bits == 0 {
-                    continue;
-                }
-                for sy in 0..s {
-                    let py = y0 + gy * s + sy;
-                    if py >= h {
-                        break;
-                    }
-                    let row_off = py * w * 4;
-                    for gx in 0..8usize {
-                        let set = (bits & (1 << (7 - gx))) != 0
-                            || (cell.bold && gx > 0 && (bits & (1 << (8 - gx))) != 0);
-                        if set {
-                            for sx in 0..s {
-                                let px = x0 + gx * s + sx;
-                                if px < w {
-                                    out[row_off + px * 4..row_off + px * 4 + 4]
-                                        .copy_from_slice(&fg_px);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            font.draw_glyph(out, w, h, x0, y0, cell.ch, cell.bold, fg, bg);
         }
 
         // Unfocused hollow cursor box.
         if is_cursor && !focused {
             let cur_px = CURSOR_COLOR.to_le_bytes();
+            let edge_px = (cell_w / 8).clamp(1, 3);
             let y_end = (y0 + cell_h).min(h);
             let x_end = (x0 + cell_w).min(w);
             for py in y0..y_end {
                 let row_off = py * w * 4;
                 for px in x0..x_end {
-                    let edge = py < y0 + s
-                        || py + s >= y_end
-                        || px < x0 + s
-                        || px + s >= x_end;
+                    let edge = py < y0 + edge_px
+                        || py + edge_px >= y_end
+                        || px < x0 + edge_px
+                        || px + edge_px >= x_end;
                     if edge {
                         out[row_off + px * 4..row_off + px * 4 + 4].copy_from_slice(&cur_px);
                     }

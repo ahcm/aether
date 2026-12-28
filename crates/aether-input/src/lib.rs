@@ -118,6 +118,7 @@ pub struct EvdevTranslator {
     /// Tracks left/right modifier keys individually so releasing one side does not clear the other.
     mod_keys: u8,
     modifiers: u16,
+    natural_scroll: bool,
 }
 
 impl EvdevTranslator {
@@ -140,7 +141,16 @@ impl EvdevTranslator {
             mt_last_y: None,
             mod_keys: 0,
             modifiers: 0,
+            natural_scroll: false,
         }
+    }
+
+    pub fn set_natural_scroll(&mut self, enabled: bool) {
+        self.natural_scroll = enabled;
+    }
+
+    pub fn natural_scroll(&self) -> bool {
+        self.natural_scroll
     }
 
     pub fn reset_modifiers(&mut self) {
@@ -243,8 +253,14 @@ impl EvdevTranslator {
                     }));
                 }
                 if self.pending_wheel_v != 0 || self.pending_wheel_h != 0 {
-                    let vertical = self.pending_wheel_v;
-                    let horizontal = self.pending_wheel_h;
+                    let (vertical, horizontal) = if self.natural_scroll {
+                        (
+                            self.pending_wheel_v.saturating_neg(),
+                            self.pending_wheel_h.saturating_neg(),
+                        )
+                    } else {
+                        (self.pending_wheel_v, self.pending_wheel_h)
+                    };
                     self.pending_wheel_v = 0;
                     self.pending_wheel_h = 0;
                     self.pending_hi_res_v = false;
@@ -423,6 +439,10 @@ impl EvdevHub {
 
     pub fn reset_modifiers(&mut self) {
         self.translator.reset_modifiers();
+    }
+
+    pub fn set_natural_scroll(&mut self, enabled: bool) {
+        self.translator.set_natural_scroll(enabled);
     }
 
     /// Acquires or releases exclusive `EVIOCGRAB` on all opened `/dev/input/event*` devices.
@@ -837,6 +857,33 @@ mod tests {
             InputAction::Compositor(InputEvent::PointerButton {
                 button: u32::from(BTN_SIDE),
                 pressed: true,
+            })
+        );
+
+        // Natural (reversed) scrolling negates both vertical and horizontal axis deltas.
+        tr.set_natural_scroll(true);
+        out.clear();
+        for (ty, code, val) in [
+            (EV_REL, REL_WHEEL_HI_RES, -120),
+            (EV_REL, REL_HWHEEL_HI_RES, 60),
+            (EV_SYN, 0, 0),
+        ] {
+            tr.feed_event(
+                RawEvdevEvent {
+                    tv_sec: 1,
+                    tv_usec: 1,
+                    ev_type: ty,
+                    code,
+                    value: val,
+                },
+                &mut out,
+            );
+        }
+        assert_eq!(
+            out[0],
+            InputAction::Compositor(InputEvent::PointerAxis {
+                vertical: -120,
+                horizontal: -60,
             })
         );
     }
