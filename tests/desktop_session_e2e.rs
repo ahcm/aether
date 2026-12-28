@@ -20,9 +20,9 @@ use aether_shell::{STATUS_BAR_ACCENT, STATUS_BAR_BG};
 use aether_wayland_bridge::{
     GLOBAL_WL_COMPOSITOR, GLOBAL_WL_DATA_DEVICE_MANAGER, GLOBAL_WL_OUTPUT, GLOBAL_WL_SEAT,
     GLOBAL_WL_SHM, GLOBAL_WL_SUBCOMPOSITOR, GLOBAL_WP_VIEWPORTER, GLOBAL_XDG_WM_BASE,
-    GLOBAL_ZWP_LINUX_DMABUF, GLOBAL_ZXDG_DECORATION_MANAGER, GLOBAL_ZXDG_OUTPUT_MANAGER,
-    WL_DISPLAY_ID, WL_SHM_FORMAT_ARGB8888, ZXDG_DECORATION_MODE_SERVER_SIDE, wl_encode_msg,
-    wl_put_i32, wl_put_str, wl_put_u32,
+    GLOBAL_XWAYLAND_SHELL, GLOBAL_ZWP_LINUX_DMABUF, GLOBAL_ZXDG_DECORATION_MANAGER,
+    GLOBAL_ZXDG_OUTPUT_MANAGER, WL_DISPLAY_ID, WL_SHM_FORMAT_ARGB8888, WaylandBridgeServer,
+    ZXDG_DECORATION_MODE_SERVER_SIDE, wl_encode_msg, wl_put_i32, wl_put_str, wl_put_u32,
 };
 use aether_wire::{
     CapabilityScope, ColorMeta, ProtectionFlags, Rect, ShmMemfd, Stratum, SyncFence, Transform2D,
@@ -2138,6 +2138,273 @@ fn wayland_bridge_wl_scale_1_reports_native_4k_logical_size() {
         send_sigterm(child.id()).unwrap();
     }
     assert!(bridge.wait().unwrap().success());
+    assert!(broker.wait().unwrap().success());
+    assert!(comp.wait().unwrap().success());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rootless_xwayland_shell_pairs_managed_and_override_redirect_windows_with_xwm() {
+    let pid = std::process::id();
+    let dir = std::env::temp_dir().join(format!("aether-rootless-xwm-e2e-{pid}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let comp_sock = dir.join("compositor.sock");
+    let ctrl_sock = dir.join("control.sock");
+    let broker_sock = dir.join("broker.sock");
+    let trusted_sock = dir.join("trusted.sock");
+    let wl_sock = dir.join("wayland-0");
+
+    let mut comp = Command::new(env!("CARGO_BIN_EXE_aether-compositord"))
+        .args([
+            "--compositor-socket",
+            comp_sock.to_str().unwrap(),
+            "--control-socket",
+            ctrl_sock.to_str().unwrap(),
+            "--width",
+            "800",
+            "--height",
+            "600",
+            "--tick-ms",
+            "5",
+        ])
+        .spawn()
+        .expect("spawn compositord");
+    wait_for_socket(&ctrl_sock, Duration::from_secs(2));
+    wait_for_socket(&comp_sock, Duration::from_secs(2));
+
+    let mut broker = Command::new(env!("CARGO_BIN_EXE_aether-brokerd"))
+        .args([
+            "--broker-socket",
+            broker_sock.to_str().unwrap(),
+            "--control-socket",
+            ctrl_sock.to_str().unwrap(),
+            "--trusted-socket",
+            trusted_sock.to_str().unwrap(),
+        ])
+        .spawn()
+        .expect("spawn brokerd");
+    wait_for_socket(&broker_sock, Duration::from_secs(2));
+    wait_for_socket(&trusted_sock, Duration::from_secs(2));
+
+    let mut bridge = WaylandBridgeServer::bind(&wl_sock, &broker_sock, &comp_sock).unwrap();
+    let (wm_sock, mock_x11_srv) = UnixStreamFd::pair().unwrap();
+    mock_x11_srv.set_nonblocking(true).unwrap();
+    bridge.attach_xwm_stream(wm_sock).unwrap();
+
+    let mut bc = BrokerClient::connect(&broker_sock).unwrap();
+    let mut cc = CompositorClient::connect(&comp_sock).unwrap();
+    let (_, tok) = bc.authenticate().unwrap();
+    let (_, _, lay_tok) = bc
+        .request_capability(CapabilityScope::LayoutControl, 0)
+        .unwrap();
+    let (_, _, cap_tok) = bc
+        .request_capability(CapabilityScope::CaptureOutput, 600)
+        .unwrap();
+    thread::sleep(Duration::from_millis(20));
+    cc.hello(tok).unwrap();
+    let lay_h = cc.activate_capability(lay_tok).unwrap();
+    let cap_h = cc.activate_capability(cap_tok).unwrap();
+
+    // Complete X11 setup + Composite + 15 InternAtom replies on mock Xwayland server.
+    let mut tmp = [0u8; 4096];
+    let mut fds = Vec::new();
+    let mut x11_rx = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while x11_rx.len() < 12 && Instant::now() < deadline {
+        bridge.poll_once().unwrap();
+        if let Ok(n) = mock_x11_srv.recv_bytes(&mut tmp, &mut fds) {
+            x11_rx.extend_from_slice(&tmp[..n]);
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(&x11_rx[..4], &[b'l', 0, 11, 0]);
+    x11_rx.clear();
+
+    let mut setup_rep = vec![0u8; 80];
+    setup_rep[0] = 1;
+    setup_rep[6..8].copy_from_slice(&18u16.to_le_bytes());
+    setup_rep[12..16].copy_from_slice(&0x0020_0000u32.to_le_bytes());
+    setup_rep[28] = 1;
+    setup_rep[40..44].copy_from_slice(&0x0000_0100u32.to_le_bytes());
+    mock_x11_srv.send_bytes(&setup_rep, &[]).unwrap();
+    bridge.poll_once().unwrap();
+
+    let mut comp_rep = [0u8; 32];
+    comp_rep[0] = 1;
+    comp_rep[8] = 1;
+    comp_rep[9] = 142;
+    mock_x11_srv.send_bytes(&comp_rep, &[]).unwrap();
+    for idx in 0..15u32 {
+        let mut rep = [0u8; 32];
+        rep[0] = 1;
+        rep[8..12].copy_from_slice(&(100 + idx).to_le_bytes());
+        mock_x11_srv.send_bytes(&rep, &[]).unwrap();
+    }
+    bridge.poll_once().unwrap();
+
+    // Connect mock rootless Xwayland Wayland client and bind xwayland_shell_v1.
+    let wl = UnixStreamFd::connect(&wl_sock).unwrap();
+    let mut b = Vec::new();
+    wl_put_u32(&mut b, 2);
+    wl.send_bytes(&wl_encode_msg(WL_DISPLAY_ID, 1, &b), &[])
+        .unwrap();
+    for (name, iface, ver, id) in [
+        (GLOBAL_WL_COMPOSITOR, "wl_compositor", 4u32, 3u32),
+        (GLOBAL_WL_SHM, "wl_shm", 1, 4),
+        (GLOBAL_XWAYLAND_SHELL, "xwayland_shell_v1", 1, 5),
+    ] {
+        let mut args = Vec::new();
+        wl_put_u32(&mut args, name);
+        wl_put_str(&mut args, iface);
+        wl_put_u32(&mut args, ver);
+        wl_put_u32(&mut args, id);
+        wl.send_bytes(&wl_encode_msg(2, 0, &args), &[]).unwrap();
+    }
+
+    // Create managed surface(6) with serial=0x100000001 and override-redirect popup(7) with serial=0x100000002.
+    for (sid, xws_id, ser_lo, ser_hi, pool_id, buf_id, color) in [
+        (6u32, 8u32, 1u32, 1u32, 10u32, 11u32, 0xFF00_CCAAu32),
+        (7u32, 9u32, 2u32, 1u32, 12u32, 13u32, 0xFFFF_EE00u32),
+    ] {
+        let mut b = Vec::new();
+        wl_put_u32(&mut b, sid);
+        wl.send_bytes(&wl_encode_msg(3, 0, &b), &[]).unwrap();
+
+        let mut b = Vec::new();
+        wl_put_u32(&mut b, xws_id);
+        wl_put_u32(&mut b, sid);
+        wl.send_bytes(&wl_encode_msg(5, 1, &b), &[]).unwrap();
+
+        let mut b = Vec::new();
+        wl_put_u32(&mut b, ser_lo);
+        wl_put_u32(&mut b, ser_hi);
+        wl.send_bytes(&wl_encode_msg(xws_id, 0, &b), &[]).unwrap();
+
+        let shm = solid_shm_buffer(64, 64, color).unwrap();
+        let mut b = Vec::new();
+        wl_put_u32(&mut b, pool_id);
+        wl_put_i32(&mut b, (64 * 64 * 4) as i32);
+        wl.send_bytes(&wl_encode_msg(4, 0, &b), &[shm.as_fd()])
+            .unwrap();
+
+        let mut b = Vec::new();
+        wl_put_u32(&mut b, buf_id);
+        wl_put_i32(&mut b, 0);
+        wl_put_i32(&mut b, 64);
+        wl_put_i32(&mut b, 64);
+        wl_put_i32(&mut b, 64 * 4);
+        wl_put_u32(&mut b, WL_SHM_FORMAT_ARGB8888);
+        wl.send_bytes(&wl_encode_msg(pool_id, 0, &b), &[]).unwrap();
+
+        let mut b = Vec::new();
+        wl_put_u32(&mut b, buf_id);
+        wl_put_i32(&mut b, 0);
+        wl_put_i32(&mut b, 0);
+        wl.send_bytes(&wl_encode_msg(sid, 1, &b), &[]).unwrap();
+        wl.send_bytes(&wl_encode_msg(sid, 6, &[]), &[]).unwrap();
+    }
+
+    // Send X11 CreateNotify + WL_SURFACE_SERIAL (atom 104) for managed 0x5001 and popup 0x5002 at (120, 80).
+    for (win, x, y, or_flag, ser_lo, ser_hi) in [
+        (0x5001u32, 0i16, 0i16, 0u8, 1u32, 1u32),
+        (0x5002u32, 120i16, 80i16, 1u8, 2u32, 1u32),
+    ] {
+        let mut cr = [0u8; 32];
+        cr[0] = 16; // CreateNotify
+        cr[8..12].copy_from_slice(&win.to_le_bytes());
+        cr[12..14].copy_from_slice(&x.to_le_bytes());
+        cr[14..16].copy_from_slice(&y.to_le_bytes());
+        cr[16..18].copy_from_slice(&64u16.to_le_bytes());
+        cr[18..20].copy_from_slice(&64u16.to_le_bytes());
+        cr[22] = or_flag;
+        mock_x11_srv.send_bytes(&cr, &[]).unwrap();
+
+        let mut cm = [0u8; 32];
+        cm[0] = 33; // ClientMessage
+        cm[1] = 32;
+        cm[4..8].copy_from_slice(&win.to_le_bytes());
+        cm[8..12].copy_from_slice(&104u32.to_le_bytes()); // WL_SURFACE_SERIAL
+        cm[12..16].copy_from_slice(&ser_lo.to_le_bytes());
+        cm[16..20].copy_from_slice(&ser_hi.to_le_bytes());
+        mock_x11_srv.send_bytes(&cm, &[]).unwrap();
+    }
+
+    // Pump bridge until both surfaces are created on compositor (Normal + Floating).
+    let mut managed_sid = None;
+    let mut floating_sid = None;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline && (managed_sid.is_none() || floating_sid.is_none()) {
+        bridge.poll_once().unwrap();
+        if let Ok(surfs) = cc.list_surfaces(lay_h) {
+            for s in surfs {
+                if s.stratum == Stratum::Normal {
+                    managed_sid = Some(s.surface_id);
+                } else if s.stratum == Stratum::Floating {
+                    floating_sid = Some(s.surface_id);
+                }
+            }
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    let managed_sid = managed_sid.expect("managed X11 window must map to Stratum::Normal");
+    assert!(
+        floating_sid.is_some(),
+        "override-redirect X11 popup must map to Stratum::Floating"
+    );
+
+    // Drain prior X11 init bytes, then tile the managed X11 window and confirm ConfigureWindow arrives!
+    while mock_x11_srv.recv_bytes(&mut tmp, &mut fds).unwrap_or(0) > 0 {}
+    let tile = Rect {
+        x: 20,
+        y: 40,
+        width: 500,
+        height: 400,
+    };
+    cc.set_layout(lay_h, managed_sid, tile, false).unwrap();
+
+    let mut cfg_seen = false;
+    let mut popup_visible = false;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline && (!cfg_seen || !popup_visible) {
+        bridge.poll_once().unwrap();
+        if let Ok(n) = mock_x11_srv.recv_bytes(&mut tmp, &mut fds) {
+            x11_rx.extend_from_slice(&tmp[..n]);
+            // Look for ConfigureWindow (opcode 12) targeting 0x5001 with width=500, height=400.
+            let needle = 0x5001u32.to_le_bytes();
+            let w_bytes = 500u32.to_le_bytes();
+            let h_bytes = 400u32.to_le_bytes();
+            if x11_rx.windows(4).any(|w| w == needle)
+                && x11_rx.windows(4).any(|w| w == w_bytes)
+                && x11_rx.windows(4).any(|w| w == h_bytes)
+            {
+                cfg_seen = true;
+            }
+        }
+        if let Ok(Some(frame)) = cc.poll_capture(cap_h) {
+            if frame.pixel(130, 90).unwrap() == 0xFFFF_EE00 {
+                popup_visible = true;
+            }
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        cfg_seen,
+        "tiling managed X11 surface must emit X11 ConfigureWindow with exact tile dimensions"
+    );
+    assert!(
+        popup_visible,
+        "override-redirect Floating X11 popup must render at exact X11 (120, 80) position"
+    );
+
+    drop(wl);
+    drop(bridge);
+    drop(cc);
+    drop(bc);
+    for child in [&broker, &comp] {
+        send_sigterm(child.id()).unwrap();
+    }
     assert!(broker.wait().unwrap().success());
     assert!(comp.wait().unwrap().success());
     let _ = std::fs::remove_dir_all(&dir);

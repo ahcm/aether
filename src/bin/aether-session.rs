@@ -37,6 +37,26 @@ fn sibling_bin(name: &str) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(name))
 }
 
+fn has_xwayland_bin() -> bool {
+    if Path::new("/usr/bin/Xwayland").exists() {
+        return true;
+    }
+    env::var_os("PATH").is_some_and(|paths| {
+        env::split_paths(&paths).any(|dir| dir.join("Xwayland").is_file())
+    })
+}
+
+fn find_free_x11_display() -> Option<String> {
+    for n in 1..=32u32 {
+        let sock = format!("/tmp/.X11-unix/X{n}");
+        let lock = format!("/tmp/.X{n}-lock");
+        if !Path::new(&sock).exists() && !Path::new(&lock).exists() {
+            return Some(format!(":{n}"));
+        }
+    }
+    None
+}
+
 fn main() -> std::io::Result<()> {
     let mut runtime_dir = env::var_os("XDG_RUNTIME_DIR")
         .filter(|v| !v.is_empty())
@@ -46,6 +66,7 @@ fn main() -> std::io::Result<()> {
     let mut evdev_auto = false;
     let mut use_gpu = false;
     let mut no_direct_scanout = false;
+    let mut no_xwayland = false;
     let mut evdev_devs: Vec<String> = Vec::new();
     let mut exec_cmds: Vec<String> = Vec::new();
     let mut width = "1280".to_owned();
@@ -67,6 +88,7 @@ fn main() -> std::io::Result<()> {
             "--evdev-auto" => evdev_auto = true,
             "--gpu" => use_gpu = true,
             "--no-direct-scanout" => no_direct_scanout = true,
+            "--no-xwayland" => no_xwayland = true,
             "--evdev" => {
                 if let Some(v) = args.next() {
                     evdev_devs.push(v);
@@ -192,28 +214,36 @@ fn main() -> std::io::Result<()> {
             None => (runtime_dir.clone(), "wayland-0".to_owned(), None),
         };
 
-    // 3. Trusted Shell + Master-Stack Tiling WM + Hotkey Launcher (Alt+Enter / Super+Enter).
-    children.push(
-        Command::new(sibling_bin("aether-shelld"))
-            .args([
-                "--broker-socket",
-                trusted_sock.to_str().unwrap(),
-                "--client-broker-socket",
-                broker_sock.to_str().unwrap(),
-                "--compositor-socket",
-                comp_sock.to_str().unwrap(),
-                "--runtime-dir",
-                app_xdg_runtime_dir.to_str().unwrap(),
-            ])
-            .env("XDG_RUNTIME_DIR", &app_xdg_runtime_dir)
-            .env("WAYLAND_DISPLAY", &app_wayland_display)
-            .env("XKB_DEFAULT_LAYOUT", &kb_layout)
-            .env("XKB_DEFAULT_VARIANT", &kb_variant)
-            .env("XKB_DEFAULT_OPTIONS", &kb_options)
-            .spawn()?,
-    );
+    let x11_display = if !no_xwayland && has_xwayland_bin() {
+        find_free_x11_display()
+    } else {
+        None
+    };
 
-    // 4. Isolated Rootless Wayland Compatibility Bridge.
+    // 3. Trusted Shell + Master-Stack Tiling WM + Hotkey Launcher (Alt+Enter / Super+Enter).
+    let mut shell_cmd = Command::new(sibling_bin("aether-shelld"));
+    shell_cmd
+        .args([
+            "--broker-socket",
+            trusted_sock.to_str().unwrap(),
+            "--client-broker-socket",
+            broker_sock.to_str().unwrap(),
+            "--compositor-socket",
+            comp_sock.to_str().unwrap(),
+            "--runtime-dir",
+            app_xdg_runtime_dir.to_str().unwrap(),
+        ])
+        .env("XDG_RUNTIME_DIR", &app_xdg_runtime_dir)
+        .env("WAYLAND_DISPLAY", &app_wayland_display)
+        .env("XKB_DEFAULT_LAYOUT", &kb_layout)
+        .env("XKB_DEFAULT_VARIANT", &kb_variant)
+        .env("XKB_DEFAULT_OPTIONS", &kb_options);
+    if let Some(ref disp) = x11_display {
+        shell_cmd.env("DISPLAY", disp);
+    }
+    children.push(shell_cmd.spawn()?);
+
+    // 4. Isolated Rootless Wayland Compatibility Bridge (+ built-in rootless Xwayland XWM).
     let mut bridge_cmd = Command::new(sibling_bin("aether-wayland-bridge"));
     bridge_cmd.args([
         "--wayland-socket",
@@ -232,6 +262,9 @@ fn main() -> std::io::Result<()> {
     if let Some(ref sc) = wl_scale {
         bridge_cmd.args(["--wl-scale", sc]);
     }
+    if let Some(ref disp) = x11_display {
+        bridge_cmd.args(["--x11-display", disp]);
+    }
     children.push(bridge_cmd.spawn()?);
     wait_for_socket(&wayland_sock, Duration::from_secs(3))?;
 
@@ -240,6 +273,9 @@ fn main() -> std::io::Result<()> {
     println!("  AETHER_COMPOSITOR_SOCKET={}", comp_sock.display());
     println!("  XDG_RUNTIME_DIR={}", app_xdg_runtime_dir.display());
     println!("  WAYLAND_DISPLAY={app_wayland_display}");
+    if let Some(ref disp) = x11_display {
+        println!("  DISPLAY={disp} (rootless Xwayland)");
+    }
     println!(
         "  Keyboard: layout={} variant={}",
         kb_layout,
@@ -258,7 +294,8 @@ fn main() -> std::io::Result<()> {
                 prog.to_owned()
             };
             let rest: Vec<&str> = parts.collect();
-            match Command::new(&bin)
+            let mut exec_cmd = Command::new(&bin);
+            exec_cmd
                 .args(&rest)
                 .env("XDG_RUNTIME_DIR", &app_xdg_runtime_dir)
                 .env("WAYLAND_DISPLAY", &app_wayland_display)
@@ -266,8 +303,11 @@ fn main() -> std::io::Result<()> {
                 .env("AETHER_COMPOSITOR_SOCKET", &comp_sock)
                 .env("XKB_DEFAULT_LAYOUT", &kb_layout)
                 .env("XKB_DEFAULT_VARIANT", &kb_variant)
-                .env("XKB_DEFAULT_OPTIONS", &kb_options)
-                .spawn()
+                .env("XKB_DEFAULT_OPTIONS", &kb_options);
+            if let Some(ref disp) = x11_display {
+                exec_cmd.env("DISPLAY", disp);
+            }
+            match exec_cmd.spawn()
             {
                 Ok(child) => children.push(child),
                 Err(e) => eprintln!("aether-session: failed to launch '{cmd}': {e}"),

@@ -15,7 +15,18 @@ use std::time::Duration;
 use aether_wayland_bridge::WaylandBridgeServer;
 use aether_wire::{Epoll, install_termination_handler};
 
-fn parse_args() -> (PathBuf, PathBuf, PathBuf, String, String, String, Option<u32>) {
+struct BridgeArgs {
+    wl_sock: PathBuf,
+    broker_sock: PathBuf,
+    comp_sock: PathBuf,
+    kb_layout: String,
+    kb_variant: String,
+    kb_options: String,
+    wl_scale: Option<u32>,
+    x11_display: Option<String>,
+}
+
+fn parse_args() -> BridgeArgs {
     let mut wl_sock = PathBuf::from("/tmp/aether-wayland-0");
     let mut broker_sock = PathBuf::from("/tmp/aether-broker.sock");
     let mut comp_sock = PathBuf::from("/tmp/aether-compositor.sock");
@@ -23,6 +34,7 @@ fn parse_args() -> (PathBuf, PathBuf, PathBuf, String, String, String, Option<u3
     let mut kb_variant = env::var("XKB_DEFAULT_VARIANT").unwrap_or_default();
     let mut kb_options = env::var("XKB_DEFAULT_OPTIONS").unwrap_or_default();
     let mut wl_scale: Option<u32> = None;
+    let mut x11_display: Option<String> = None;
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -61,10 +73,13 @@ fn parse_args() -> (PathBuf, PathBuf, PathBuf, String, String, String, Option<u3
                     wl_scale = v.parse::<u32>().ok().filter(|&s| s == 1 || s == 2);
                 }
             }
+            "--x11-display" => {
+                x11_display = args.next();
+            }
             _ => {}
         }
     }
-    (
+    BridgeArgs {
         wl_sock,
         broker_sock,
         comp_sock,
@@ -72,12 +87,12 @@ fn parse_args() -> (PathBuf, PathBuf, PathBuf, String, String, String, Option<u3
         kb_variant,
         kb_options,
         wl_scale,
-    )
+        x11_display,
+    }
 }
 
 fn main() -> std::io::Result<()> {
-    let (wl_sock, broker_sock, comp_sock, kb_layout, kb_variant, kb_options, wl_scale) =
-        parse_args();
+    let args = parse_args();
     let terminate = install_termination_handler();
 
     let mut server = loop {
@@ -85,18 +100,24 @@ fn main() -> std::io::Result<()> {
             return Ok(());
         }
         match WaylandBridgeServer::bind_with_options(
-            &wl_sock,
-            &broker_sock,
-            &comp_sock,
-            &kb_layout,
-            &kb_variant,
-            &kb_options,
-            wl_scale,
+            &args.wl_sock,
+            &args.broker_sock,
+            &args.comp_sock,
+            &args.kb_layout,
+            &args.kb_variant,
+            &args.kb_options,
+            args.wl_scale,
         ) {
             Ok(s) => break s,
             Err(_) => thread::sleep(Duration::from_millis(15)),
         }
     };
+
+    if let Some(ref disp) = args.x11_display {
+        if let Err(e) = server.spawn_rootless_xwayland(disp) {
+            eprintln!("aether-wayland-bridge: rootless Xwayland ({disp}) unavailable: {e}");
+        }
+    }
 
     let mut epoll = Epoll::create()?;
     while !terminate.load(Ordering::Acquire) {
@@ -112,6 +133,6 @@ fn main() -> std::io::Result<()> {
         }
     }
 
-    let _ = fs::remove_file(&wl_sock);
+    let _ = fs::remove_file(&args.wl_sock);
     Ok(())
 }

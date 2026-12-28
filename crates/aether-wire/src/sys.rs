@@ -30,6 +30,8 @@ const MAP_SHARED: i32 = 0x01;
 const EFD_CLOEXEC: i32 = 0o2000000;
 const EFD_NONBLOCK: i32 = 0o4000;
 const POLLIN: i16 = 0x0001;
+const F_SETFD: i32 = 2;
+const FD_CLOEXEC: i32 = 1;
 const F_GETFL: i32 = 3;
 const F_SETFL: i32 = 4;
 const O_NONBLOCK: i32 = 0o4000;
@@ -962,6 +964,40 @@ impl UnixStreamFd {
             return Err(io::Error::last_os_error());
         }
         Ok(Self { fd })
+    }
+
+    pub fn pair() -> io::Result<(Self, Self)> {
+        let mut sv = [-1i32; 2];
+        if unsafe { socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv.as_mut_ptr()) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok((
+            Self {
+                fd: unsafe { OwnedFd::from_raw_fd(sv[0]) },
+            },
+            Self {
+                fd: unsafe { OwnedFd::from_raw_fd(sv[1]) },
+            },
+        ))
+    }
+
+    /// Creates an `AF_UNIX` `SOCK_STREAM` pair where the first end has `FD_CLOEXEC` set and
+    /// the second end is inheritable across `exec` (for `Xwayland -wm <fd>`).
+    pub fn pair_inheritable() -> io::Result<(Self, OwnedFd)> {
+        let mut sv = [-1i32; 2];
+        if unsafe { socketpair(AF_UNIX, SOCK_STREAM, 0, sv.as_mut_ptr()) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let parent_fd = unsafe { OwnedFd::from_raw_fd(sv[0]) };
+        let child_fd = unsafe { OwnedFd::from_raw_fd(sv[1]) };
+        if unsafe { fcntl(parent_fd.as_raw_fd(), F_SETFD, FD_CLOEXEC) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok((Self { fd: parent_fd }, child_fd))
+    }
+
+    pub fn raw_fd(&self) -> RawFd {
+        self.fd.as_raw_fd()
     }
 
     pub fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {

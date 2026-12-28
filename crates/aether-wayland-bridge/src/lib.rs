@@ -18,11 +18,13 @@
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::{self, Write};
-use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command};
 use std::rc::Rc;
 use std::time::Instant;
+
+pub mod xwm;
 
 use aether_client::{BrokerClient, CommitParams, CompositorClient};
 use aether_gpu::VulkanDevice;
@@ -34,6 +36,7 @@ use aether_wire::{
     BufferFormatMeta, CapabilityScope, ColorMeta, Handle, IdentityId, InputEvent, ProtectionFlags,
     Rect, ShmMemfd, Stratum, SyncFence, Transform2D, UnixStreamFd, UnixStreamListener,
 };
+use xwm::{XwmAction, XwmClient};
 
 pub const WL_DISPLAY_ID: u32 = 1;
 pub const WL_SHM_FORMAT_ARGB8888: u32 = 0;
@@ -51,6 +54,7 @@ pub const GLOBAL_WL_DATA_DEVICE_MANAGER: u32 = 8;
 pub const GLOBAL_WL_SUBCOMPOSITOR: u32 = 9;
 pub const GLOBAL_WP_VIEWPORTER: u32 = 10;
 pub const GLOBAL_ZXDG_OUTPUT_MANAGER: u32 = 11;
+pub const GLOBAL_XWAYLAND_SHELL: u32 = 12;
 
 /// Fallback compact XKB v1 US QWERTY keymap when `xkbcli` is unavailable.
 const FALLBACK_XKB_KEYMAP: &str = concat!(
@@ -217,6 +221,14 @@ enum WlObject {
     Viewport { wl_surface_id: u32 },
     XdgOutputManager { version: u32 },
     XdgOutput,
+    XwaylandShell,
+    XwaylandSurface { wl_surface_id: u32 },
+}
+
+enum XwmOutCmd {
+    ConfigureTiled(u32, Rect),
+    Focus(u32),
+    Close(u32),
 }
 
 struct ShmPoolState {
@@ -278,12 +290,18 @@ struct WlSurfaceState {
     is_cursor: bool,
     xdg_surface_id: Option<u32>,
     xdg_toplevel_id: Option<u32>,
+    pending_xwayland_serial: Option<u64>,
+    xwayland_serial: Option<u64>,
+    x11_window_id: Option<u32>,
+    x11_override_redirect: bool,
+    x11_pos: (i32, i32),
     fullscreen: bool,
     initial_configure_sent: bool,
     mapped: bool,
     entered_output: bool,
     keyboard_entered: bool,
     last_tile_size: Option<(u32, u32)>,
+    last_tile_rect: Option<Rect>,
     close_sent: bool,
     pending_buffer: Option<u32>,
     pending_buffer_changed: bool,
@@ -293,6 +311,13 @@ struct WlSurfaceState {
     inflight_releases: Vec<(u32, SyncFence)>,
     /// In-flight `wl_surface::frame` callbacks paced to compositor presentation feedback (latch).
     inflight_frame_cbs: Vec<u32>,
+}
+
+impl WlSurfaceState {
+    fn is_managed_toplevel(&self) -> bool {
+        self.xdg_toplevel_id.is_some()
+            || (self.x11_window_id.is_some() && !self.x11_override_redirect)
+    }
 }
 
 struct WaylandClientSession {
@@ -331,9 +356,12 @@ struct WaylandClientSession {
     altgr_is_mod5: bool,
     dmabuf_main_device: u64,
     dmabuf_modifiers: Vec<u64>,
+    has_xwayland_shell: bool,
+    xwm_out_cmds: Vec<XwmOutCmd>,
     aether_cc: CompositorClient,
     aether_identity: IdentityId,
     aether_surf_cap: Handle,
+    aether_max_stratum: Stratum,
     aether_clip_read: Option<Handle>,
     aether_clip_write: Option<Handle>,
 }
@@ -398,11 +426,11 @@ impl WaylandClientSession {
         }
         self.surfaces
             .iter()
-            .find(|(_, s)| s.mapped && s.xdg_toplevel_id.is_some() && !s.is_cursor)
+            .find(|(_, s)| s.mapped && s.is_managed_toplevel() && !s.is_cursor)
             .or_else(|| {
                 self.surfaces
                     .iter()
-                    .find(|(_, s)| s.xdg_toplevel_id.is_some() && !s.is_cursor)
+                    .find(|(_, s)| s.is_managed_toplevel() && !s.is_cursor)
             })
             .map(|(&id, _)| id)
     }
@@ -477,11 +505,11 @@ impl WaylandClientSession {
         }
         self.surfaces
             .iter()
-            .find(|(_, s)| s.mapped && s.xdg_toplevel_id.is_some() && !s.is_cursor)
+            .find(|(_, s)| s.mapped && s.is_managed_toplevel() && !s.is_cursor)
             .or_else(|| {
                 self.surfaces
                     .iter()
-                    .find(|(_, s)| s.xdg_toplevel_id.is_some() && !s.is_cursor)
+                    .find(|(_, s)| s.is_managed_toplevel() && !s.is_cursor)
             })
             .map(|(&id, _)| id)
     }
@@ -670,10 +698,17 @@ impl WaylandClientSession {
             }
             return None;
         }
-        if let Ok((h, sid)) = self
-            .aether_cc
-            .create_surface(self.aether_surf_cap, Stratum::Normal)
+        let stratum = if self
+            .surfaces
+            .get(&wl_sid)
+            .is_some_and(|s| s.x11_override_redirect)
+            && self.aether_max_stratum >= Stratum::Floating
         {
+            Stratum::Floating
+        } else {
+            Stratum::Normal
+        };
+        if let Ok((h, sid)) = self.aether_cc.create_surface(self.aether_surf_cap, stratum) {
             if let Some(s) = self.surfaces.get_mut(&wl_sid) {
                 s.aether_handle = Some(h);
                 s.aether_surface_id = Some(sid);
@@ -753,7 +788,7 @@ impl WaylandClientSession {
         let is_mapped_toplevel = self
             .surfaces
             .get(&wl_sid)
-            .is_some_and(|s| s.mapped && s.xdg_toplevel_id.is_some());
+            .is_some_and(|s| s.mapped && s.is_managed_toplevel());
         if is_mapped_toplevel {
             self.ensure_keyboard_entered(wl_sid);
         }
@@ -843,34 +878,68 @@ impl WaylandClientSession {
         // Propagate compositor tiling resizes, focus transitions, and WM close requests at 20Hz.
         if self.last_layout_poll.elapsed() >= std::time::Duration::from_millis(50) {
             self.last_layout_poll = Instant::now();
-            let toplevel_checks: Vec<(u32, Handle, Option<(u32, u32)>, Option<u32>, bool, bool)> =
-                self.surfaces
-                    .iter()
-                    .filter_map(|(&wl_sid, s)| {
-                        let h = s.aether_handle?;
-                        s.xdg_toplevel_id.map(|tid| {
-                            (
-                                wl_sid,
-                                h,
-                                s.last_tile_size,
-                                Some(tid),
-                                s.close_sent,
-                                s.mapped,
-                            )
-                        })
-                    })
-                    .collect();
-            for (wl_sid, handle, last_sz, top_id_opt, close_sent, mapped) in toplevel_checks {
+            let toplevel_checks: Vec<(
+                u32,
+                Handle,
+                Option<(u32, u32)>,
+                Option<Rect>,
+                Option<u32>,
+                Option<u32>,
+                bool,
+                bool,
+            )> = self
+                .surfaces
+                .iter()
+                .filter_map(|(&wl_sid, s)| {
+                    if !s.is_managed_toplevel() {
+                        return None;
+                    }
+                    let h = s.aether_handle?;
+                    Some((
+                        wl_sid,
+                        h,
+                        s.last_tile_size,
+                        s.last_tile_rect,
+                        s.xdg_toplevel_id,
+                        s.x11_window_id,
+                        s.close_sent,
+                        s.mapped,
+                    ))
+                })
+                .collect();
+            for (wl_sid, handle, last_sz, last_rect, top_id_opt, x11_win_opt, close_sent, mapped) in
+                toplevel_checks
+            {
                 match self.aether_cc.get_surface_layout(handle) {
                     Ok((rect_opt, is_focused)) => {
                         if let Some(rect) = rect_opt {
                             let cur = (rect.width, rect.height);
-                            if last_sz != Some(cur) && rect.width >= 32 && rect.height >= 32 {
+                            if top_id_opt.is_some()
+                                && last_sz != Some(cur)
+                                && rect.width >= 32
+                                && rect.height >= 32
+                            {
                                 self.send_toplevel_configure(wl_sid, Some(cur));
+                            }
+                            if let Some(x11_win) = x11_win_opt {
+                                if last_rect != Some(rect)
+                                    && rect.width >= 32
+                                    && rect.height >= 32
+                                {
+                                    if let Some(s) = self.surfaces.get_mut(&wl_sid) {
+                                        s.last_tile_size = Some(cur);
+                                        s.last_tile_rect = Some(rect);
+                                    }
+                                    self.xwm_out_cmds
+                                        .push(XwmOutCmd::ConfigureTiled(x11_win, rect));
+                                }
                             }
                         }
                         if mapped && is_focused && self.keyboard_entered_surface != Some(wl_sid) {
                             self.ensure_keyboard_entered(wl_sid);
+                            if let Some(x11_win) = x11_win_opt {
+                                self.xwm_out_cmds.push(XwmOutCmd::Focus(x11_win));
+                            }
                         } else if !is_focused && self.keyboard_entered_surface == Some(wl_sid) {
                             let kbds = self.keyboards.clone();
                             let serial = self.next_serial();
@@ -889,9 +958,12 @@ impl WaylandClientSession {
                     }) if !close_sent => {
                         if let Some(tid) = top_id_opt {
                             self.send_event(tid, 1, &[]); // xdg_toplevel::close
-                            if let Some(s) = self.surfaces.get_mut(&wl_sid) {
-                                s.close_sent = true;
-                            }
+                        }
+                        if let Some(x11_win) = x11_win_opt {
+                            self.xwm_out_cmds.push(XwmOutCmd::Close(x11_win));
+                        }
+                        if let Some(s) = self.surfaces.get_mut(&wl_sid) {
+                            s.close_sent = true;
                         }
                     }
                     _ => {}
@@ -1062,6 +1134,7 @@ impl WaylandClientSession {
                         (GLOBAL_WL_DATA_DEVICE_MANAGER, "wl_data_device_manager", 3u32),
                         (GLOBAL_WP_VIEWPORTER, "wp_viewporter", 1u32),
                         (GLOBAL_ZXDG_OUTPUT_MANAGER, "zxdg_output_manager_v1", 3u32),
+                        (GLOBAL_XWAYLAND_SHELL, "xwayland_shell_v1", 1u32),
                     ] {
                         let mut args = Vec::new();
                         wl_put_u32(&mut args, name);
@@ -1184,6 +1257,10 @@ impl WaylandClientSession {
                             },
                         );
                     }
+                    GLOBAL_XWAYLAND_SHELL => {
+                        self.objects.insert(new_id, WlObject::XwaylandShell);
+                        self.has_xwayland_shell = true;
+                    }
                     _ => {}
                 }
             }
@@ -1209,12 +1286,18 @@ impl WaylandClientSession {
                             is_cursor: false,
                             xdg_surface_id: None,
                             xdg_toplevel_id: None,
+                            pending_xwayland_serial: None,
+                            xwayland_serial: None,
+                            x11_window_id: None,
+                            x11_override_redirect: false,
+                            x11_pos: (0, 0),
                             fullscreen: false,
                             initial_configure_sent: false,
                             mapped: false,
                             entered_output: false,
                             keyboard_entered: false,
                             last_tile_size: None,
+                            last_tile_rect: None,
                             close_sent: false,
                             pending_buffer: None,
                             pending_buffer_changed: false,
@@ -1778,7 +1861,7 @@ impl WaylandClientSession {
                     } else if let Some(top_wl) = self
                         .surfaces
                         .iter()
-                        .find(|(_, s)| s.mapped && s.xdg_toplevel_id.is_some() && !s.is_cursor)
+                        .find(|(_, s)| s.mapped && s.is_managed_toplevel() && !s.is_cursor)
                         .map(|(&id, _)| id)
                     {
                         self.ensure_keyboard_entered(top_wl);
@@ -1982,6 +2065,40 @@ impl WaylandClientSession {
                 self.objects.remove(&obj_id);
                 self.send_delete_id(obj_id);
             }
+            // xwayland_shell_v1::destroy()
+            (WlObject::XwaylandShell, 0) => {
+                self.objects.remove(&obj_id);
+                self.send_delete_id(obj_id);
+            }
+            // xwayland_shell_v1::get_xwayland_surface(id, surface)
+            (WlObject::XwaylandShell, 1) => {
+                if let (Some(xws_id), Some(wl_sid)) =
+                    (wl_get_u32(payload, &mut off), wl_get_u32(payload, &mut off))
+                {
+                    self.objects
+                        .insert(xws_id, WlObject::XwaylandSurface { wl_surface_id: wl_sid });
+                }
+            }
+            // xwayland_surface_v1::set_serial(serial_lo, serial_hi)
+            (WlObject::XwaylandSurface { wl_surface_id }, 0) => {
+                if let (Some(lo), Some(hi)) =
+                    (wl_get_u32(payload, &mut off), wl_get_u32(payload, &mut off))
+                {
+                    let serial = u64::from(lo) | (u64::from(hi) << 32);
+                    if let Some(s) = self.surfaces.get_mut(&wl_surface_id) {
+                        s.pending_xwayland_serial = Some(serial);
+                    }
+                }
+            }
+            // xwayland_surface_v1::destroy()
+            (WlObject::XwaylandSurface { wl_surface_id }, 1) => {
+                if let Some(s) = self.surfaces.get_mut(&wl_surface_id) {
+                    s.pending_xwayland_serial = None;
+                    s.xwayland_serial = None;
+                }
+                self.objects.remove(&obj_id);
+                self.send_delete_id(obj_id);
+            }
             _ => {}
         }
     }
@@ -2076,6 +2193,19 @@ impl WaylandClientSession {
                 self.send_event(cb_id, 0, &args);
                 self.send_delete_id(cb_id);
             }
+            return;
+        }
+
+        // Latch pending xwayland_surface_v1 serial on commit.
+        let defer_unpaired_xwl = if let Some(s) = self.surfaces.get_mut(&wl_sid) {
+            if let Some(ser) = s.pending_xwayland_serial.take() {
+                s.xwayland_serial = Some(ser);
+            }
+            s.xwayland_serial.is_some() && s.x11_window_id.is_none()
+        } else {
+            false
+        };
+        if defer_unpaired_xwl {
             return;
         }
 
@@ -2201,16 +2331,24 @@ impl WaylandClientSession {
                 width,
                 height,
             });
+            let (px, py) = if s.x11_override_redirect {
+                s.x11_pos
+            } else {
+                (
+                    s.sub_pos_x.saturating_mul(out_scale as i32),
+                    s.sub_pos_y.saturating_mul(out_scale as i32),
+                )
+            };
             (
-                s.sub_pos_x.saturating_mul(out_scale as i32),
-                s.sub_pos_y.saturating_mul(out_scale as i32),
+                px,
+                py,
                 dmg,
                 s.pending_frame_cb.take(),
                 s.buffer_scale.max(1),
                 s.last_tile_size,
                 s.viewport_src,
                 s.viewport_dst,
-                s.xdg_toplevel_id.is_some(),
+                s.is_managed_toplevel(),
             )
         };
         let (scale_x_fp16, scale_y_fp16, clip) = if let Some((dst_w, dst_h)) = vp_dst {
@@ -2361,6 +2499,7 @@ fn is_unscaled_client_comm(comm: &str) -> bool {
 /// Rootless Wayland-to-Aether bridge server.
 pub struct WaylandBridgeServer {
     listener: UnixStreamListener,
+    wayland_socket_path: PathBuf,
     broker_path: PathBuf,
     compositor_path: PathBuf,
     parent_broker: BrokerClient,
@@ -2369,6 +2508,10 @@ pub struct WaylandBridgeServer {
     wl_scale_override: Option<u32>,
     dmabuf_main_device: u64,
     dmabuf_modifiers: Vec<u64>,
+    xwayland_child: Option<Child>,
+    xwm: Option<XwmClient>,
+    pending_serial_pairs: HashMap<u64, (u32, bool, i32, i32)>,
+    pending_id_pairs: HashMap<u32, (u32, bool, i32, i32)>,
     sessions: Vec<WaylandClientSession>,
 }
 
@@ -2439,6 +2582,7 @@ impl WaylandBridgeServer {
         }
         Ok(Self {
             listener,
+            wayland_socket_path: wayland_socket_path.to_path_buf(),
             broker_path: broker_socket_path.to_path_buf(),
             compositor_path: compositor_socket_path.to_path_buf(),
             parent_broker,
@@ -2447,17 +2591,76 @@ impl WaylandBridgeServer {
             wl_scale_override: wl_scale_override.map(|s| s.clamp(1, 2)),
             dmabuf_main_device,
             dmabuf_modifiers,
+            xwayland_child: None,
+            xwm: None,
+            pending_serial_pairs: HashMap::new(),
+            pending_id_pairs: HashMap::new(),
             sessions: Vec::new(),
         })
     }
 
+    /// Attaches an external X11 WM socket stream (used by `spawn_rootless_xwayland` and tests).
+    pub fn attach_xwm_stream(&mut self, stream: UnixStreamFd) -> io::Result<()> {
+        self.xwm = Some(XwmClient::from_stream(stream)?);
+        Ok(())
+    }
+
+    /// Spawns `Xwayland <display> -rootless -noreset -wm <fd>` managed directly by this bridge's XWM.
+    pub fn spawn_rootless_xwayland(&mut self, display: &str) -> io::Result<()> {
+        let (wm_stream, child_wm_fd) = UnixStreamFd::pair_inheritable()?;
+        let runtime_dir = self
+            .wayland_socket_path
+            .parent()
+            .unwrap_or_else(|| Path::new("/tmp"));
+        let wl_name = self
+            .wayland_socket_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("wayland-0");
+        let wm_fd_arg = child_wm_fd.as_raw_fd().to_string();
+        let child = Command::new("Xwayland")
+            .args([display, "-rootless", "-noreset", "-wm", &wm_fd_arg])
+            .env("XDG_RUNTIME_DIR", runtime_dir)
+            .env("WAYLAND_DISPLAY", wl_name)
+            .spawn()?;
+        drop(child_wm_fd);
+        self.xwayland_child = Some(child);
+        self.xwm = Some(XwmClient::from_stream(wm_stream)?);
+        eprintln!("aether-wayland-bridge: spawned rootless Xwayland on {display}");
+        Ok(())
+    }
+
     pub fn watched_fds(&self) -> Vec<BorrowedFd<'_>> {
-        let mut fds = Vec::with_capacity(self.sessions.len() + 1);
+        let mut fds = Vec::with_capacity(self.sessions.len() + 2);
         fds.push(self.listener.as_fd());
+        if let Some(ref xwm) = self.xwm {
+            fds.push(xwm.as_fd());
+        }
         for s in &self.sessions {
             fds.push(s.stream.as_fd());
         }
         fds
+    }
+
+    fn apply_xwm_pair(
+        sess: &mut WaylandClientSession,
+        wl_sid: u32,
+        x11_win: u32,
+        override_redirect: bool,
+        x: i32,
+        y: i32,
+    ) {
+        let has_deferred_buf = if let Some(s) = sess.surfaces.get_mut(&wl_sid) {
+            s.x11_window_id = Some(x11_win);
+            s.x11_override_redirect = override_redirect;
+            s.x11_pos = (x, y);
+            s.pending_buffer.is_some()
+        } else {
+            false
+        };
+        if has_deferred_buf {
+            sess.commit_wl_surface(wl_sid);
+        }
     }
 
     pub fn poll_once(&mut self) -> io::Result<()> {
@@ -2475,30 +2678,196 @@ impl WaylandBridgeServer {
             }
         }
 
+        let mut xwm_actions = Vec::new();
+        if let Some(ref mut xwm) = self.xwm {
+            match xwm.poll_once(&mut xwm_actions) {
+                Ok(true) => {}
+                Ok(false) | Err(_) => {
+                    self.xwm = None;
+                }
+            }
+        }
+
+        for act in xwm_actions {
+            match act {
+                XwmAction::PairSurfaceSerial {
+                    x11_win,
+                    serial,
+                    override_redirect,
+                    x,
+                    y,
+                } => {
+                    let mut paired = false;
+                    for sess in &mut self.sessions {
+                        if let Some(wl_sid) = sess
+                            .surfaces
+                            .iter()
+                            .find(|(_, s)| s.xwayland_serial == Some(serial))
+                            .map(|(&id, _)| id)
+                        {
+                            Self::apply_xwm_pair(sess, wl_sid, x11_win, override_redirect, x, y);
+                            paired = true;
+                            break;
+                        }
+                    }
+                    if !paired {
+                        self.pending_serial_pairs
+                            .insert(serial, (x11_win, override_redirect, x, y));
+                    }
+                }
+                XwmAction::PairSurfaceId {
+                    x11_win,
+                    wl_sid,
+                    override_redirect,
+                    x,
+                    y,
+                } => {
+                    let mut paired = false;
+                    for sess in &mut self.sessions {
+                        if (sess.has_xwayland_shell || is_unscaled_client_comm(&sess.client_comm))
+                            && sess.surfaces.contains_key(&wl_sid)
+                        {
+                            Self::apply_xwm_pair(sess, wl_sid, x11_win, override_redirect, x, y);
+                            paired = true;
+                            break;
+                        }
+                    }
+                    if !paired {
+                        self.pending_id_pairs
+                            .insert(wl_sid, (x11_win, override_redirect, x, y));
+                    }
+                }
+                XwmAction::WindowGeometry {
+                    x11_win,
+                    x,
+                    y,
+                    override_redirect: true,
+                    ..
+                } => {
+                    for sess in &mut self.sessions {
+                        for s in sess.surfaces.values_mut() {
+                            if s.x11_window_id == Some(x11_win) && s.x11_override_redirect {
+                                s.x11_pos = (x, y);
+                            }
+                        }
+                    }
+                }
+                XwmAction::WindowUnmapped { x11_win } | XwmAction::WindowDestroyed { x11_win } => {
+                    for sess in &mut self.sessions {
+                        let matching: Vec<u32> = sess
+                            .surfaces
+                            .iter()
+                            .filter(|(_, s)| s.x11_window_id == Some(x11_win))
+                            .map(|(&id, _)| id)
+                            .collect();
+                        for wl_sid in matching {
+                            if let Some(s) = sess.surfaces.get_mut(&wl_sid) {
+                                s.mapped = false;
+                                if let Some(h) = s.aether_handle.take() {
+                                    let _ = sess.aether_cc.destroy_surface(h);
+                                }
+                                if let Some(sid) = s.aether_surface_id.take() {
+                                    sess.aether_to_wl_surface.remove(&sid);
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut xwm_cmds = Vec::new();
+        let pending_serial = &mut self.pending_serial_pairs;
+        let pending_id = &mut self.pending_id_pairs;
         self.sessions.retain_mut(|s| {
             let alive = s.poll_wayland();
             if alive {
+                // Reconcile any newly committed xwayland_surface_v1 serials against buffered X11 pairs.
+                if !pending_serial.is_empty() || !pending_id.is_empty() {
+                    let candidates: Vec<(u32, Option<u64>)> = s
+                        .surfaces
+                        .iter()
+                        .filter(|(_, st)| st.x11_window_id.is_none())
+                        .map(|(&wl_sid, st)| (wl_sid, st.xwayland_serial))
+                        .collect();
+                    for (wl_sid, ser_opt) in candidates {
+                        if let Some(ser) = ser_opt {
+                            if let Some((x11_win, or_flag, x, y)) = pending_serial.remove(&ser) {
+                                Self::apply_xwm_pair(s, wl_sid, x11_win, or_flag, x, y);
+                                continue;
+                            }
+                        }
+                        if (s.has_xwayland_shell || is_unscaled_client_comm(&s.client_comm))
+                            && pending_id.contains_key(&wl_sid)
+                        {
+                            if let Some((x11_win, or_flag, x, y)) = pending_id.remove(&wl_sid) {
+                                Self::apply_xwm_pair(s, wl_sid, x11_win, or_flag, x, y);
+                            }
+                        }
+                    }
+                }
                 s.poll_aether_feedback_and_input();
+                xwm_cmds.extend(s.xwm_out_cmds.drain(..));
             }
             alive
         });
+
+        if let Some(ref mut xwm) = self.xwm {
+            for cmd in xwm_cmds {
+                match cmd {
+                    XwmOutCmd::ConfigureTiled(win, rect) => xwm.configure_tiled_window(win, rect),
+                    XwmOutCmd::Focus(win) => xwm.focus_window(win),
+                    XwmOutCmd::Close(win) => xwm.close_window(win),
+                }
+            }
+        }
         Ok(())
     }
 
     fn create_isolated_session(&mut self, stream: UnixStreamFd) -> io::Result<WaylandClientSession> {
-        let (sub_id, sub_token) = self
-            .parent_broker
-            .delegate_sub_identity(
-                "legacy-wayland-client",
-                vec![
-                    CapabilityScope::CreateSurface {
-                        max_stratum: Stratum::Normal,
-                    },
-                    CapabilityScope::ClipboardRead,
-                    CapabilityScope::ClipboardWrite,
-                ],
-            )
-            .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, format!("{e:?}")))?;
+        let client_comm = read_peer_comm(&stream);
+        let req_stratum = if is_unscaled_client_comm(&client_comm) || self.xwm.is_some() {
+            Stratum::Floating
+        } else {
+            Stratum::Normal
+        };
+        let (sub_id, sub_token, aether_max_stratum) = match self.parent_broker.delegate_sub_identity(
+            "legacy-wayland-client",
+            vec![
+                CapabilityScope::CreateSurface {
+                    max_stratum: req_stratum,
+                },
+                CapabilityScope::ClipboardRead,
+                CapabilityScope::ClipboardWrite,
+            ],
+        ) {
+            Ok((id, tok)) => (id, tok, req_stratum),
+            Err(_) if req_stratum != Stratum::Normal => {
+                let (id, tok) = self
+                    .parent_broker
+                    .delegate_sub_identity(
+                        "legacy-wayland-client",
+                        vec![
+                            CapabilityScope::CreateSurface {
+                                max_stratum: Stratum::Normal,
+                            },
+                            CapabilityScope::ClipboardRead,
+                            CapabilityScope::ClipboardWrite,
+                        ],
+                    )
+                    .map_err(|e| {
+                        io::Error::new(io::ErrorKind::PermissionDenied, format!("{e:?}"))
+                    })?;
+                (id, tok, Stratum::Normal)
+            }
+            Err(e) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("{e:?}"),
+                ));
+            }
+        };
 
         let mut sub_broker = BrokerClient::connect(&self.broker_path)?;
         sub_broker
@@ -2507,7 +2876,7 @@ impl WaylandBridgeServer {
         let (_, _, cap_token) = sub_broker
             .request_capability(
                 CapabilityScope::CreateSurface {
-                    max_stratum: Stratum::Normal,
+                    max_stratum: aether_max_stratum,
                 },
                 0,
             )
@@ -2555,7 +2924,6 @@ impl WaylandBridgeServer {
         let aether_clip_read = cr_tok.and_then(&mut activate_retry);
         let aether_clip_write = cw_tok.and_then(&mut activate_retry);
 
-        let client_comm = read_peer_comm(&stream);
         let auto_scale = if output_width >= 2560 || output_height >= 1600 {
             2
         } else {
@@ -2602,11 +2970,23 @@ impl WaylandBridgeServer {
             altgr_is_mod5: self.altgr_is_mod5,
             dmabuf_main_device: self.dmabuf_main_device,
             dmabuf_modifiers: self.dmabuf_modifiers.clone(),
+            has_xwayland_shell: false,
+            xwm_out_cmds: Vec::new(),
             aether_cc: cc,
             aether_identity: sub_id,
             aether_surf_cap,
+            aether_max_stratum,
             aether_clip_read,
             aether_clip_write,
         })
+    }
+}
+
+impl Drop for WaylandBridgeServer {
+    fn drop(&mut self) {
+        if let Some(ref mut child) = self.xwayland_child {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 }
