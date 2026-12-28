@@ -180,7 +180,7 @@ fn main() -> std::io::Result<()> {
     println!("  AETHER_COMPOSITOR_SOCKET={}", comp_sock.display());
     println!("  XDG_RUNTIME_DIR={}", runtime_dir.display());
     println!("  WAYLAND_DISPLAY=wayland-0");
-    println!("  Hotkeys: Alt/Super + Enter (aether-term) | J/K (focus) | H/L (resize) | M (swap) | F (monocle) | Q (close)");
+    println!("  Hotkeys: Alt/Super + Enter (aether-term) | J/K (focus) | H/L (resize) | M (swap) | F (monocle) | Q (close) | PrtSc/Alt+P (screenshot)");
     println!("  Session: Ctrl+Alt+Backspace to exit | Ctrl+Alt+F1..F12 to switch VT");
 
     // Launch any user-specified startup applications (--exec <cmd>).

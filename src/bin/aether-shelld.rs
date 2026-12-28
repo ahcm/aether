@@ -11,24 +11,27 @@
 //! - `Alt+M` / `Super+M`: swap/promote focused window to master
 //! - `Alt+F` / `Super+F`: toggle monocle (fullscreen) layout
 //! - `Alt+Q` / `Super+Q`: close focused window
+//! - `PrintScreen` / `Alt+P` / `Super+P`: capture capability-gated PNG screenshot
 
 use std::collections::HashMap;
 use std::env;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::Ordering;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aether_client::{BrokerClient, CommitParams, CompositorClient};
 use aether_input::{MOD_ALT, MOD_SUPER};
-use aether_shell::{MasterStackTiler, render_status_bar};
+use aether_shell::{MasterStackTiler, encode_argb8888_png, render_status_bar};
 use aether_wire::{
     CapabilityScope, ColorMeta, InputEvent, ProtectionFlags, Rect, ShmMemfd, Stratum, Transform2D,
     install_termination_handler,
 };
 
 const KEY_Q: u32 = 16;
+const KEY_P: u32 = 25;
 const KEY_ENTER: u32 = 28;
 const KEY_F: u32 = 33;
 const KEY_H: u32 = 35;
@@ -36,6 +39,8 @@ const KEY_J: u32 = 36;
 const KEY_K: u32 = 37;
 const KEY_L: u32 = 38;
 const KEY_M: u32 = 50;
+const KEY_SYSRQ: u32 = 99;
+const KEY_PRINT: u32 = 210;
 
 struct ShellArgs {
     broker_sock: PathBuf,
@@ -124,6 +129,65 @@ fn launch_terminal(args: &ShellArgs) {
     eprintln!("aether-shelld: no terminal binary found");
 }
 
+fn capture_screenshot(bc: &mut BrokerClient, cc: &mut CompositorClient) -> Result<PathBuf, String> {
+    let (cap_id, _, tok) = bc
+        .request_capability(CapabilityScope::CaptureOutput, 60)
+        .map_err(|e| format!("broker denied CaptureOutput: {e:?}"))?;
+
+    let mut cap_h = None;
+    for _ in 0..30 {
+        if let Ok(h) = cc.activate_capability(tok) {
+            cap_h = Some(h);
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    let Some(cap_h) = cap_h else {
+        let _ = bc.revoke_capability(cap_id);
+        return Err("compositor did not ingest CaptureOutput capability".to_owned());
+    };
+
+    // Wait for compositor to composite capture_framebuffer with CaptureOutput active.
+    thread::sleep(Duration::from_millis(40));
+    let frame_res = cc.poll_capture(cap_h);
+    // Immediately revoke ephemeral capture lease so the Indicator badge clears cleanly.
+    let _ = bc.revoke_capability(cap_id);
+
+    let frame = match frame_res {
+        Ok(Some(f)) => f,
+        Ok(None) => return Err("no captured frame available".to_owned()),
+        Err(e) => return Err(format!("poll_capture failed: {e:?}")),
+    };
+
+    let map = frame
+        .shm
+        .map_read_only()
+        .map_err(|e| format!("mmap capture shm failed: {e}"))?;
+    let png = encode_argb8888_png(frame.width, frame.height, frame.stride, map.as_slice());
+
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let fname = format!("aether-screenshot-{ts}.png");
+
+    let target_dir = env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(|h| {
+            let pics = PathBuf::from(&h).join("Pictures");
+            if fs::create_dir_all(&pics).is_ok() {
+                pics
+            } else {
+                PathBuf::from(h)
+            }
+        })
+        .unwrap_or_else(|| PathBuf::from("/tmp"));
+
+    let path = target_dir.join(fname);
+    fs::write(&path, &png).map_err(|e| format!("write {} failed: {e}", path.display()))?;
+    Ok(path)
+}
+
 fn main() -> std::io::Result<()> {
     let args = parse_args();
     let terminate = install_termination_handler();
@@ -171,8 +235,8 @@ fn main() -> std::io::Result<()> {
         .request_capability(CapabilityScope::LayoutControl, 0)
         .expect("shell layout cap");
 
-    // Register scoped global WM hotkeys (Alt + key and Super + key).
-    let wm_keys = [KEY_ENTER, KEY_J, KEY_K, KEY_H, KEY_L, KEY_M, KEY_F, KEY_Q];
+    // Register scoped global WM hotkeys (Alt + key, Super + key, and PrintScreen).
+    let wm_keys = [KEY_ENTER, KEY_J, KEY_K, KEY_H, KEY_L, KEY_M, KEY_F, KEY_Q, KEY_P];
     let mut hotkey_tokens = Vec::new();
     for kc in wm_keys {
         for mods in [MOD_ALT, MOD_SUPER] {
@@ -185,6 +249,17 @@ fn main() -> std::io::Result<()> {
             ) {
                 hotkey_tokens.push(tok);
             }
+        }
+    }
+    for prt_kc in [KEY_SYSRQ, KEY_PRINT] {
+        if let Ok((_, _, tok)) = bc.request_capability(
+            CapabilityScope::RegisterHotkey {
+                keycode: prt_kc,
+                modifiers: 0,
+            },
+            0,
+        ) {
+            hotkey_tokens.push(tok);
         }
     }
 
@@ -204,6 +279,7 @@ fn main() -> std::io::Result<()> {
     let bar_h = tiler.bar_height.max(1);
     let mut last_applied: HashMap<u64, Rect> = HashMap::new();
     let mut last_bar_label = String::new();
+    let mut status_notice: Option<(String, Instant)> = None;
 
     while !terminate.load(Ordering::Acquire) {
         let mut layout_dirty = false;
@@ -254,6 +330,26 @@ fn main() -> std::io::Result<()> {
                             layout_dirty = true;
                         }
                     }
+                    KEY_SYSRQ | KEY_PRINT | KEY_P => match capture_screenshot(&mut bc, &mut cc) {
+                        Ok(path) => {
+                            eprintln!("aether-shelld: saved screenshot to {}", path.display());
+                            let name = path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("screenshot.png");
+                            status_notice = Some((
+                                format!("SAVED {name}"),
+                                Instant::now() + Duration::from_secs(4),
+                            ));
+                        }
+                        Err(e) => {
+                            eprintln!("aether-shelld: screenshot failed: {e}");
+                            status_notice = Some((
+                                "SHOT FAILED".to_owned(),
+                                Instant::now() + Duration::from_secs(3),
+                            ));
+                        }
+                    },
                     _ => {}
                 }
             }
@@ -268,11 +364,19 @@ fn main() -> std::io::Result<()> {
                 }
             }
 
+            if status_notice
+                .as_ref()
+                .is_some_and(|(_, until)| Instant::now() >= *until)
+            {
+                status_notice = None;
+            }
             let plan = tiler.compute_layout(&surfaces);
             let mode = if tiler.monocle { "MONO" } else { "TILE" };
-            let bar_label = if out_w >= 1000 {
+            let bar_label = if let Some((ref msg, _)) = status_notice {
+                format!("AETHER | W:{} | {} | {}", plan.len(), mode, msg)
+            } else if out_w >= 1000 {
                 format!(
-                    "AETHER | W:{} | {} {}% | ALT+RET:TERM  J/K:FOC  H/L:SIZE  M:SWAP  F:FULL  Q:CLOSE",
+                    "AETHER | W:{} | {} {}% | ALT+RET:TERM  J/K:FOC  H/L:SIZE  M:SWAP  F:FULL  Q:CLOSE  PRTSC:SHOT",
                     plan.len(),
                     mode,
                     tiler.master_ratio_pct
