@@ -21,6 +21,7 @@ use std::io::{self, Write};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::rc::Rc;
 use std::time::Instant;
 
 use aether_client::{BrokerClient, CommitParams, CompositorClient};
@@ -86,11 +87,17 @@ const FALLBACK_XKB_KEYMAP: &str = concat!(
     "};\n\0"
 );
 
-fn load_xkb_keymap_bytes() -> Vec<u8> {
-    if let Ok(out) = Command::new("xkbcli")
-        .args(["compile-keymap", "--rules", "evdev", "--model", "pc105", "--layout", "us"])
-        .output()
-    {
+fn load_xkb_keymap_bytes(layout: &str, variant: &str, options: &str) -> Vec<u8> {
+    let layout = if layout.is_empty() { "us" } else { layout };
+    let mut cmd = Command::new("xkbcli");
+    cmd.args(["compile-keymap", "--rules", "evdev", "--model", "pc105", "--layout", layout]);
+    if !variant.is_empty() {
+        cmd.args(["--variant", variant]);
+    }
+    if !options.is_empty() {
+        cmd.args(["--options", options]);
+    }
+    if let Ok(out) = cmd.output() {
         if out.status.success() && out.stdout.starts_with(b"xkb_keymap") {
             let mut bytes = out.stdout;
             if bytes.last() != Some(&0) {
@@ -100,6 +107,12 @@ fn load_xkb_keymap_bytes() -> Vec<u8> {
         }
     }
     FALLBACK_XKB_KEYMAP.as_bytes().to_vec()
+}
+
+fn keymap_uses_level3_altgr(keymap: &[u8]) -> bool {
+    keymap
+        .windows(b"ISO_Level3_Shift".len())
+        .any(|w| w == b"ISO_Level3_Shift")
 }
 
 /// Encodes one Wayland wire message: `[obj_id: u32][size: u16 << 16 | opcode: u16][args...]`.
@@ -199,12 +212,14 @@ enum WlObject {
 }
 
 struct ShmPoolState {
-    shm: ShmMemfd,
+    shm: Rc<ShmMemfd>,
 }
 
 enum BufferBacking {
     Shm {
-        pool_id: u32,
+        /// Holds pool memfd alive even if the client destroys `wl_shm_pool` before commit
+        /// (standard Wayland spec behavior used by Xwayland and Cairo).
+        shm: Rc<ShmMemfd>,
         offset: usize,
         width: u32,
         height: u32,
@@ -294,6 +309,7 @@ struct WaylandClientSession {
     output_width: u32,
     output_height: u32,
     xkb_keymap: Vec<u8>,
+    altgr_is_mod5: bool,
     aether_cc: CompositorClient,
     aether_identity: IdentityId,
     aether_surf_cap: Handle,
@@ -814,11 +830,13 @@ impl WaylandClientSession {
                             self.resolve_toplevel_wl_surface(deliv.target_surface_id)
                         {
                             self.ensure_keyboard_entered(wl_sid);
-                            // Translate Aether modifier bits -> XKB modifier mask (Shift=1, Ctrl=4, Mod1=8, Mod4=64).
+                            // Translate Aether modifier bits -> XKB mask (Shift=1, Ctrl=4, Mod1=8, Mod4=64, Mod5/AltGr=128).
+                            let altgr_bit = if self.altgr_is_mod5 { 128 } else { 8 };
                             let xkb_mods = (if (modifiers & 1) != 0 { 1 } else { 0 })
                                 | (if (modifiers & 2) != 0 { 4 } else { 0 })
                                 | (if (modifiers & 4) != 0 { 8 } else { 0 })
-                                | (if (modifiers & 8) != 0 { 64 } else { 0 });
+                                | (if (modifiers & 8) != 0 { 64 } else { 0 })
+                                | (if (modifiers & 16) != 0 { altgr_bit } else { 0 });
                             let kbds = self.keyboards.clone();
                             if xkb_mods != self.last_xkb_mods {
                                 self.last_xkb_mods = xkb_mods;
@@ -1109,7 +1127,7 @@ impl WaylandClientSession {
                 if let Some(fd) = self.rx_fds.pop_front() {
                     if let Ok(shm) = ShmMemfd::from_owned_fd(fd, size as usize) {
                         self.objects.insert(pool_id, WlObject::ShmPool);
-                        self.pools.insert(pool_id, ShmPoolState { shm });
+                        self.pools.insert(pool_id, ShmPoolState { shm: Rc::new(shm) });
                     }
                 }
             }
@@ -1124,11 +1142,14 @@ impl WaylandClientSession {
                 if offset < 0 || width <= 0 || height <= 0 || stride < width * 4 {
                     return;
                 }
+                let Some(pool_shm) = self.pools.get(&obj_id).map(|p| Rc::clone(&p.shm)) else {
+                    return;
+                };
                 self.objects.insert(buf_id, WlObject::Buffer);
                 self.buffers.insert(
                     buf_id,
                     BufferBacking::Shm {
-                        pool_id: obj_id,
+                        shm: pool_shm,
                         offset: offset as usize,
                         width: width as u32,
                         height: height as u32,
@@ -1151,7 +1172,7 @@ impl WaylandClientSession {
                             if let Ok(dup) = pool.shm.as_fd().try_clone_to_owned() {
                                 if let Ok(resized) = ShmMemfd::from_owned_fd(dup, new_size as usize)
                                 {
-                                    pool.shm = resized;
+                                    pool.shm = Rc::new(resized);
                                 }
                             }
                         }
@@ -1787,23 +1808,20 @@ impl WaylandClientSession {
 
         let (aether_shm, width, height, stride, fmt_meta) = match self.buffers.get(&buf_id) {
             Some(BufferBacking::Shm {
-                pool_id,
+                shm,
                 offset,
                 width,
                 height,
                 stride,
                 format,
             }) => {
-                let Some(pool) = self.pools.get(pool_id) else {
-                    return;
-                };
                 let total_bytes = (*stride as usize).saturating_mul(*height as usize);
-                if offset.saturating_add(total_bytes) > pool.shm.len() {
+                if offset.saturating_add(total_bytes) > shm.len() {
                     return;
                 }
                 // Zero-copy fd forwarding: dup the client's wl_shm_pool memfd directly and
                 // pass the exact buffer offset; wl_buffer::release waits for release_fence.
-                let Ok(dup_fd) = pool.shm.as_fd().try_clone_to_owned() else {
+                let Ok(dup_fd) = shm.as_fd().try_clone_to_owned() else {
                     return;
                 };
                 let Ok(dup_shm) = ShmMemfd::from_owned_fd(dup_fd, offset + total_bytes) else {
@@ -1924,6 +1942,7 @@ pub struct WaylandBridgeServer {
     compositor_path: PathBuf,
     parent_broker: BrokerClient,
     xkb_keymap: Vec<u8>,
+    altgr_is_mod5: bool,
     sessions: Vec<WaylandClientSession>,
 }
 
@@ -1933,6 +1952,27 @@ impl WaylandBridgeServer {
         broker_socket_path: &Path,
         compositor_socket_path: &Path,
     ) -> io::Result<Self> {
+        let layout = std::env::var("XKB_DEFAULT_LAYOUT").unwrap_or_else(|_| "us".to_owned());
+        let variant = std::env::var("XKB_DEFAULT_VARIANT").unwrap_or_default();
+        let options = std::env::var("XKB_DEFAULT_OPTIONS").unwrap_or_default();
+        Self::bind_with_keymap(
+            wayland_socket_path,
+            broker_socket_path,
+            compositor_socket_path,
+            &layout,
+            &variant,
+            &options,
+        )
+    }
+
+    pub fn bind_with_keymap(
+        wayland_socket_path: &Path,
+        broker_socket_path: &Path,
+        compositor_socket_path: &Path,
+        kb_layout: &str,
+        kb_variant: &str,
+        kb_options: &str,
+    ) -> io::Result<Self> {
         let mut parent_broker = BrokerClient::connect(broker_socket_path)?;
         parent_broker
             .authenticate()
@@ -1940,12 +1980,15 @@ impl WaylandBridgeServer {
 
         let listener = UnixStreamListener::bind(wayland_socket_path)?;
         listener.set_nonblocking(true)?;
+        let xkb_keymap = load_xkb_keymap_bytes(kb_layout, kb_variant, kb_options);
+        let altgr_is_mod5 = keymap_uses_level3_altgr(&xkb_keymap);
         Ok(Self {
             listener,
             broker_path: broker_socket_path.to_path_buf(),
             compositor_path: compositor_socket_path.to_path_buf(),
             parent_broker,
-            xkb_keymap: load_xkb_keymap_bytes(),
+            xkb_keymap,
+            altgr_is_mod5,
             sessions: Vec::new(),
         })
     }
@@ -2084,6 +2127,7 @@ impl WaylandBridgeServer {
             output_width,
             output_height,
             xkb_keymap: self.xkb_keymap.clone(),
+            altgr_is_mod5: self.altgr_is_mod5,
             aether_cc: cc,
             aether_identity: sub_id,
             aether_surf_cap,

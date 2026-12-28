@@ -8,4 +8,4 @@ pub mod pty;
 pub mod vt;
 
 pub use pty::PtyShell;
-pub use vt::{TerminalGrid, evdev_key_to_ansi};
+pub use vt::{KeyboardLayout, TerminalGrid, evdev_key_to_ansi, evdev_key_to_ansi_layout};

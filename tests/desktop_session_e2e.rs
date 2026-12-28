@@ -1278,3 +1278,194 @@ fn wayland_bridge_forwards_empty_input_region_subsurface_and_scales_hidpi_pointe
     assert!(comp.wait().unwrap().success());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn xwayland_destroyed_shm_pool_buffer_renders_and_german_keymap_loads() {
+    let pid = std::process::id();
+    let dir = std::env::temp_dir().join(format!("aether-wl-xwl-de-e2e-{pid}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let comp_sock = dir.join("compositor.sock");
+    let ctrl_sock = dir.join("control.sock");
+    let broker_sock = dir.join("broker.sock");
+    let trusted_sock = dir.join("trusted.sock");
+    let wl_sock = dir.join("wayland-0");
+
+    let mut comp = Command::new(env!("CARGO_BIN_EXE_aether-compositord"))
+        .args([
+            "--compositor-socket",
+            comp_sock.to_str().unwrap(),
+            "--control-socket",
+            ctrl_sock.to_str().unwrap(),
+            "--width",
+            "320",
+            "--height",
+            "240",
+            "--tick-ms",
+            "5",
+        ])
+        .spawn()
+        .expect("spawn compositord");
+    wait_for_socket(&ctrl_sock, Duration::from_secs(2));
+    wait_for_socket(&comp_sock, Duration::from_secs(2));
+
+    let mut broker = Command::new(env!("CARGO_BIN_EXE_aether-brokerd"))
+        .args([
+            "--broker-socket",
+            broker_sock.to_str().unwrap(),
+            "--control-socket",
+            ctrl_sock.to_str().unwrap(),
+            "--trusted-socket",
+            trusted_sock.to_str().unwrap(),
+        ])
+        .spawn()
+        .expect("spawn brokerd");
+    wait_for_socket(&broker_sock, Duration::from_secs(2));
+    wait_for_socket(&trusted_sock, Duration::from_secs(2));
+
+    let mut bridge = Command::new(env!("CARGO_BIN_EXE_aether-wayland-bridge"))
+        .args([
+            "--wayland-socket",
+            wl_sock.to_str().unwrap(),
+            "--broker-socket",
+            broker_sock.to_str().unwrap(),
+            "--compositor-socket",
+            comp_sock.to_str().unwrap(),
+            "--kb-layout",
+            "de",
+            "--kb-variant",
+            "nodeadkeys",
+        ])
+        .spawn()
+        .expect("spawn wayland-bridge");
+    wait_for_socket(&wl_sock, Duration::from_secs(2));
+
+    let mut bc = BrokerClient::connect(&broker_sock).unwrap();
+    let mut cc = CompositorClient::connect(&comp_sock).unwrap();
+    let (_, tok) = bc.authenticate().unwrap();
+    let (_, _, cap_out_tok) = bc
+        .request_capability(CapabilityScope::CaptureOutput, 400)
+        .unwrap();
+    thread::sleep(Duration::from_millis(20));
+    cc.hello(tok).unwrap();
+    let cap_out_h = cc.activate_capability(cap_out_tok).unwrap();
+
+    let wl = UnixStreamFd::connect(&wl_sock).unwrap();
+    let mut b = Vec::new();
+    wl_put_u32(&mut b, 2);
+    wl.send_bytes(&wl_encode_msg(WL_DISPLAY_ID, 1, &b), &[])
+        .unwrap();
+
+    for (name, iface, ver, id) in [
+        (GLOBAL_WL_COMPOSITOR, "wl_compositor", 4u32, 3u32),
+        (GLOBAL_WL_SHM, "wl_shm", 1, 4),
+        (GLOBAL_XDG_WM_BASE, "xdg_wm_base", 2, 5),
+        (GLOBAL_WL_SEAT, "wl_seat", 5, 6),
+    ] {
+        let mut args = Vec::new();
+        wl_put_u32(&mut args, name);
+        wl_put_str(&mut args, iface);
+        wl_put_u32(&mut args, ver);
+        wl_put_u32(&mut args, id);
+        wl.send_bytes(&wl_encode_msg(2, 0, &args), &[]).unwrap();
+    }
+
+    // Request keyboard(7) to inspect German nodeadkeys XKB keymap.
+    let mut b = Vec::new();
+    wl_put_u32(&mut b, 7);
+    wl.send_bytes(&wl_encode_msg(6, 1, &b), &[]).unwrap();
+
+    // Create wl_surface(8), xdg_surface(9), xdg_toplevel(10).
+    let mut b = Vec::new();
+    wl_put_u32(&mut b, 8);
+    wl.send_bytes(&wl_encode_msg(3, 0, &b), &[]).unwrap();
+    let mut b = Vec::new();
+    wl_put_u32(&mut b, 9);
+    wl_put_u32(&mut b, 8);
+    wl.send_bytes(&wl_encode_msg(5, 2, &b), &[]).unwrap();
+    let mut b = Vec::new();
+    wl_put_u32(&mut b, 10);
+    wl.send_bytes(&wl_encode_msg(9, 1, &b), &[]).unwrap();
+
+    // Xwayland pattern: create pool(11) -> create buffer(12) -> DESTROY pool(11) -> attach(12) -> commit()!
+    let shm = solid_shm_buffer(64, 64, 0xFF00_EE77).unwrap();
+    let mut b = Vec::new();
+    wl_put_u32(&mut b, 11);
+    wl_put_i32(&mut b, (64 * 64 * 4) as i32);
+    wl.send_bytes(&wl_encode_msg(4, 0, &b), &[shm.as_fd()])
+        .unwrap();
+    let mut b = Vec::new();
+    wl_put_u32(&mut b, 12);
+    wl_put_i32(&mut b, 0);
+    wl_put_i32(&mut b, 64);
+    wl_put_i32(&mut b, 64);
+    wl_put_i32(&mut b, 64 * 4);
+    wl_put_u32(&mut b, WL_SHM_FORMAT_ARGB8888);
+    wl.send_bytes(&wl_encode_msg(11, 0, &b), &[]).unwrap();
+    wl.send_bytes(&wl_encode_msg(11, 1, &[]), &[]).unwrap(); // wl_shm_pool::destroy BEFORE commit!
+
+    let mut b = Vec::new();
+    wl_put_u32(&mut b, 12);
+    wl_put_i32(&mut b, 0);
+    wl_put_i32(&mut b, 0);
+    wl.send_bytes(&wl_encode_msg(8, 1, &b), &[]).unwrap();
+    wl.send_bytes(&wl_encode_msg(8, 6, &[]), &[]).unwrap();
+
+    // Sync barrier to receive keymap fd.
+    let mut b = Vec::new();
+    wl_put_u32(&mut b, 13);
+    wl.send_bytes(&wl_encode_msg(WL_DISPLAY_ID, 0, &b), &[])
+        .unwrap();
+
+    wl.set_nonblocking(true).unwrap();
+    let mut rx_fds = Vec::new();
+    let mut tmp = [0u8; 4096];
+    let mut fds_chunk = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline && rx_fds.is_empty() {
+        if wl.recv_bytes(&mut tmp, &mut fds_chunk).is_ok() {
+            rx_fds.extend(fds_chunk.drain(..));
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!rx_fds.is_empty(), "expected German XKB keymap fd");
+    let km = ShmMemfd::from_owned_fd(rx_fds.remove(0), 64).unwrap();
+    let km_map = km.map_read_only().unwrap();
+    let km_str = std::str::from_utf8(km_map.as_slice()).unwrap();
+    assert!(km_str.starts_with("xkb_keymap {"));
+    if km_str.contains("evdev_aliases") {
+        assert!(
+            km_str.contains("ISO_Level3_Shift") && km_str.contains("odiaeresis"),
+            "expected German nodeadkeys symbols in xkbcli keymap"
+        );
+    }
+
+    // Verify pixels from buffer whose wl_shm_pool was destroyed before commit appear on screen!
+    let px_deadline = Instant::now() + Duration::from_secs(2);
+    let mut visible = false;
+    while Instant::now() < px_deadline {
+        if let Ok(Some(frame)) = cc.poll_capture(cap_out_h) {
+            if frame.pixel(16, 16).unwrap() == 0xFF00_EE77 {
+                visible = true;
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        visible,
+        "buffer whose wl_shm_pool was destroyed before commit must still render"
+    );
+
+    drop(wl);
+    drop(cc);
+    drop(bc);
+    for child in [&bridge, &broker, &comp] {
+        send_sigterm(child.id()).unwrap();
+    }
+    assert!(bridge.wait().unwrap().success());
+    assert!(broker.wait().unwrap().success());
+    assert!(comp.wait().unwrap().success());
+    let _ = std::fs::remove_dir_all(&dir);
+}

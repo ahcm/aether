@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use aether_client::{BrokerClient, ClientError, CommitParams, CompositorClient};
 use aether_input::MOD_CTRL;
 use aether_term::font::{GLYPH_H, GLYPH_W};
-use aether_term::{PtyShell, TerminalGrid, evdev_key_to_ansi};
+use aether_term::{KeyboardLayout, PtyShell, TerminalGrid, evdev_key_to_ansi_layout};
 use aether_wire::{
     CapabilityScope, ColorMeta, Epoll, ErrorCode, InputEvent, ProtectionFlags, Rect, ShmMemfd,
     Stratum, Transform2D, install_termination_handler,
@@ -103,6 +103,7 @@ fn main() -> std::io::Result<()> {
         .create_surface(surf_cap, Stratum::Normal)
         .map_err(|e| std::io::Error::other(format!("{e:?}")))?;
 
+    let kb_layout = KeyboardLayout::from_env();
     let base_scale = default_scale(out_w, out_h);
     let mut font_scale = base_scale;
     let pad = 6 * base_scale.min(2);
@@ -173,7 +174,9 @@ fn main() -> std::io::Result<()> {
                         _ => {}
                     }
                 }
-                if let Some(seq) = evdev_key_to_ansi(keycode, modifiers, grid.app_cursor_keys) {
+                if let Some(seq) =
+                    evdev_key_to_ansi_layout(keycode, modifiers, grid.app_cursor_keys, kb_layout)
+                {
                     let _ = pty.write_input(&seq);
                 }
             }

@@ -15,10 +15,13 @@ use std::time::Duration;
 use aether_wayland_bridge::WaylandBridgeServer;
 use aether_wire::{Epoll, install_termination_handler};
 
-fn parse_args() -> (PathBuf, PathBuf, PathBuf) {
+fn parse_args() -> (PathBuf, PathBuf, PathBuf, String, String, String) {
     let mut wl_sock = PathBuf::from("/tmp/aether-wayland-0");
     let mut broker_sock = PathBuf::from("/tmp/aether-broker.sock");
     let mut comp_sock = PathBuf::from("/tmp/aether-compositor.sock");
+    let mut kb_layout = env::var("XKB_DEFAULT_LAYOUT").unwrap_or_else(|_| "us".to_owned());
+    let mut kb_variant = env::var("XKB_DEFAULT_VARIANT").unwrap_or_default();
+    let mut kb_options = env::var("XKB_DEFAULT_OPTIONS").unwrap_or_default();
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -37,21 +40,43 @@ fn parse_args() -> (PathBuf, PathBuf, PathBuf) {
                     comp_sock = PathBuf::from(v);
                 }
             }
+            "--kb-layout" => {
+                if let Some(v) = args.next() {
+                    kb_layout = v;
+                }
+            }
+            "--kb-variant" => {
+                if let Some(v) = args.next() {
+                    kb_variant = v;
+                }
+            }
+            "--kb-options" => {
+                if let Some(v) = args.next() {
+                    kb_options = v;
+                }
+            }
             _ => {}
         }
     }
-    (wl_sock, broker_sock, comp_sock)
+    (wl_sock, broker_sock, comp_sock, kb_layout, kb_variant, kb_options)
 }
 
 fn main() -> std::io::Result<()> {
-    let (wl_sock, broker_sock, comp_sock) = parse_args();
+    let (wl_sock, broker_sock, comp_sock, kb_layout, kb_variant, kb_options) = parse_args();
     let terminate = install_termination_handler();
 
     let mut server = loop {
         if terminate.load(Ordering::Acquire) {
             return Ok(());
         }
-        match WaylandBridgeServer::bind(&wl_sock, &broker_sock, &comp_sock) {
+        match WaylandBridgeServer::bind_with_keymap(
+            &wl_sock,
+            &broker_sock,
+            &comp_sock,
+            &kb_layout,
+            &kb_variant,
+            &kb_options,
+        ) {
             Ok(s) => break s,
             Err(_) => thread::sleep(Duration::from_millis(15)),
         }

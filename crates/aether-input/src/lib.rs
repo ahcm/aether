@@ -46,6 +46,7 @@ pub const MOD_SHIFT: u16 = 1 << 0;
 pub const MOD_CTRL: u16 = 1 << 1;
 pub const MOD_ALT: u16 = 1 << 2;
 pub const MOD_SUPER: u16 = 1 << 3;
+pub const MOD_ALTGR: u16 = 1 << 4;
 
 const O_NONBLOCK: i32 = 0o4000;
 
@@ -226,7 +227,9 @@ impl EvdevTranslator {
                 self.update_modifiers(ev.code, pressed);
 
                 // Detect Ctrl+Alt+Backspace (session kill) and Ctrl+Alt+F1..F12 (VT switch).
-                if pressed && (self.modifiers & (MOD_CTRL | MOD_ALT)) == (MOD_CTRL | MOD_ALT) {
+                let has_ctrl = (self.modifiers & MOD_CTRL) != 0;
+                let has_alt = (self.modifiers & (MOD_ALT | MOD_ALTGR)) != 0;
+                if pressed && has_ctrl && has_alt {
                     if ev.code == KEY_BACKSPACE {
                         out.push(InputAction::TerminateSession);
                         return;
@@ -279,8 +282,11 @@ impl EvdevTranslator {
         if (self.mod_keys & ((1 << 2) | (1 << 3))) != 0 {
             m |= MOD_CTRL;
         }
-        if (self.mod_keys & ((1 << 4) | (1 << 5))) != 0 {
+        if (self.mod_keys & (1 << 4)) != 0 {
             m |= MOD_ALT;
+        }
+        if (self.mod_keys & (1 << 5)) != 0 {
+            m |= MOD_ALTGR;
         }
         if (self.mod_keys & ((1 << 6) | (1 << 7))) != 0 {
             m |= MOD_SUPER;

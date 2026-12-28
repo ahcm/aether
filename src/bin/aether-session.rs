@@ -4,7 +4,7 @@
 //! `aether-brokerd`, `aether-shelld`, and `aether-wayland-bridge`.
 //!
 //! Usage:
-//!   aether-session [--runtime-dir <dir>] [--kms /dev/dri/card0] [--evdev-auto] [--width W] [--height H]
+//!   aether-session [--runtime-dir <dir>] [--kms /dev/dri/card0] [--evdev-auto] [--kb-layout de] [--kb-variant nodeadkeys] [--width W] [--height H]
 
 use std::env;
 use std::fs;
@@ -49,6 +49,9 @@ fn main() -> std::io::Result<()> {
     let mut exec_cmds: Vec<String> = Vec::new();
     let mut width = "1280".to_owned();
     let mut height = "720".to_owned();
+    let mut kb_layout = env::var("XKB_DEFAULT_LAYOUT").unwrap_or_else(|_| "us".to_owned());
+    let mut kb_variant = env::var("XKB_DEFAULT_VARIANT").unwrap_or_default();
+    let mut kb_options = env::var("XKB_DEFAULT_OPTIONS").unwrap_or_default();
 
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -79,6 +82,21 @@ fn main() -> std::io::Result<()> {
             "--height" => {
                 if let Some(v) = args.next() {
                     height = v;
+                }
+            }
+            "--kb-layout" => {
+                if let Some(v) = args.next() {
+                    kb_layout = v;
+                }
+            }
+            "--kb-variant" => {
+                if let Some(v) = args.next() {
+                    kb_variant = v;
+                }
+            }
+            "--kb-options" => {
+                if let Some(v) = args.next() {
+                    kb_options = v;
                 }
             }
             _ => {}
@@ -157,6 +175,9 @@ fn main() -> std::io::Result<()> {
                 "--runtime-dir",
                 runtime_dir.to_str().unwrap(),
             ])
+            .env("XKB_DEFAULT_LAYOUT", &kb_layout)
+            .env("XKB_DEFAULT_VARIANT", &kb_variant)
+            .env("XKB_DEFAULT_OPTIONS", &kb_options)
             .spawn()?,
     );
 
@@ -170,6 +191,12 @@ fn main() -> std::io::Result<()> {
                 broker_sock.to_str().unwrap(),
                 "--compositor-socket",
                 comp_sock.to_str().unwrap(),
+                "--kb-layout",
+                &kb_layout,
+                "--kb-variant",
+                &kb_variant,
+                "--kb-options",
+                &kb_options,
             ])
             .spawn()?,
     );
@@ -180,6 +207,11 @@ fn main() -> std::io::Result<()> {
     println!("  AETHER_COMPOSITOR_SOCKET={}", comp_sock.display());
     println!("  XDG_RUNTIME_DIR={}", runtime_dir.display());
     println!("  WAYLAND_DISPLAY=wayland-0");
+    println!(
+        "  Keyboard: layout={} variant={}",
+        kb_layout,
+        if kb_variant.is_empty() { "default" } else { &kb_variant }
+    );
     println!("  Hotkeys: Alt/Super + Enter (aether-term) | J/K (focus) | H/L (resize) | M (swap) | F (monocle) | Q (close) | PrtSc/Alt+P (screenshot)");
     println!("  Session: Ctrl+Alt+Backspace to exit | Ctrl+Alt+F1..F12 to switch VT");
 
@@ -199,6 +231,9 @@ fn main() -> std::io::Result<()> {
                 .env("WAYLAND_DISPLAY", "wayland-0")
                 .env("AETHER_BROKER_SOCKET", &broker_sock)
                 .env("AETHER_COMPOSITOR_SOCKET", &comp_sock)
+                .env("XKB_DEFAULT_LAYOUT", &kb_layout)
+                .env("XKB_DEFAULT_VARIANT", &kb_variant)
+                .env("XKB_DEFAULT_OPTIONS", &kb_options)
                 .spawn()
             {
                 Ok(child) => children.push(child),

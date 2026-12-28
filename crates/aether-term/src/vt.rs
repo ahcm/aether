@@ -3,7 +3,7 @@
 //! VT100/ANSI/xterm terminal grid, escape parser, ARGB8888 HiDPI renderer,
 //! and Linux evdev key-to-ANSI encoder.
 
-use aether_input::{MOD_ALT, MOD_CTRL, MOD_SHIFT};
+use aether_input::{MOD_ALT, MOD_ALTGR, MOD_CTRL, MOD_SHIFT};
 
 use crate::font::{GLYPH_H, GLYPH_W, glyph_8x12};
 
@@ -751,11 +751,45 @@ impl TerminalGrid {
     }
 }
 
-/// Translates Linux `evdev` keycodes + Aether modifier mask into ANSI/VT100 byte sequences.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyboardLayout {
+    Us,
+    DeNodeadkeys,
+}
+
+impl KeyboardLayout {
+    pub fn from_name(layout: &str) -> Self {
+        let primary = layout.split(',').next().unwrap_or("").trim();
+        if primary.eq_ignore_ascii_case("de") {
+            Self::DeNodeadkeys
+        } else {
+            Self::Us
+        }
+    }
+
+    pub fn from_env() -> Self {
+        let layout = std::env::var("XKB_DEFAULT_LAYOUT").unwrap_or_default();
+        Self::from_name(&layout)
+    }
+}
+
+/// Translates Linux `evdev` keycodes + Aether modifier mask into ANSI/UTF-8 byte sequences (US).
 pub fn evdev_key_to_ansi(keycode: u32, modifiers: u16, app_cursor: bool) -> Option<Vec<u8>> {
+    evdev_key_to_ansi_layout(keycode, modifiers, app_cursor, KeyboardLayout::Us)
+}
+
+/// Translates Linux `evdev` keycodes + Aether modifier mask into ANSI/UTF-8 byte sequences
+/// for the selected keyboard layout (US QWERTY or German `de(nodeadkeys)` with AltGr).
+pub fn evdev_key_to_ansi_layout(
+    keycode: u32,
+    modifiers: u16,
+    app_cursor: bool,
+    layout: KeyboardLayout,
+) -> Option<Vec<u8>> {
     let shift = (modifiers & MOD_SHIFT) != 0;
     let ctrl = (modifiers & MOD_CTRL) != 0;
     let alt = (modifiers & MOD_ALT) != 0;
+    let altgr = (modifiers & MOD_ALTGR) != 0;
 
     let special: Option<&[u8]> = match keycode {
         1 => Some(b"\x1b"),    // ESC
@@ -790,61 +824,115 @@ pub fn evdev_key_to_ansi(keycode: u32, modifiers: u16, app_cursor: bool) -> Opti
         return Some(seq.to_vec());
     }
 
-    let (normal, shifted) = match keycode {
-        2 => ('1', '!'),
-        3 => ('2', '@'),
-        4 => ('3', '#'),
-        5 => ('4', '$'),
-        6 => ('5', '%'),
-        7 => ('6', '^'),
-        8 => ('7', '&'),
-        9 => ('8', '*'),
-        10 => ('9', '('),
-        11 => ('0', ')'),
-        12 => ('-', '_'),
-        13 => ('=', '+'),
-        16 => ('q', 'Q'),
-        17 => ('w', 'W'),
-        18 => ('e', 'E'),
-        19 => ('r', 'R'),
-        20 => ('t', 'T'),
-        21 => ('y', 'Y'),
-        22 => ('u', 'U'),
-        23 => ('i', 'I'),
-        24 => ('o', 'O'),
-        25 => ('p', 'P'),
-        26 => ('[', '{'),
-        27 => (']', '}'),
-        30 => ('a', 'A'),
-        31 => ('s', 'S'),
-        32 => ('d', 'D'),
-        33 => ('f', 'F'),
-        34 => ('g', 'G'),
-        35 => ('h', 'H'),
-        36 => ('j', 'J'),
-        37 => ('k', 'K'),
-        38 => ('l', 'L'),
-        39 => (';', ':'),
-        40 => ('\'', '"'),
-        41 => ('`', '~'),
-        43 => ('\\', '|'),
-        44 => ('z', 'Z'),
-        45 => ('x', 'X'),
-        46 => ('c', 'C'),
-        47 => ('v', 'V'),
-        48 => ('b', 'B'),
-        49 => ('n', 'N'),
-        50 => ('m', 'M'),
-        51 => (',', '<'),
-        52 => ('.', '>'),
-        53 => ('/', '?'),
-        57 => (' ', ' '),
-        _ => return None,
+    let (normal, shifted, level3): (char, char, Option<char>) = match layout {
+        KeyboardLayout::Us => match keycode {
+            2 => ('1', '!', None),
+            3 => ('2', '@', None),
+            4 => ('3', '#', None),
+            5 => ('4', '$', None),
+            6 => ('5', '%', None),
+            7 => ('6', '^', None),
+            8 => ('7', '&', None),
+            9 => ('8', '*', None),
+            10 => ('9', '(', None),
+            11 => ('0', ')', None),
+            12 => ('-', '_', None),
+            13 => ('=', '+', None),
+            16 => ('q', 'Q', None),
+            17 => ('w', 'W', None),
+            18 => ('e', 'E', None),
+            19 => ('r', 'R', None),
+            20 => ('t', 'T', None),
+            21 => ('y', 'Y', None),
+            22 => ('u', 'U', None),
+            23 => ('i', 'I', None),
+            24 => ('o', 'O', None),
+            25 => ('p', 'P', None),
+            26 => ('[', '{', None),
+            27 => (']', '}', None),
+            30 => ('a', 'A', None),
+            31 => ('s', 'S', None),
+            32 => ('d', 'D', None),
+            33 => ('f', 'F', None),
+            34 => ('g', 'G', None),
+            35 => ('h', 'H', None),
+            36 => ('j', 'J', None),
+            37 => ('k', 'K', None),
+            38 => ('l', 'L', None),
+            39 => (';', ':', None),
+            40 => ('\'', '"', None),
+            41 => ('`', '~', None),
+            43 => ('\\', '|', None),
+            44 => ('z', 'Z', None),
+            45 => ('x', 'X', None),
+            46 => ('c', 'C', None),
+            47 => ('v', 'V', None),
+            48 => ('b', 'B', None),
+            49 => ('n', 'N', None),
+            50 => ('m', 'M', None),
+            51 => (',', '<', None),
+            52 => ('.', '>', None),
+            53 => ('/', '?', None),
+            57 => (' ', ' ', None),
+            86 => ('<', '>', None),
+            _ => return None,
+        },
+        KeyboardLayout::DeNodeadkeys => match keycode {
+            2 => ('1', '!', None),
+            3 => ('2', '"', Some('²')),
+            4 => ('3', '§', Some('³')),
+            5 => ('4', '$', None),
+            6 => ('5', '%', None),
+            7 => ('6', '&', None),
+            8 => ('7', '/', Some('{')),
+            9 => ('8', '(', Some('[')),
+            10 => ('9', ')', Some(']')),
+            11 => ('0', '=', Some('}')),
+            12 => ('ß', '?', Some('\\')),
+            13 => ('\'', '`', None),
+            16 => ('q', 'Q', Some('@')),
+            17 => ('w', 'W', None),
+            18 => ('e', 'E', Some('€')),
+            19 => ('r', 'R', None),
+            20 => ('t', 'T', None),
+            21 => ('z', 'Z', None),
+            22 => ('u', 'U', None),
+            23 => ('i', 'I', None),
+            24 => ('o', 'O', None),
+            25 => ('p', 'P', None),
+            26 => ('ü', 'Ü', None),
+            27 => ('+', '*', Some('~')),
+            30 => ('a', 'A', None),
+            31 => ('s', 'S', None),
+            32 => ('d', 'D', None),
+            33 => ('f', 'F', None),
+            34 => ('g', 'G', None),
+            35 => ('h', 'H', None),
+            36 => ('j', 'J', None),
+            37 => ('k', 'K', None),
+            38 => ('l', 'L', None),
+            39 => ('ö', 'Ö', None),
+            40 => ('ä', 'Ä', None),
+            41 => ('^', '°', None),
+            43 => ('#', '\'', None),
+            44 => ('y', 'Y', None),
+            45 => ('x', 'X', None),
+            46 => ('c', 'C', None),
+            47 => ('v', 'V', None),
+            48 => ('b', 'B', None),
+            49 => ('n', 'N', None),
+            50 => ('m', 'M', Some('µ')),
+            51 => (',', ';', None),
+            52 => ('.', ':', None),
+            53 => ('-', '_', None),
+            57 => (' ', ' ', None),
+            86 => ('<', '>', Some('|')),
+            _ => return None,
+        },
     };
 
-    let ch = if shift { shifted } else { normal };
-    let byte = if ctrl {
-        match normal {
+    if ctrl {
+        let byte = match normal {
             'a'..='z' => (normal as u8) - b'a' + 1,
             '[' | '3' => 0x1B,
             '\\' | '4' => 0x1C,
@@ -852,17 +940,26 @@ pub fn evdev_key_to_ansi(keycode: u32, modifiers: u16, app_cursor: bool) -> Opti
             '6' => 0x1E,
             '-' | '/' | '7' => 0x1F,
             ' ' | '2' => 0x00,
-            _ => ch as u8,
-        }
+            _ => normal as u8,
+        };
+        return Some(if alt { vec![0x1B, byte] } else { vec![byte] });
+    }
+
+    let ch = if altgr {
+        level3.unwrap_or(normal)
+    } else if shift {
+        shifted
     } else {
-        ch as u8
+        normal
     };
 
-    if alt {
-        Some(vec![0x1B, byte])
-    } else {
-        Some(vec![byte])
+    let mut out = Vec::with_capacity(5);
+    if alt && !altgr {
+        out.push(0x1B);
     }
+    let mut utf8 = [0u8; 4];
+    out.extend_from_slice(ch.encode_utf8(&mut utf8).as_bytes());
+    Some(out)
 }
 
 #[cfg(test)]
@@ -887,5 +984,18 @@ mod tests {
         assert_eq!(evdev_key_to_ansi(46, MOD_CTRL, false), Some(vec![0x03]));
         assert_eq!(evdev_key_to_ansi(103, 0, false), Some(b"\x1b[A".to_vec()));
         assert_eq!(evdev_key_to_ansi(30, MOD_SHIFT, false), Some(vec![b'A']));
+
+        // German de(nodeadkeys): Y/Z swap, AltGr @ { | \, umlauts, no dead accent.
+        let de = KeyboardLayout::DeNodeadkeys;
+        assert_eq!(evdev_key_to_ansi_layout(21, 0, false, de), Some(b"z".to_vec()));
+        assert_eq!(evdev_key_to_ansi_layout(44, 0, false, de), Some(b"y".to_vec()));
+        assert_eq!(evdev_key_to_ansi_layout(16, MOD_ALTGR, false, de), Some(b"@".to_vec()));
+        assert_eq!(evdev_key_to_ansi_layout(8, MOD_ALTGR, false, de), Some(b"{".to_vec()));
+        assert_eq!(evdev_key_to_ansi_layout(86, MOD_ALTGR, false, de), Some(b"|".to_vec()));
+        assert_eq!(evdev_key_to_ansi_layout(12, MOD_ALTGR, false, de), Some(b"\\".to_vec()));
+        assert_eq!(
+            evdev_key_to_ansi_layout(26, 0, false, de),
+            Some("ü".as_bytes().to_vec())
+        );
     }
 }
