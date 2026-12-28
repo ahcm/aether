@@ -183,6 +183,7 @@ enum WlObject {
     XdgPositioner,
     XdgSurface { wl_surface_id: u32 },
     XdgToplevel { xdg_surface_id: u32, wl_surface_id: u32 },
+    XdgPopup { xdg_surface_id: u32, wl_surface_id: u32 },
     Seat,
     Pointer,
     Keyboard,
@@ -268,6 +269,7 @@ struct WaylandClientSession {
     aether_to_wl_surface: HashMap<u64, u32>,
     pointer_id: Option<u32>,
     keyboard_id: Option<u32>,
+    seat_version: u32,
     pointer_entered_surface: Option<u32>,
     keyboard_entered_surface: Option<u32>,
     output_id: Option<u32>,
@@ -371,6 +373,14 @@ impl WaylandClientSession {
             .map(|(&id, _)| id)
     }
 
+    fn send_pointer_frame(&self, pid: u32) {
+        // wl_pointer::frame was added in wl_seat version 5; emitting it to v1..v4 clients
+        // overflows their wl_pointer_listener vtable in libwayland-client.
+        if self.seat_version >= 5 {
+            self.send_event(pid, 5, &[]);
+        }
+    }
+
     fn ensure_pointer_entered(&mut self, wl_sid: u32, x: i32, y: i32) {
         let Some(pid) = self.pointer_id else {
             return;
@@ -394,7 +404,7 @@ impl WaylandClientSession {
         wl_put_i32(&mut enter, x << 8);
         wl_put_i32(&mut enter, y << 8);
         self.send_event(pid, 0, &enter); // wl_pointer::enter
-        self.send_event(pid, 5, &[]); // wl_pointer::frame
+        self.send_pointer_frame(pid);
         self.pointer_entered_surface = Some(wl_sid);
     }
 
@@ -650,7 +660,7 @@ impl WaylandClientSession {
                         wl_put_i32(&mut args, x << 8);
                         wl_put_i32(&mut args, y << 8);
                         self.send_event(pid, 2, &args);
-                        self.send_event(pid, 5, &[]);
+                        self.send_pointer_frame(pid);
                     }
                 }
                 InputEvent::PointerButton { button, pressed } => {
@@ -665,7 +675,7 @@ impl WaylandClientSession {
                         wl_put_u32(&mut args, button);
                         wl_put_u32(&mut args, u32::from(pressed));
                         self.send_event(pid, 3, &args);
-                        self.send_event(pid, 5, &[]);
+                        self.send_pointer_frame(pid);
                     }
                 }
                 InputEvent::Key {
@@ -788,7 +798,7 @@ impl WaylandClientSession {
             (WlObject::Registry, 0) => {
                 let Some(name) = wl_get_u32(payload, &mut off) else { return };
                 let Some(_iface) = wl_get_str(payload, &mut off) else { return };
-                let Some(_ver) = wl_get_u32(payload, &mut off) else { return };
+                let Some(ver) = wl_get_u32(payload, &mut off) else { return };
                 let Some(new_id) = wl_get_u32(payload, &mut off) else { return };
                 match name {
                     GLOBAL_WL_COMPOSITOR => {
@@ -810,16 +820,20 @@ impl WaylandClientSession {
                     }
                     GLOBAL_WL_SEAT => {
                         self.objects.insert(new_id, WlObject::Seat);
+                        self.seat_version = ver.clamp(1, 5);
                         let mut caps = Vec::new();
                         wl_put_u32(&mut caps, 1 | 2);
                         self.send_event(new_id, 0, &caps);
-                        let mut sname = Vec::new();
-                        wl_put_str(&mut sname, "aether-seat0");
-                        self.send_event(new_id, 1, &sname);
+                        if self.seat_version >= 2 {
+                            let mut sname = Vec::new();
+                            wl_put_str(&mut sname, "aether-seat0");
+                            self.send_event(new_id, 1, &sname);
+                        }
                     }
                     GLOBAL_WL_OUTPUT => {
                         self.objects.insert(new_id, WlObject::Output);
                         self.output_id = Some(new_id);
+                        let out_ver = ver.clamp(1, 4);
                         let mut g = Vec::new();
                         wl_put_i32(&mut g, 0);
                         wl_put_i32(&mut g, 0);
@@ -838,32 +852,41 @@ impl WaylandClientSession {
                         wl_put_i32(&mut m, 60_000);
                         self.send_event(new_id, 1, &m);
 
-                        let mut sc = Vec::new();
-                        wl_put_i32(&mut sc, self.output_scale() as i32);
-                        self.send_event(new_id, 3, &sc);
-                        let mut nm = Vec::new();
-                        wl_put_str(&mut nm, "AETHER-1");
-                        self.send_event(new_id, 4, &nm);
-                        let mut desc = Vec::new();
-                        wl_put_str(&mut desc, "Aether Display Output");
-                        self.send_event(new_id, 5, &desc);
-                        self.send_event(new_id, 2, &[]);
+                        if out_ver >= 2 {
+                            let mut sc = Vec::new();
+                            wl_put_i32(&mut sc, self.output_scale() as i32);
+                            self.send_event(new_id, 3, &sc);
+                        }
+                        if out_ver >= 4 {
+                            let mut nm = Vec::new();
+                            wl_put_str(&mut nm, "AETHER-1");
+                            self.send_event(new_id, 4, &nm);
+                            let mut desc = Vec::new();
+                            wl_put_str(&mut desc, "Aether Display Output");
+                            self.send_event(new_id, 5, &desc);
+                        }
+                        if out_ver >= 2 {
+                            self.send_event(new_id, 2, &[]);
+                        }
                     }
                     GLOBAL_ZXDG_DECORATION_MANAGER => {
                         self.objects.insert(new_id, WlObject::DecorationManager);
                     }
                     GLOBAL_ZWP_LINUX_DMABUF => {
                         self.objects.insert(new_id, WlObject::LinuxDmabuf);
+                        let dma_ver = ver.clamp(1, 3);
                         let caps = Self::supported_dmabuf_caps();
                         for pair in caps.supported {
                             let mut f = Vec::new();
                             wl_put_u32(&mut f, pair.fourcc);
                             self.send_event(new_id, 0, &f);
-                            let mut m = Vec::new();
-                            wl_put_u32(&mut m, pair.fourcc);
-                            wl_put_u32(&mut m, (pair.modifier >> 32) as u32);
-                            wl_put_u32(&mut m, pair.modifier as u32);
-                            self.send_event(new_id, 1, &m);
+                            if dma_ver >= 3 {
+                                let mut m = Vec::new();
+                                wl_put_u32(&mut m, pair.fourcc);
+                                wl_put_u32(&mut m, (pair.modifier >> 32) as u32);
+                                wl_put_u32(&mut m, pair.modifier as u32);
+                                self.send_event(new_id, 1, &m);
+                            }
                         }
                     }
                     GLOBAL_WL_DATA_DEVICE_MANAGER => {
@@ -906,6 +929,11 @@ impl WaylandClientSession {
                 if let Some(rid) = wl_get_u32(payload, &mut off) {
                     self.objects.insert(rid, WlObject::Region);
                 }
+            }
+            // wl_subcompositor::destroy()
+            (WlObject::Subcompositor, 0) => {
+                self.objects.remove(&obj_id);
+                self.send_delete_id(obj_id);
             }
             // wl_subcompositor::get_subsurface(id, surface, parent)
             (WlObject::Subcompositor, 1) => {
@@ -1012,7 +1040,7 @@ impl WaylandClientSession {
                         wl_put_u32(&mut leave, serial);
                         wl_put_u32(&mut leave, obj_id);
                         self.send_event(pid, 1, &leave);
-                        self.send_event(pid, 5, &[]);
+                        self.send_pointer_frame(pid);
                     }
                     self.pointer_entered_surface = None;
                 }
@@ -1128,6 +1156,35 @@ impl WaylandClientSession {
                     self.send_toplevel_configure(wl_surface_id, None);
                 }
             }
+            // xdg_surface::get_popup(id, parent, positioner)
+            (WlObject::XdgSurface { wl_surface_id }, 2) => {
+                if let Some(popup_id) = wl_get_u32(payload, &mut off) {
+                    let _parent_xdg = wl_get_u32(payload, &mut off);
+                    let _pos = wl_get_u32(payload, &mut off);
+                    self.objects.insert(
+                        popup_id,
+                        WlObject::XdgPopup {
+                            xdg_surface_id: obj_id,
+                            wl_surface_id,
+                        },
+                    );
+                    let mut pcfg = Vec::new();
+                    wl_put_i32(&mut pcfg, 0);
+                    wl_put_i32(&mut pcfg, 0);
+                    wl_put_i32(&mut pcfg, 240);
+                    wl_put_i32(&mut pcfg, 200);
+                    self.send_event(popup_id, 0, &pcfg); // xdg_popup::configure
+                    let serial = self.next_serial();
+                    let mut scfg = Vec::new();
+                    wl_put_u32(&mut scfg, serial);
+                    self.send_event(obj_id, 0, &scfg); // xdg_surface::configure
+                }
+            }
+            // xdg_popup::destroy()
+            (WlObject::XdgPopup { .. }, 0) => {
+                self.objects.remove(&obj_id);
+                self.send_delete_id(obj_id);
+            }
             // xdg_surface::ack_configure(serial)
             (WlObject::XdgSurface { wl_surface_id }, 4) => {
                 let _serial = wl_get_u32(payload, &mut off);
@@ -1146,6 +1203,11 @@ impl WaylandClientSession {
                 self.objects.remove(&obj_id);
                 self.send_delete_id(obj_id);
             }
+            // zxdg_decoration_manager_v1::destroy()
+            (WlObject::DecorationManager, 0) => {
+                self.objects.remove(&obj_id);
+                self.send_delete_id(obj_id);
+            }
             // zxdg_decoration_manager_v1::get_toplevel_decoration(id, toplevel)
             (WlObject::DecorationManager, 1) => {
                 if let (Some(dec_id), Some(_top_id)) =
@@ -1161,6 +1223,11 @@ impl WaylandClientSession {
                 let mut args = Vec::new();
                 wl_put_u32(&mut args, ZXDG_DECORATION_MODE_SERVER_SIDE);
                 self.send_event(obj_id, 0, &args);
+            }
+            // zwp_linux_dmabuf_v1::destroy()
+            (WlObject::LinuxDmabuf, 0) => {
+                self.objects.remove(&obj_id);
+                self.send_delete_id(obj_id);
             }
             // zwp_linux_dmabuf_v1::create_params(params_id)
             (WlObject::LinuxDmabuf, 1) => {
@@ -1264,10 +1331,12 @@ impl WaylandClientSession {
                         wl_put_u32(&mut args, self.xkb_keymap.len() as u32);
                         self.send_event_with_fd(kid, 0, &args, shm.as_fd());
                     }
-                    let mut rep = Vec::new();
-                    wl_put_i32(&mut rep, 25);
-                    wl_put_i32(&mut rep, 400);
-                    self.send_event(kid, 5, &rep);
+                    if self.seat_version >= 4 {
+                        let mut rep = Vec::new();
+                        wl_put_i32(&mut rep, 25);
+                        wl_put_i32(&mut rep, 400);
+                        self.send_event(kid, 5, &rep);
+                    }
                     if let Some(top_wl) = self.resolve_toplevel_wl_surface(0) {
                         self.ensure_keyboard_entered(top_wl);
                     }
@@ -1396,9 +1465,14 @@ impl WaylandClientSession {
         let Ok(shm) = ShmMemfd::from_owned_fd(fd, needed) else {
             return false;
         };
+        let normalized_mod = if params.modifier == 0x00FF_FFFF_FFFF_FFFF {
+            modifier::LINEAR
+        } else {
+            params.modifier
+        };
         let desc = DmaBufDesc {
             fourcc: fourcc_code,
-            modifier: params.modifier,
+            modifier: normalized_mod,
             width: w,
             height: h,
             planes: vec![DmaBufPlane {
@@ -1748,6 +1822,7 @@ impl WaylandBridgeServer {
             aether_to_wl_surface: HashMap::new(),
             pointer_id: None,
             keyboard_id: None,
+            seat_version: 5,
             pointer_entered_surface: None,
             keyboard_entered_surface: None,
             output_id: None,

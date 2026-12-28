@@ -933,3 +933,139 @@ fn wm_focus_layout_query_and_close_surface_protocol() {
     assert!(comp.wait().unwrap().success());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn wayland_bridge_respects_bound_output_and_seat_versions() {
+    let pid = std::process::id();
+    let dir = std::env::temp_dir().join(format!("aether-wl-ver-e2e-{pid}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let comp_sock = dir.join("compositor.sock");
+    let ctrl_sock = dir.join("control.sock");
+    let broker_sock = dir.join("broker.sock");
+    let trusted_sock = dir.join("trusted.sock");
+    let wl_sock = dir.join("wayland-0");
+
+    let mut comp = Command::new(env!("CARGO_BIN_EXE_aether-compositord"))
+        .args([
+            "--compositor-socket",
+            comp_sock.to_str().unwrap(),
+            "--control-socket",
+            ctrl_sock.to_str().unwrap(),
+            "--width",
+            "320",
+            "--height",
+            "240",
+            "--tick-ms",
+            "5",
+        ])
+        .spawn()
+        .expect("spawn compositord");
+    wait_for_socket(&ctrl_sock, Duration::from_secs(2));
+    wait_for_socket(&comp_sock, Duration::from_secs(2));
+
+    let mut broker = Command::new(env!("CARGO_BIN_EXE_aether-brokerd"))
+        .args([
+            "--broker-socket",
+            broker_sock.to_str().unwrap(),
+            "--control-socket",
+            ctrl_sock.to_str().unwrap(),
+            "--trusted-socket",
+            trusted_sock.to_str().unwrap(),
+        ])
+        .spawn()
+        .expect("spawn brokerd");
+    wait_for_socket(&broker_sock, Duration::from_secs(2));
+    wait_for_socket(&trusted_sock, Duration::from_secs(2));
+
+    let mut bridge = Command::new(env!("CARGO_BIN_EXE_aether-wayland-bridge"))
+        .args([
+            "--wayland-socket",
+            wl_sock.to_str().unwrap(),
+            "--broker-socket",
+            broker_sock.to_str().unwrap(),
+            "--compositor-socket",
+            comp_sock.to_str().unwrap(),
+        ])
+        .spawn()
+        .expect("spawn wayland-bridge");
+    wait_for_socket(&wl_sock, Duration::from_secs(2));
+
+    // Bind wl_output at v2 (like GTK3/Firefox) and wl_seat at v3, then sync barrier.
+    let wl = UnixStreamFd::connect(&wl_sock).unwrap();
+    let mut b = Vec::new();
+    wl_put_u32(&mut b, 2);
+    wl.send_bytes(&wl_encode_msg(WL_DISPLAY_ID, 1, &b), &[])
+        .unwrap();
+
+    for (name, iface, ver, id) in [
+        (GLOBAL_WL_OUTPUT, "wl_output", 2u32, 3u32),
+        (GLOBAL_WL_SEAT, "wl_seat", 3u32, 4u32),
+    ] {
+        let mut args = Vec::new();
+        wl_put_u32(&mut args, name);
+        wl_put_str(&mut args, iface);
+        wl_put_u32(&mut args, ver);
+        wl_put_u32(&mut args, id);
+        wl.send_bytes(&wl_encode_msg(2, 0, &args), &[]).unwrap();
+    }
+    // wl_seat::get_keyboard(5), then wl_display::sync(6).
+    let mut b = Vec::new();
+    wl_put_u32(&mut b, 5);
+    wl.send_bytes(&wl_encode_msg(4, 1, &b), &[]).unwrap();
+    let mut b = Vec::new();
+    wl_put_u32(&mut b, 6);
+    wl.send_bytes(&wl_encode_msg(WL_DISPLAY_ID, 0, &b), &[])
+        .unwrap();
+
+    wl.set_nonblocking(true).unwrap();
+    let mut rx = Vec::new();
+    let mut tmp = [0u8; 4096];
+    let mut fds = Vec::new();
+    let mut events: Vec<(u32, u16)> = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        match wl.recv_bytes(&mut tmp, &mut fds) {
+            Ok(n) if n > 0 => rx.extend_from_slice(&tmp[..n]),
+            _ => thread::sleep(Duration::from_millis(5)),
+        }
+        while rx.len() >= 8 {
+            let oid = u32::from_le_bytes(rx[0..4].try_into().unwrap());
+            let w1 = u32::from_le_bytes(rx[4..8].try_into().unwrap());
+            let op = (w1 & 0xFFFF) as u16;
+            let sz = (w1 >> 16) as usize;
+            if rx.len() < sz {
+                break;
+            }
+            events.push((oid, op));
+            rx.drain(..sz);
+        }
+        if events.iter().any(|&(o, op)| o == 6 && op == 0) {
+            break;
+        }
+    }
+
+    // wl_output(3) bound at v2 must NOT receive v4 events name(4) or description(5).
+    assert!(events.contains(&(3, 0))); // geometry
+    assert!(events.contains(&(3, 1))); // mode
+    assert!(events.contains(&(3, 2))); // done
+    assert!(events.contains(&(3, 3))); // scale
+    assert!(!events.contains(&(3, 4)), "v4 wl_output::name sent to v2 client");
+    assert!(!events.contains(&(3, 5)), "v4 wl_output::description sent to v2 client");
+    // wl_keyboard(5) under wl_seat v3 must NOT receive v4 repeat_info(5).
+    assert!(events.contains(&(5, 0))); // keymap
+    assert!(
+        !events.contains(&(5, 5)),
+        "v4 wl_keyboard::repeat_info sent to v3 seat client"
+    );
+
+    drop(wl);
+    for child in [&bridge, &broker, &comp] {
+        send_sigterm(child.id()).unwrap();
+    }
+    assert!(bridge.wait().unwrap().success());
+    assert!(broker.wait().unwrap().success());
+    assert!(comp.wait().unwrap().success());
+    let _ = std::fs::remove_dir_all(&dir);
+}
