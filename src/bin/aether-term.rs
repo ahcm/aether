@@ -41,6 +41,12 @@ const KEY_PAGEUP: u32 = 104;
 const KEY_PAGEDOWN: u32 = 109;
 const BTN_LEFT: u32 = 0x110;
 const BTN_MIDDLE: u32 = 0x112;
+const REPEAT_DELAY: Duration = Duration::from_millis(400);
+const REPEAT_INTERVAL: Duration = Duration::from_millis(40);
+
+fn is_modifier_keycode(kc: u32) -> bool {
+    matches!(kc, 29 | 42 | 54 | 56 | 58 | 97 | 100 | 125 | 126)
+}
 
 fn pixel_to_cell(
     x: i32,
@@ -167,9 +173,17 @@ fn main() -> std::io::Result<()> {
     let mut sel_dragged = false;
     let mut last_click: Option<(Instant, (usize, usize))> = None;
     let mut local_clipboard = String::new();
+    let mut held_key: Option<(u32, u16, Instant)> = None;
 
     while !terminate.load(Ordering::Acquire) {
-        let _ = epoll.wait(8);
+        let wait_ms = match held_key {
+            Some((_, _, next_at)) => next_at
+                .saturating_duration_since(Instant::now())
+                .as_millis()
+                .clamp(1, 8) as i32,
+            None => 8,
+        };
+        let _ = epoll.wait(wait_ms);
 
         // 1. Drain PTY output into VT100 grid.
         loop {
@@ -299,12 +313,22 @@ fn main() -> std::io::Result<()> {
                 }
                 InputEvent::Key {
                     keycode,
+                    modifiers: _,
+                    pressed: false,
+                } => {
+                    if held_key.is_some_and(|(kc, _, _)| kc == keycode) {
+                        held_key = None;
+                    }
+                }
+                InputEvent::Key {
+                    keycode,
                     modifiers,
                     pressed: true,
                 } => {
                     if (modifiers & MOD_CTRL) != 0 && (modifiers & MOD_SHIFT) != 0 {
                         match keycode {
                             KEY_C => {
+                                held_key = None;
                                 if let Some(text) = grid.selected_text() {
                                     local_clipboard = text.clone();
                                     if let Some(cw_h) = clip_write_h {
@@ -318,6 +342,7 @@ fn main() -> std::io::Result<()> {
                                 continue;
                             }
                             KEY_V => {
+                                held_key = None;
                                 let pasted = clip_read_h
                                     .and_then(|cr_h| cc.get_clipboard(cr_h).ok().flatten())
                                     .map(|(_, data)| data)
@@ -332,6 +357,9 @@ fn main() -> std::io::Result<()> {
                             }
                             _ => {}
                         }
+                    }
+                    if !is_modifier_keycode(keycode) {
+                        held_key = Some((keycode, modifiers, Instant::now() + REPEAT_DELAY));
                     }
                     if (modifiers & MOD_CTRL) != 0 {
                         let is_zoom_in = keycode == KEY_EQUAL
@@ -384,8 +412,70 @@ fn main() -> std::io::Result<()> {
                         let _ = pty.write_input(&seq);
                     }
                 }
-                _ => {}
             }
+        }
+
+        // 2b. Client-side key repeat (25 Hz after 400 ms delay) while a key is held and focused.
+        if focused {
+            if let Some((keycode, modifiers, mut next_at)) = held_key {
+                let now = Instant::now();
+                let mut repeated = 0u32;
+                while now >= next_at && repeated < 4 {
+                    repeated += 1;
+                    next_at += REPEAT_INTERVAL;
+                    if (modifiers & MOD_CTRL) != 0 {
+                        let is_zoom_in = keycode == KEY_EQUAL
+                            || keycode == KEY_KPPLUS
+                            || (is_de_layout && keycode == KEY_RIGHTBRACE);
+                        let is_zoom_out = keycode == KEY_MINUS
+                            || keycode == KEY_KPMINUS
+                            || (is_de_layout && keycode == KEY_SLASH);
+                        if is_zoom_in {
+                            font_scale = (font_scale + 1).min(6);
+                            scale_changed = true;
+                            continue;
+                        } else if is_zoom_out {
+                            font_scale = font_scale.saturating_sub(1).max(1);
+                            scale_changed = true;
+                            continue;
+                        }
+                    }
+                    if (modifiers & MOD_SHIFT) != 0 && (modifiers & MOD_CTRL) == 0 {
+                        match keycode {
+                            KEY_PAGEUP => {
+                                grid.scroll_view((grid.rows / 2).max(1) as i32);
+                                dirty = true;
+                                continue;
+                            }
+                            KEY_PAGEDOWN => {
+                                grid.scroll_view(-((grid.rows / 2).max(1) as i32));
+                                dirty = true;
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if let Some(seq) =
+                        evdev_key_to_ansi_layout(keycode, modifiers, grid.app_cursor_keys, kb_layout)
+                    {
+                        if grid.scroll_offset > 0 {
+                            grid.reset_scroll();
+                            dirty = true;
+                        }
+                        if grid.selection.is_some() {
+                            grid.clear_selection();
+                            dirty = true;
+                        }
+                        let _ = pty.write_input(&seq);
+                    }
+                }
+                if next_at <= now {
+                    next_at = now + REPEAT_INTERVAL;
+                }
+                held_key = Some((keycode, modifiers, next_at));
+            }
+        } else {
+            held_key = None;
         }
 
         // 3. Query compositor layout override / focus state / close status.

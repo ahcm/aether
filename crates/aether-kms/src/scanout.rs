@@ -42,6 +42,8 @@ pub struct KmsScanoutSink {
     crtc_id: u32,
     saved_crtc: DrmModeCrtc,
     mode: DrmModeModeInfo,
+    mm_width: u32,
+    mm_height: u32,
     preferred_hz: Option<u32>,
     available_hz: Vec<u32>,
     vrr_prop_id: Option<u32>,
@@ -148,7 +150,7 @@ impl KmsScanoutSink {
         let _ = node.set_client_cap(DRM_CLIENT_CAP_UNIVERSAL_PLANES, 1);
 
         let (crtcs, conns, _encs) = node.get_resources()?;
-        let mut selected: Option<(u32, u32, DrmModeModeInfo, Vec<u32>)> = None;
+        let mut selected: Option<(u32, u32, DrmModeModeInfo, u32, u32, Vec<u32>)> = None;
 
         for conn_id in conns {
             let (conn, modes, encoders) = node.get_connector(conn_id)?;
@@ -189,20 +191,31 @@ impl KmsScanoutSink {
                 }
             }
             if let Some(cid) = crtc_id {
-                selected = Some((conn_id, cid, mode, available_hz));
+                selected = Some((conn_id, cid, mode, conn.mm_width, conn.mm_height, available_hz));
                 break;
             }
         }
 
-        let (connector_id, crtc_id, mode, available_hz) = selected.ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::NotFound,
-                "no connected KMS connector with available CRTC",
-            )
-        })?;
+        let (connector_id, crtc_id, mode, raw_mm_w, raw_mm_h, available_hz) =
+            selected.ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "no connected KMS connector with available CRTC",
+                )
+            })?;
         let saved_crtc = node.get_crtc(crtc_id)?;
         let w = u32::from(mode.hdisplay);
         let h = u32::from(mode.vdisplay);
+        let mm_width = if raw_mm_w > 0 {
+            raw_mm_w
+        } else {
+            (w.saturating_mul(254) / 960).max(160)
+        };
+        let mm_height = if raw_mm_h > 0 {
+            raw_mm_h
+        } else {
+            (h.saturating_mul(254) / 960).max(90)
+        };
 
         let vrr_capable = node
             .find_object_property(connector_id, DRM_MODE_OBJECT_CONNECTOR, "vrr_capable")
@@ -225,6 +238,8 @@ impl KmsScanoutSink {
             crtc_id,
             saved_crtc,
             mode,
+            mm_width,
+            mm_height,
             preferred_hz,
             available_hz,
             vrr_prop_id,
@@ -243,6 +258,10 @@ impl KmsScanoutSink {
 
     pub fn refresh_mhz(&self) -> u32 {
         exact_mode_refresh_mhz(self.mode)
+    }
+
+    pub fn physical_size_mm(&self) -> (u32, u32) {
+        (self.mm_width, self.mm_height)
     }
 
     pub fn available_refresh_rates(&self) -> &[u32] {

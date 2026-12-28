@@ -7,6 +7,7 @@
 
 use std::env;
 use std::fs;
+use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::thread;
@@ -120,14 +121,25 @@ fn main() -> std::io::Result<()> {
     }
 
     let mut epoll = Epoll::create()?;
+    let mut last_watched_fds: Vec<i32> = Vec::new();
     while !terminate.load(Ordering::Acquire) {
         {
             let watched = server.watched_fds();
-            if let Err(e) = epoll.sync_fds(&watched) {
-                eprintln!("aether-wayland-bridge: epoll sync_fds error: {e}");
+            let raw_changed = watched.len() != last_watched_fds.len()
+                || watched
+                    .iter()
+                    .zip(last_watched_fds.iter())
+                    .any(|(fd, &prev)| fd.as_raw_fd() != prev);
+            if raw_changed {
+                if let Err(e) = epoll.sync_fds(&watched) {
+                    eprintln!("aether-wayland-bridge: epoll sync_fds error: {e}");
+                } else {
+                    last_watched_fds.clear();
+                    last_watched_fds.extend(watched.iter().map(|fd| fd.as_raw_fd()));
+                }
             }
         }
-        let wait_ms = if server.has_inflight_frames() { 1 } else { 8 };
+        let wait_ms = if server.has_inflight_frames() { 1 } else { 4 };
         let _ = epoll.wait(wait_ms);
         if let Err(e) = server.poll_once() {
             eprintln!("aether-wayland-bridge: poll_once error: {e}");

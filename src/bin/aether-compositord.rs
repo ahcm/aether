@@ -139,12 +139,15 @@ fn main() -> std::io::Result<()> {
         .refresh_hz
         .map(|hz| hz.max(1).saturating_mul(1_000))
         .unwrap_or(60_000);
+    let mut output_mm: Option<(u32, u32)> = None;
     let mut kms_sink: Option<KmsScanoutSink> = match args.kms_device {
         Some(ref path) => {
             let mut sink = KmsScanoutSink::open_with_refresh(path, args.refresh_hz)?;
             args.width = sink.width();
             args.height = sink.height();
             refresh_mhz = sink.refresh_mhz();
+            let (mm_w, mm_h) = sink.physical_size_mm();
+            output_mm = Some((mm_w, mm_h));
             let init_vrr = matches!(args.vrr_mode, VrrMode::On);
             let _ = sink.set_vrr_enabled(init_vrr);
             let avail: Vec<String> = sink
@@ -153,10 +156,12 @@ fn main() -> std::io::Result<()> {
                 .map(|hz| format!("{hz}Hz"))
                 .collect();
             eprintln!(
-                "aether-compositord: kms mode {}x{}@{}Hz (available: {}) vrr={} (capable={} active={})",
+                "aether-compositord: kms mode {}x{}@{}Hz ({}x{}mm, available: {}) vrr={} (capable={} active={})",
                 args.width,
                 args.height,
                 sink.refresh_hz(),
+                mm_w,
+                mm_h,
                 avail.join(", "),
                 args.vrr_mode.as_str(),
                 sink.vrr_capable(),
@@ -200,6 +205,10 @@ fn main() -> std::io::Result<()> {
     cfg.kms_direct_scanout = kms_sink.is_some() && !args.no_direct_scanout;
     cfg.fast_fullscreen_present = kms_sink.is_some();
     cfg.refresh_mhz = refresh_mhz;
+    if let Some((mm_w, mm_h)) = output_mm {
+        cfg.mm_width = mm_w;
+        cfg.mm_height = mm_h;
+    }
     cfg.frame_interval_ns = 1_000_000_000_000u64 / u64::from(refresh_mhz.max(1_000));
     let mut direct_scanout_active = false;
     let mut compositor =
@@ -416,6 +425,9 @@ fn main() -> std::io::Result<()> {
                         compositor.release_scanout_fences();
                     }
                 }
+                // Immediately service any client IPC (such as Wayland bridge poll_input/sync)
+                // that arrived while step_frame() or KMS present was executing.
+                let _ = compositor.poll_once()?;
             }
             next_frame += frame_period;
             if next_frame <= now {

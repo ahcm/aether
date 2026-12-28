@@ -735,6 +735,8 @@ pub enum CompositorMsg {
         output_width: u32,
         output_height: u32,
         output_refresh_mhz: u32,
+        output_mm_width: u32,
+        output_mm_height: u32,
     },
     /// Registers client-to-compositor request ring and compositor-to-client reply ring (2 memfds).
     RegisterShmRings {
@@ -903,11 +905,15 @@ impl CompositorMsg {
                 output_width,
                 output_height,
                 output_refresh_mhz,
+                output_mm_width,
+                output_mm_height,
             } => {
                 enc.put_u64(identity.0);
                 enc.put_u32(*output_width);
                 enc.put_u32(*output_height);
                 enc.put_u32(*output_refresh_mhz);
+                enc.put_u32(*output_mm_width);
+                enc.put_u32(*output_mm_height);
                 101u16
             }
             Self::RegisterShmRings {
@@ -1207,6 +1213,8 @@ impl CompositorMsg {
                 output_width: dec.get_u32()?,
                 output_height: dec.get_u32()?,
                 output_refresh_mhz: dec.get_u32()?,
+                output_mm_width: dec.get_u32()?,
+                output_mm_height: dec.get_u32()?,
             },
             102 => Self::ActivateCapability {
                 activation_token: dec.get_fixed::<16>()?,

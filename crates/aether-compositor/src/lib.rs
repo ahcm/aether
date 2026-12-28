@@ -53,6 +53,9 @@ pub struct CompositorConfig {
     pub fast_fullscreen_present: bool,
     /// Output refresh rate in millihertz (e.g. `144_000` for 144Hz, `60_000` for 60Hz).
     pub refresh_mhz: u32,
+    /// Physical output dimensions in millimeters from DRM connector EDID.
+    pub mm_width: u32,
+    pub mm_height: u32,
 }
 
 impl CompositorConfig {
@@ -78,6 +81,8 @@ impl CompositorConfig {
             kms_direct_scanout: false,
             fast_fullscreen_present: false,
             refresh_mhz: 60_000,
+            mm_width: (width.saturating_mul(254) / 960).max(160),
+            mm_height: (height.saturating_mul(254) / 960).max(90),
         }
     }
 }
@@ -1865,6 +1870,8 @@ impl HeadlessCompositor {
                         output_width: self.config.width,
                         output_height: self.config.height,
                         output_refresh_mhz: self.config.refresh_mhz,
+                        output_mm_width: self.config.mm_width,
+                        output_mm_height: self.config.mm_height,
                     },
                     Vec::new(),
                 )

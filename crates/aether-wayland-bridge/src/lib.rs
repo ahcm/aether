@@ -407,6 +407,7 @@ struct WaylandClientSession {
     data_device_id: Option<u32>,
     primary_device_id: Option<u32>,
     last_native_clip: Option<(String, Vec<u8>)>,
+    last_clip_poll: Instant,
     last_xkb_mods: u32,
     last_layout_poll: Instant,
     serial: u32,
@@ -415,6 +416,8 @@ struct WaylandClientSession {
     output_width: u32,
     output_height: u32,
     output_refresh_mhz: u32,
+    output_mm_width: u32,
+    output_mm_height: u32,
     session_scale: u32,
     client_comm: String,
     xkb_keymap: Vec<u8>,
@@ -1047,22 +1050,30 @@ impl WaylandClientSession {
             }
         }
 
-        // Propagate compositor tiling resizes, focus transitions, native clipboard updates, and WM close requests at 20Hz.
-        if self.last_layout_poll.elapsed() >= std::time::Duration::from_millis(50) {
+        // Propagate compositor tiling resizes, focus transitions, and WM close requests at ~12.5Hz.
+        if self.last_layout_poll.elapsed() >= std::time::Duration::from_millis(80) {
             self.last_layout_poll = Instant::now();
-            if let Some(cr_h) = self.aether_clip_read {
-                if self.data_device_id.is_some() || self.primary_device_id.is_some() {
-                    if let Ok(Some((mime, data))) = self.aether_cc.get_clipboard(cr_h) {
-                        if !data.starts_with(b"wl-selection:")
-                            && self.last_native_clip.as_ref() != Some(&(mime.clone(), data.clone()))
-                        {
-                            self.last_native_clip = Some((mime.clone(), data.clone()));
-                            self.push_inline_selection_offer(
-                                SelectionKind::Clipboard,
-                                &mime,
-                                data.clone(),
-                            );
-                            self.push_inline_selection_offer(SelectionKind::Primary, &mime, data);
+            if self.last_clip_poll.elapsed() >= std::time::Duration::from_millis(250) {
+                self.last_clip_poll = Instant::now();
+                if let Some(cr_h) = self.aether_clip_read {
+                    if self.data_device_id.is_some() || self.primary_device_id.is_some() {
+                        if let Ok(Some((mime, data))) = self.aether_cc.get_clipboard(cr_h) {
+                            if !data.starts_with(b"wl-selection:")
+                                && self.last_native_clip.as_ref()
+                                    != Some(&(mime.clone(), data.clone()))
+                            {
+                                self.last_native_clip = Some((mime.clone(), data.clone()));
+                                self.push_inline_selection_offer(
+                                    SelectionKind::Clipboard,
+                                    &mime,
+                                    data.clone(),
+                                );
+                                self.push_inline_selection_offer(
+                                    SelectionKind::Primary,
+                                    &mime,
+                                    data,
+                                );
+                            }
                         }
                     }
                 }
@@ -1474,8 +1485,8 @@ impl WaylandClientSession {
                         let mut g = Vec::new();
                         wl_put_i32(&mut g, 0);
                         wl_put_i32(&mut g, 0);
-                        wl_put_i32(&mut g, 340);
-                        wl_put_i32(&mut g, 190);
+                        wl_put_i32(&mut g, self.output_mm_width as i32);
+                        wl_put_i32(&mut g, self.output_mm_height as i32);
                         wl_put_i32(&mut g, 0);
                         wl_put_str(&mut g, "Aether");
                         wl_put_str(&mut g, "Aether-Display");
@@ -3332,6 +3343,8 @@ impl WaylandBridgeServer {
             }
         }
 
+        // Pass 1: service all Wayland sockets immediately so wl_display::sync (key repeat) and
+        // input/buffer requests are never stalled behind another session's compositor IPC.
         let mut xwm_cmds = Vec::new();
         let mut selection_events: Vec<(u64, SelectionCmd)> = Vec::new();
         let mut dead_session_ids: Vec<u64> = Vec::new();
@@ -3366,8 +3379,6 @@ impl WaylandBridgeServer {
                         }
                     }
                 }
-                s.poll_aether_feedback_and_input();
-                xwm_cmds.extend(s.xwm_out_cmds.drain(..));
                 let sid = s.session_id;
                 for cmd in s.selection_cmds.drain(..) {
                     selection_events.push((sid, cmd));
@@ -3377,6 +3388,12 @@ impl WaylandBridgeServer {
             }
             alive
         });
+
+        // Pass 2: poll compositor feedback, layout, and input delivery for active sessions.
+        for s in &mut self.sessions {
+            s.poll_aether_feedback_and_input();
+            xwm_cmds.extend(s.xwm_out_cmds.drain(..));
+        }
 
         for dead_id in dead_session_ids {
             if self
@@ -3576,6 +3593,7 @@ impl WaylandBridgeServer {
             )
         })?;
         let output_refresh_mhz = cc.output_refresh_mhz();
+        let (output_mm_width, output_mm_height) = cc.output_physical_mm();
 
         let mut activate_retry = |tok| -> Option<Handle> {
             for _ in 0..20 {
@@ -3637,6 +3655,7 @@ impl WaylandBridgeServer {
             data_device_id: None,
             primary_device_id: None,
             last_native_clip: None,
+            last_clip_poll: Instant::now() - std::time::Duration::from_secs(1),
             last_xkb_mods: 0,
             last_layout_poll: Instant::now() - std::time::Duration::from_secs(1),
             serial: 1,
@@ -3645,6 +3664,8 @@ impl WaylandBridgeServer {
             output_width,
             output_height,
             output_refresh_mhz,
+            output_mm_width,
+            output_mm_height,
             session_scale,
             client_comm,
             xkb_keymap: self.xkb_keymap.clone(),
