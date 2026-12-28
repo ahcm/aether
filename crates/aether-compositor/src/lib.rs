@@ -49,6 +49,10 @@ pub struct CompositorConfig {
     pub use_gpu_renderer: bool,
     /// When true, enables zero-copy KMS direct scanout bypass for full-output 1:1 DMA-BUF surfaces.
     pub kms_direct_scanout: bool,
+    /// When true, full-output opaque 1:1 surfaces bypass intermediate `framebuffer` copy on KMS present.
+    pub fast_fullscreen_present: bool,
+    /// Output refresh rate in millihertz (e.g. `144_000` for 144Hz, `60_000` for 60Hz).
+    pub refresh_mhz: u32,
 }
 
 impl CompositorConfig {
@@ -72,6 +76,8 @@ impl CompositorConfig {
             cursor_visible: false,
             use_gpu_renderer: false,
             kms_direct_scanout: false,
+            fast_fullscreen_present: false,
+            refresh_mhz: 60_000,
         }
     }
 }
@@ -217,6 +223,7 @@ pub struct HeadlessCompositor {
     dmabuf_importer: Option<VulkanDevice>,
     dmabuf_importer_probed: bool,
     direct_scanout_sid: Option<u64>,
+    fast_present_sid: Option<u64>,
     active_scanout_release: Option<SyncFence>,
     retiring_scanout_release: Option<SyncFence>,
     framebuffer_composited: bool,
@@ -274,6 +281,7 @@ impl HeadlessCompositor {
             dmabuf_importer: None,
             dmabuf_importer_probed: false,
             direct_scanout_sid: None,
+            fast_present_sid: None,
             active_scanout_release: None,
             retiring_scanout_release: None,
             framebuffer_composited: false,
@@ -478,7 +486,33 @@ impl HeadlessCompositor {
     }
 
     pub fn framebuffer(&self) -> &[u32] {
+        if let Some(sid) = self.fast_present_sid {
+            if let Some(l) = self.surfaces.get(&sid).and_then(|s| s.committed.as_ref()) {
+                return &l.pixels;
+            }
+        }
         &self.framebuffer
+    }
+
+    /// Returns `(pixels, optional_cursor_overlay)` for KMS scanout, bypassing the redundant
+    /// `surface.pixels -> framebuffer` 33 MB copy when a single full-output opaque 1:1 surface is active.
+    pub fn present_framebuffer(&self) -> (&[u32], Option<(i32, i32, u32)>) {
+        if let Some(sid) = self.fast_present_sid {
+            if let Some(l) = self.surfaces.get(&sid).and_then(|s| s.committed.as_ref()) {
+                let cursor = if self.config.cursor_visible {
+                    let ui_scale = if self.config.width >= 2560 || self.config.height >= 1600 {
+                        2
+                    } else {
+                        1
+                    };
+                    Some((self.pointer_x, self.pointer_y, ui_scale))
+                } else {
+                    None
+                };
+                return (&l.pixels, cursor);
+            }
+        }
+        (&self.framebuffer, None)
     }
 
     pub fn pixel(&self, x: u32, y: u32) -> u32 {
@@ -582,6 +616,24 @@ impl HeadlessCompositor {
                 }
                 if let Some(sid) = self.focused_surface_id {
                     self.deliver_input_to_surface(sid, InputEvent::PointerButton { button, pressed });
+                }
+            }
+            InputEvent::PointerAxis {
+                vertical,
+                horizontal,
+            } => {
+                let target = self
+                    .hit_test(self.pointer_x, self.pointer_y)
+                    .map(|(sid, _, _)| sid)
+                    .or(self.focused_surface_id);
+                if let Some(sid) = target {
+                    self.deliver_input_to_surface(
+                        sid,
+                        InputEvent::PointerAxis {
+                            vertical,
+                            horizontal,
+                        },
+                    );
                 }
             }
             InputEvent::Key {
@@ -1284,9 +1336,61 @@ impl HeadlessCompositor {
     }
 
     fn composite_current_frame(&mut self, capture_active: bool) {
+        self.fast_present_sid = None;
         let order = self.sorted_render_order();
         let out_w = self.config.width;
         let out_h = self.config.height;
+
+        // Fast fullscreen present path: when a single opaque 1:1 root surface covers the entire
+        // output with no visible overlays/popups/capture, skip copying 33 MB into `self.framebuffer`.
+        if self.config.fast_fullscreen_present && !capture_active && self.gpu_renderer.is_none() {
+            let out_rect = Rect {
+                x: 0,
+                y: 0,
+                width: out_w,
+                height: out_h,
+            };
+            let mut visible_sids = Vec::new();
+            for &(_, sid) in &order {
+                let (ox, oy) = self.effective_origin(sid);
+                let l = self.surfaces[&sid].committed.as_ref().unwrap();
+                let (dw, dh) = transformed_dims(l.width, l.height, l.transform);
+                let inter = intersect_rects(
+                    Rect {
+                        x: ox,
+                        y: oy,
+                        width: dw,
+                        height: dh,
+                    },
+                    out_rect,
+                );
+                if inter.width > 0 && inter.height > 0 {
+                    visible_sids.push(sid);
+                }
+            }
+            if visible_sids.len() == 1 {
+                let sid = visible_sids[0];
+                let s = &self.surfaces[&sid];
+                let l = s.committed.as_ref().unwrap();
+                let (ox, oy) = self.effective_origin(sid);
+                if s.parent.is_none()
+                    && s.stratum == Stratum::Normal
+                    && l.opaque
+                    && ox == 0
+                    && oy == 0
+                    && l.width == out_w
+                    && l.height == out_h
+                    && l.transform.scale_x_fp16 == 65_536
+                    && l.transform.scale_y_fp16 == 65_536
+                    && l.transform.rotation_deg == 0
+                    && l.clip.is_none()
+                {
+                    self.fast_present_sid = Some(sid);
+                    self.framebuffer_composited = true;
+                    return;
+                }
+            }
+        }
 
         let full_opaque_cover = order.iter().any(|&(_, sid)| {
             let s = &self.surfaces[&sid];
@@ -1535,6 +1639,7 @@ impl HeadlessCompositor {
                         identity,
                         output_width: self.config.width,
                         output_height: self.config.height,
+                        output_refresh_mhz: self.config.refresh_mhz,
                     },
                     Vec::new(),
                 )

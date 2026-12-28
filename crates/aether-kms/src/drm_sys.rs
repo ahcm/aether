@@ -385,6 +385,59 @@ impl DumbBufferMap {
             }
         }
     }
+
+    /// Stamps a crisp black-outlined white software cursor directly into mapped KMS scanout memory.
+    pub fn draw_cursor_overlay(
+        &mut self,
+        fb_w: u32,
+        fb_h: u32,
+        pitch: usize,
+        px: i32,
+        py: i32,
+        scale: u32,
+    ) {
+        const SPRITE: [&[u8; 9]; 12] = [
+            b"X........",
+            b"XX.......",
+            b"XWX......",
+            b"XWWX.....",
+            b"XWWWX....",
+            b"XWWWWX...",
+            b"XWWWWWX..",
+            b"XWWWWWWX.",
+            b"XWWWXXXX.",
+            b"XWWX.....",
+            b"XWX......",
+            b"XX.......",
+        ];
+        let s = scale.max(1) as i32;
+        let dst = self.as_mut_slice();
+        for (dy, row) in SPRITE.iter().enumerate() {
+            for sy in 0..s {
+                let y = py + (dy as i32) * s + sy;
+                if y < 0 || y >= fb_h as i32 {
+                    continue;
+                }
+                let row_off = (y as usize) * pitch;
+                for (dx, &ch) in row.iter().enumerate() {
+                    let color = match ch {
+                        b'X' => 0xFF00_0000u32.to_le_bytes(),
+                        b'W' => 0xFFFF_FFFFu32.to_le_bytes(),
+                        _ => continue,
+                    };
+                    for sx in 0..s {
+                        let x = px + (dx as i32) * s + sx;
+                        if x >= 0 && x < fb_w as i32 {
+                            let off = row_off + (x as usize) * 4;
+                            if off + 4 <= dst.len() {
+                                dst[off..off + 4].copy_from_slice(&color);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 impl Drop for DumbBufferMap {

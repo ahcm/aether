@@ -71,6 +71,7 @@ const VK_IMAGE_ASPECT_COLOR_BIT: u32 = 1;
 const VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT: u32 = 0x1;
 const VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT: u32 = 0x2;
 const VK_MEMORY_PROPERTY_HOST_COHERENT_BIT: u32 = 0x4;
+const VK_MEMORY_PROPERTY_HOST_CACHED_BIT: u32 = 0x8;
 const VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT: u32 = 0x2;
 const VK_COMMAND_BUFFER_LEVEL_PRIMARY: i32 = 0;
 const VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT: u32 = 0x1;
@@ -1148,8 +1149,10 @@ impl VulkanDevice {
             self.readback_ptr = ptr::null_mut();
         }
         let alloc_bytes = needed_bytes.next_power_of_two().max(4 * 1024 * 1024);
+        // Prefer HOST_CACHED system RAM for GPU->CPU DMA-BUF readback; uncached WC memory on
+        // NVIDIA/AMD is 10x-30x slower for CPU reads.
         let (buf, mem) =
-            self.create_host_buffer(alloc_bytes as u64, VK_BUFFER_USAGE_TRANSFER_DST_BIT)?;
+            self.create_host_readback_buffer(alloc_bytes as u64, VK_BUFFER_USAGE_TRANSFER_DST_BIT)?;
         let mut mapped: *mut c_void = ptr::null_mut();
         let rc = unsafe { (self.fns.map_mem)(self.device, mem, 0, alloc_bytes as u64, 0, &mut mapped) };
         if rc != VK_SUCCESS || mapped.is_null() {
@@ -1605,7 +1608,24 @@ impl VulkanDevice {
         }
     }
 
+    fn create_host_readback_buffer(
+        &self,
+        size: u64,
+        usage: u32,
+    ) -> io::Result<(VkBuffer, VkDeviceMemory)> {
+        self.create_host_buffer_with_flags(size, usage, true)
+    }
+
     fn create_host_buffer(&self, size: u64, usage: u32) -> io::Result<(VkBuffer, VkDeviceMemory)> {
+        self.create_host_buffer_with_flags(size, usage, false)
+    }
+
+    fn create_host_buffer_with_flags(
+        &self,
+        size: u64,
+        usage: u32,
+        prefer_cached: bool,
+    ) -> io::Result<(VkBuffer, VkDeviceMemory)> {
         let ci = VkBufferCreateInfo {
             s_type: VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
             p_next: ptr::null(),
@@ -1623,10 +1643,17 @@ impl VulkanDevice {
         }
         let mut req: VkMemoryRequirements = unsafe { zeroed() };
         unsafe { (self.fns.get_buf_mem_req)(self.device, buf, &mut req) };
-        let mem_idx = self.find_memory_type(
-            req.memory_type_bits,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-        )?;
+        let base_flags =
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        let mem_idx = if prefer_cached {
+            self.find_memory_type(
+                req.memory_type_bits,
+                base_flags | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+            )
+            .or_else(|_| self.find_memory_type(req.memory_type_bits, base_flags))?
+        } else {
+            self.find_memory_type(req.memory_type_bits, base_flags)?
+        };
         let alloc = VkMemoryAllocateInfo {
             s_type: VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
             p_next: ptr::null(),

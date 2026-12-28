@@ -188,6 +188,7 @@ pub struct CompositorClient {
     rx_buf: Vec<u8>,
     req_ring: Option<ShmRingProducer>,
     rep_ring: Option<ShmRingConsumer>,
+    output_refresh_mhz: u32,
 }
 
 impl CompositorClient {
@@ -201,7 +202,12 @@ impl CompositorClient {
             rx_buf: vec![0u8; MAX_PAYLOAD_BYTES + FRAME_HEADER_LEN],
             req_ring: None,
             rep_ring: None,
+            output_refresh_mhz: 60_000,
         }
+    }
+
+    pub fn output_refresh_mhz(&self) -> u32 {
+        self.output_refresh_mhz
     }
 
     /// Allocates and registers paired SPSC shared-memory rings with the Compositor
@@ -311,7 +317,11 @@ impl CompositorClient {
                 identity,
                 output_width,
                 output_height,
-            } => Ok((identity, output_width, output_height)),
+                output_refresh_mhz,
+            } => {
+                self.output_refresh_mhz = output_refresh_mhz.max(1_000);
+                Ok((identity, output_width, output_height))
+            }
             CompositorMsg::Error { code, message } => Err(ClientError::Denied {
                 code,
                 reason: message,

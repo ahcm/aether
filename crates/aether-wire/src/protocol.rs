@@ -100,6 +100,8 @@ pub enum InputEvent {
     PointerMove { x: i32, y: i32 },
     PointerButton { button: u32, pressed: bool },
     Key { keycode: u32, modifiers: u16, pressed: bool },
+    /// High-resolution pointer scroll in 1/120th-notch units (Wayland sign: +vertical = down, +horizontal = right).
+    PointerAxis { vertical: i32, horizontal: i32 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -343,6 +345,14 @@ fn encode_input_event(enc: &mut Encoder, ev: &InputEvent) {
             enc.put_u16(*modifiers);
             enc.put_bool(*pressed);
         }
+        InputEvent::PointerAxis {
+            vertical,
+            horizontal,
+        } => {
+            enc.put_u8(4);
+            enc.put_i32(*vertical);
+            enc.put_i32(*horizontal);
+        }
     }
 }
 
@@ -360,6 +370,10 @@ fn decode_input_event(dec: &mut Decoder<'_>) -> Result<InputEvent, WireError> {
             keycode: dec.get_u32()?,
             modifiers: dec.get_u16()?,
             pressed: dec.get_bool()?,
+        }),
+        4 => Ok(InputEvent::PointerAxis {
+            vertical: dec.get_i32()?,
+            horizontal: dec.get_i32()?,
         }),
         other => Err(WireError::InvalidDiscriminant(
             "InputEvent",
@@ -719,6 +733,7 @@ pub enum CompositorMsg {
         identity: IdentityId,
         output_width: u32,
         output_height: u32,
+        output_refresh_mhz: u32,
     },
     /// Registers client-to-compositor request ring and compositor-to-client reply ring (2 memfds).
     RegisterShmRings {
@@ -886,10 +901,12 @@ impl CompositorMsg {
                 identity,
                 output_width,
                 output_height,
+                output_refresh_mhz,
             } => {
                 enc.put_u64(identity.0);
                 enc.put_u32(*output_width);
                 enc.put_u32(*output_height);
+                enc.put_u32(*output_refresh_mhz);
                 101u16
             }
             Self::RegisterShmRings {
@@ -1187,6 +1204,7 @@ impl CompositorMsg {
                 identity: IdentityId(dec.get_u64()?),
                 output_width: dec.get_u32()?,
                 output_height: dec.get_u32()?,
+                output_refresh_mhz: dec.get_u32()?,
             },
             102 => Self::ActivateCapability {
                 activation_token: dec.get_fixed::<16>()?,

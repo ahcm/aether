@@ -21,6 +21,10 @@ pub const EV_ABS: u16 = 0x03;
 
 pub const REL_X: u16 = 0x00;
 pub const REL_Y: u16 = 0x01;
+pub const REL_HWHEEL: u16 = 0x06;
+pub const REL_WHEEL: u16 = 0x08;
+pub const REL_WHEEL_HI_RES: u16 = 0x0B;
+pub const REL_HWHEEL_HI_RES: u16 = 0x0C;
 pub const ABS_X: u16 = 0x00;
 pub const ABS_Y: u16 = 0x01;
 pub const ABS_MT_POSITION_X: u16 = 0x35;
@@ -30,6 +34,11 @@ pub const ABS_MT_TRACKING_ID: u16 = 0x39;
 pub const BTN_LEFT: u16 = 0x110;
 pub const BTN_RIGHT: u16 = 0x111;
 pub const BTN_MIDDLE: u16 = 0x112;
+pub const BTN_SIDE: u16 = 0x113;
+pub const BTN_EXTRA: u16 = 0x114;
+pub const BTN_FORWARD: u16 = 0x115;
+pub const BTN_BACK: u16 = 0x116;
+pub const BTN_TASK: u16 = 0x117;
 pub const BTN_TOUCH: u16 = 0x14A;
 
 pub const KEY_BACKSPACE: u16 = 14;
@@ -97,6 +106,10 @@ pub struct EvdevTranslator {
     pointer_y: i32,
     pending_dx: i32,
     pending_dy: i32,
+    pending_wheel_v: i32,
+    pending_wheel_h: i32,
+    pending_hi_res_v: bool,
+    pending_hi_res_h: bool,
     abs_max_x: i32,
     abs_max_y: i32,
     touch_active: bool,
@@ -116,6 +129,10 @@ impl EvdevTranslator {
             pointer_y: (output_height / 2) as i32,
             pending_dx: 0,
             pending_dy: 0,
+            pending_wheel_v: 0,
+            pending_wheel_h: 0,
+            pending_hi_res_v: false,
+            pending_hi_res_h: false,
             abs_max_x: 32767,
             abs_max_y: 32767,
             touch_active: false,
@@ -144,6 +161,29 @@ impl EvdevTranslator {
             EV_REL => match ev.code {
                 REL_X => self.pending_dx = self.pending_dx.saturating_add(ev.value),
                 REL_Y => self.pending_dy = self.pending_dy.saturating_add(ev.value),
+                // Linux evdev +REL_WHEEL is up; negate to Wayland sign (+vertical = down).
+                REL_WHEEL_HI_RES => {
+                    if !self.pending_hi_res_v {
+                        self.pending_wheel_v = 0;
+                        self.pending_hi_res_v = true;
+                    }
+                    self.pending_wheel_v = self.pending_wheel_v.saturating_sub(ev.value);
+                }
+                REL_WHEEL if !self.pending_hi_res_v => {
+                    self.pending_wheel_v =
+                        self.pending_wheel_v.saturating_sub(ev.value.saturating_mul(120));
+                }
+                REL_HWHEEL_HI_RES => {
+                    if !self.pending_hi_res_h {
+                        self.pending_wheel_h = 0;
+                        self.pending_hi_res_h = true;
+                    }
+                    self.pending_wheel_h = self.pending_wheel_h.saturating_add(ev.value);
+                }
+                REL_HWHEEL if !self.pending_hi_res_h => {
+                    self.pending_wheel_h =
+                        self.pending_wheel_h.saturating_add(ev.value.saturating_mul(120));
+                }
                 _ => {}
             },
             EV_ABS => match ev.code {
@@ -202,6 +242,18 @@ impl EvdevTranslator {
                         y: self.pointer_y,
                     }));
                 }
+                if self.pending_wheel_v != 0 || self.pending_wheel_h != 0 {
+                    let vertical = self.pending_wheel_v;
+                    let horizontal = self.pending_wheel_h;
+                    self.pending_wheel_v = 0;
+                    self.pending_wheel_h = 0;
+                    self.pending_hi_res_v = false;
+                    self.pending_hi_res_h = false;
+                    out.push(InputAction::Compositor(InputEvent::PointerAxis {
+                        vertical,
+                        horizontal,
+                    }));
+                }
             }
             EV_KEY => {
                 // Ignore kernel autorepeat (value == 2); Wayland clients handle repeat via repeat_info.
@@ -217,7 +269,7 @@ impl EvdevTranslator {
                     }
                     return;
                 }
-                if matches!(ev.code, BTN_LEFT | BTN_RIGHT | BTN_MIDDLE) {
+                if (BTN_LEFT..=BTN_TASK).contains(&ev.code) {
                     out.push(InputAction::Compositor(InputEvent::PointerButton {
                         button: u32::from(ev.code),
                         pressed,
@@ -748,5 +800,44 @@ mod tests {
         assert_eq!(tr.modifiers(), MOD_CTRL);
         tr.reset_modifiers();
         assert_eq!(tr.modifiers(), 0);
+    }
+
+    #[test]
+    fn evdev_wheel_hi_res_deduplicates_legacy_and_supports_side_buttons() {
+        let mut tr = EvdevTranslator::new(3840, 2160);
+        let mut out = Vec::new();
+        // Kernel emits both REL_WHEEL (-1 = down) and REL_WHEEL_HI_RES (-120 = down) before SYN.
+        for (ty, code, val) in [
+            (EV_REL, REL_WHEEL, -1),
+            (EV_REL, REL_WHEEL_HI_RES, -120),
+            (EV_REL, REL_HWHEEL_HI_RES, 60),
+            (EV_SYN, 0, 0),
+            (EV_KEY, BTN_SIDE, 1),
+        ] {
+            tr.feed_event(
+                RawEvdevEvent {
+                    tv_sec: 1,
+                    tv_usec: 0,
+                    ev_type: ty,
+                    code,
+                    value: val,
+                },
+                &mut out,
+            );
+        }
+        assert_eq!(
+            out[0],
+            InputAction::Compositor(InputEvent::PointerAxis {
+                vertical: 120,
+                horizontal: 60,
+            })
+        );
+        assert_eq!(
+            out[1],
+            InputAction::Compositor(InputEvent::PointerButton {
+                button: u32::from(BTN_SIDE),
+                pressed: true,
+            })
+        );
     }
 }

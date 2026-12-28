@@ -127,7 +127,8 @@ fn main() -> std::io::Result<()> {
                 eprintln!("aether-wayland-bridge: epoll sync_fds error: {e}");
             }
         }
-        let _ = epoll.wait(4);
+        let wait_ms = if server.has_inflight_frames() { 1 } else { 8 };
+        let _ = epoll.wait(wait_ms);
         if let Err(e) = server.poll_once() {
             eprintln!("aether-wayland-bridge: poll_once error: {e}");
         }

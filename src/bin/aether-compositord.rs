@@ -25,6 +25,7 @@ struct DaemonArgs {
     evdev_auto: bool,
     use_gpu: bool,
     no_direct_scanout: bool,
+    refresh_hz: Option<u32>,
     width: u32,
     height: u32,
     tick_ms: u64,
@@ -39,6 +40,7 @@ fn parse_args() -> DaemonArgs {
         evdev_auto: false,
         use_gpu: false,
         no_direct_scanout: false,
+        refresh_hz: None,
         width: 320,
         height: 240,
         tick_ms: 16,
@@ -70,6 +72,11 @@ fn parse_args() -> DaemonArgs {
             "--evdev-auto" => cfg.evdev_auto = true,
             "--gpu" => cfg.use_gpu = true,
             "--no-direct-scanout" => cfg.no_direct_scanout = true,
+            "--refresh" => {
+                if let Some(v) = args.next().and_then(|s| s.parse().ok()) {
+                    cfg.refresh_hz = Some(v);
+                }
+            }
             "--width" => {
                 if let Some(v) = args.next().and_then(|s| s.parse().ok()) {
                     cfg.width = v;
@@ -95,12 +102,28 @@ fn main() -> std::io::Result<()> {
     let mut args = parse_args();
     let terminate = install_termination_handler();
 
+    let mut refresh_mhz = args
+        .refresh_hz
+        .map(|hz| hz.max(1).saturating_mul(1_000))
+        .unwrap_or(60_000);
     let mut kms_sink: Option<KmsScanoutSink> = match args.kms_device {
         Some(ref path) => {
-            let sink = KmsScanoutSink::open(path)?;
+            let sink = KmsScanoutSink::open_with_refresh(path, args.refresh_hz)?;
             args.width = sink.width();
             args.height = sink.height();
-            args.tick_ms = (1000 / sink.refresh_hz().max(1)).max(1) as u64;
+            refresh_mhz = sink.refresh_mhz();
+            let avail: Vec<String> = sink
+                .available_refresh_rates()
+                .iter()
+                .map(|hz| format!("{hz}Hz"))
+                .collect();
+            eprintln!(
+                "aether-compositord: kms mode {}x{}@{}Hz (available: {})",
+                args.width,
+                args.height,
+                sink.refresh_hz(),
+                avail.join(", ")
+            );
             Some(sink)
         }
         None => None,
@@ -137,11 +160,18 @@ fn main() -> std::io::Result<()> {
     cfg.cursor_visible = kms_sink.is_some() || !evdev.fds().is_empty();
     cfg.use_gpu_renderer = args.use_gpu;
     cfg.kms_direct_scanout = kms_sink.is_some() && !args.no_direct_scanout;
+    cfg.fast_fullscreen_present = kms_sink.is_some();
+    cfg.refresh_mhz = refresh_mhz;
+    cfg.frame_interval_ns = 1_000_000_000_000u64 / u64::from(refresh_mhz.max(1_000));
     let mut direct_scanout_active = false;
     let mut compositor =
         HeadlessCompositor::bind_daemons(cfg, &args.comp_sock, &args.control_sock)?;
     let mut epoll = Epoll::create()?;
-    let frame_period = Duration::from_millis(args.tick_ms.max(1));
+    let frame_period = if kms_sink.is_some() || args.refresh_hz.is_some() {
+        Duration::from_micros((1_000_000_000u64 / u64::from(refresh_mhz.max(1_000))).max(1_000))
+    } else {
+        Duration::from_millis(args.tick_ms.max(1))
+    };
     let mut next_frame = Instant::now() + frame_period;
     let mut session_vt = aether_wire::active_vt();
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -311,12 +341,16 @@ fn main() -> std::io::Result<()> {
                             eprintln!("aether-compositord: direct-scanout inactive");
                         }
                         compositor.fallback_composite_framebuffer();
-                        let _ = sink.present_argb8888(compositor.framebuffer());
+                        let (pixels, cursor) = compositor.present_framebuffer();
+                        let _ = sink.present_argb8888_with_cursor(pixels, cursor);
                         compositor.release_scanout_fences();
                     }
                 }
             }
-            next_frame = now + frame_period;
+            next_frame += frame_period;
+            if next_frame <= now {
+                next_frame = now + frame_period;
+            }
         }
     }
 

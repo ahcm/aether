@@ -75,6 +75,7 @@ fn main() -> std::io::Result<()> {
     let mut kb_variant = env::var("XKB_DEFAULT_VARIANT").unwrap_or_default();
     let mut kb_options = env::var("XKB_DEFAULT_OPTIONS").unwrap_or_default();
     let mut wl_scale: Option<String> = None;
+    let mut refresh_hz: Option<String> = None;
 
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -127,6 +128,9 @@ fn main() -> std::io::Result<()> {
             "--wl-scale" => {
                 wl_scale = args.next();
             }
+            "--refresh" => {
+                refresh_hz = args.next();
+            }
             _ => {}
         }
     }
@@ -169,6 +173,9 @@ fn main() -> std::io::Result<()> {
     }
     if no_direct_scanout {
         comp_cmd.arg("--no-direct-scanout");
+    }
+    if let Some(ref hz) = refresh_hz {
+        comp_cmd.args(["--refresh", hz]);
     }
     for dev in &evdev_devs {
         comp_cmd.args(["--evdev", dev]);

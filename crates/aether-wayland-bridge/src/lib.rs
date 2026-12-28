@@ -350,6 +350,7 @@ struct WaylandClientSession {
     next_server_id: u32,
     output_width: u32,
     output_height: u32,
+    output_refresh_mhz: u32,
     session_scale: u32,
     client_comm: String,
     xkb_keymap: Vec<u8>,
@@ -1017,6 +1018,51 @@ impl WaylandClientSession {
                         }
                     }
                 }
+                InputEvent::PointerAxis {
+                    vertical,
+                    horizontal,
+                } => {
+                    if !self.pointers.is_empty() && (vertical != 0 || horizontal != 0) {
+                        if let Some((wl_sid, _, _)) =
+                            self.resolve_pointer_target(deliv.target_surface_id, 0, 0)
+                        {
+                            let (fx, fy) = self.last_pointer_fixed;
+                            self.ensure_pointer_entered_fixed(wl_sid, fx, fy);
+                            let ptrs = self.pointers.clone();
+                            for &(pid, ver) in &ptrs {
+                                if ver >= 5 {
+                                    let mut src = Vec::new();
+                                    wl_put_u32(&mut src, 0); // WL_POINTER_AXIS_SOURCE_WHEEL
+                                    self.send_event(pid, 6, &src);
+                                }
+                                for (axis_id, delta_120) in [(0u32, vertical), (1u32, horizontal)] {
+                                    if delta_120 == 0 {
+                                        continue;
+                                    }
+                                    if ver >= 5 {
+                                        let steps = if delta_120.abs() >= 120 {
+                                            delta_120 / 120
+                                        } else {
+                                            delta_120.signum()
+                                        };
+                                        let mut disc = Vec::new();
+                                        wl_put_u32(&mut disc, axis_id);
+                                        wl_put_i32(&mut disc, steps);
+                                        self.send_event(pid, 8, &disc); // wl_pointer::axis_discrete
+                                    }
+                                    // 120 units = 15.0 logical pixels -> 15 * 256 / 120 = 32 fixed units per 1/120 notch.
+                                    let fixed_val = delta_120.saturating_mul(32);
+                                    let mut ax = Vec::new();
+                                    wl_put_u32(&mut ax, now_ms);
+                                    wl_put_u32(&mut ax, axis_id);
+                                    wl_put_i32(&mut ax, fixed_val);
+                                    self.send_event(pid, 4, &ax); // wl_pointer::axis
+                                }
+                                self.send_pointer_frame(pid, ver);
+                            }
+                        }
+                    }
+                }
                 InputEvent::Key {
                     keycode,
                     modifiers,
@@ -1199,7 +1245,7 @@ impl WaylandClientSession {
                         wl_put_u32(&mut m, 3);
                         wl_put_i32(&mut m, self.output_width as i32);
                         wl_put_i32(&mut m, self.output_height as i32);
-                        wl_put_i32(&mut m, 60_000);
+                        wl_put_i32(&mut m, self.output_refresh_mhz as i32);
                         self.send_event(new_id, 1, &m);
 
                         if out_ver >= 2 {
@@ -2630,6 +2676,14 @@ impl WaylandBridgeServer {
         Ok(())
     }
 
+    pub fn has_inflight_frames(&self) -> bool {
+        self.sessions.iter().any(|s| {
+            s.surfaces
+                .values()
+                .any(|st| !st.inflight_frame_cbs.is_empty() || !st.inflight_releases.is_empty())
+        })
+    }
+
     pub fn watched_fds(&self) -> Vec<BorrowedFd<'_>> {
         let mut fds = Vec::with_capacity(self.sessions.len() + 2);
         fds.push(self.listener.as_fd());
@@ -2905,6 +2959,7 @@ impl WaylandBridgeServer {
                 "compositor did not ingest delegated Wayland sub-identity",
             )
         })?;
+        let output_refresh_mhz = cc.output_refresh_mhz();
 
         let mut activate_retry = |tok| -> Option<Handle> {
             for _ in 0..20 {
@@ -2964,6 +3019,7 @@ impl WaylandBridgeServer {
             next_server_id: 0xFF00_0001,
             output_width,
             output_height,
+            output_refresh_mhz,
             session_scale,
             client_comm,
             xkb_keymap: self.xkb_keymap.clone(),

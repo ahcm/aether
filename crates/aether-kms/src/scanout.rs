@@ -39,6 +39,7 @@ pub struct KmsScanoutSink {
     crtc_id: u32,
     saved_crtc: DrmModeCrtc,
     mode: DrmModeModeInfo,
+    available_hz: Vec<u32>,
     buffers: [DumbFb; 2],
     front_idx: usize,
     active_dmabuf_fb: Option<ImportedFb>,
@@ -46,24 +47,85 @@ pub struct KmsScanoutSink {
     modeset_done: bool,
 }
 
+/// Computes exact refresh rate in millihertz from DRM mode timing (`clock * 1e6 / (htotal * vtotal)`).
+pub fn exact_mode_refresh_mhz(mode: DrmModeModeInfo) -> u32 {
+    let denom = u64::from(mode.htotal) * u64::from(mode.vtotal);
+    if mode.clock > 0 && denom > 0 {
+        let mhz = (u64::from(mode.clock) * 1_000_000) / denom;
+        if (10_000..=1_000_000).contains(&mhz) {
+            return mhz as u32;
+        }
+    }
+    mode.vrefresh.max(60).saturating_mul(1_000)
+}
+
+/// Selects the optimal DRM mode at native resolution: exact/closest match when `preferred_hz` is
+/// specified, or highest supported refresh rate (e.g. 144Hz/120Hz) by default.
+pub fn select_best_mode(modes: &[DrmModeModeInfo], preferred_hz: Option<u32>) -> DrmModeModeInfo {
+    let pref = modes
+        .iter()
+        .copied()
+        .find(|m| (m.ty & DRM_MODE_TYPE_PREFERRED) != 0)
+        .or_else(|| {
+            modes
+                .iter()
+                .copied()
+                .max_by_key(|m| (u32::from(m.hdisplay) * u32::from(m.vdisplay), exact_mode_refresh_mhz(*m)))
+        })
+        .unwrap_or_default();
+    let native_w = pref.hdisplay;
+    let native_h = pref.vdisplay;
+    let native_modes: Vec<DrmModeModeInfo> = modes
+        .iter()
+        .copied()
+        .filter(|m| m.hdisplay == native_w && m.vdisplay == native_h)
+        .collect();
+    if native_modes.is_empty() {
+        return pref;
+    }
+    match preferred_hz {
+        Some(target_hz) => {
+            let target_mhz = target_hz.saturating_mul(1_000) as i64;
+            native_modes
+                .into_iter()
+                .min_by_key(|m| {
+                    let mhz = exact_mode_refresh_mhz(*m) as i64;
+                    ((mhz - target_mhz).abs(), -mhz)
+                })
+                .unwrap_or(pref)
+        }
+        None => native_modes
+            .into_iter()
+            .max_by_key(|m| exact_mode_refresh_mhz(*m))
+            .unwrap_or(pref),
+    }
+}
+
 impl KmsScanoutSink {
     pub fn open(card_path: &Path) -> io::Result<Self> {
+        Self::open_with_refresh(card_path, None)
+    }
+
+    pub fn open_with_refresh(card_path: &Path, preferred_hz: Option<u32>) -> io::Result<Self> {
         let node = DrmNode::open(card_path)?;
         let _ = node.set_client_cap(DRM_CLIENT_CAP_UNIVERSAL_PLANES, 1);
 
         let (crtcs, conns, _encs) = node.get_resources()?;
-        let mut selected: Option<(u32, u32, DrmModeModeInfo)> = None;
+        let mut selected: Option<(u32, u32, DrmModeModeInfo, Vec<u32>)> = None;
 
         for conn_id in conns {
             let (conn, modes, encoders) = node.get_connector(conn_id)?;
             if conn.connection != DRM_MODE_CONNECTED || modes.is_empty() {
                 continue;
             }
-            let mode = modes
+            let mode = select_best_mode(&modes, preferred_hz);
+            let mut available_hz: Vec<u32> = modes
                 .iter()
-                .copied()
-                .find(|m| (m.ty & DRM_MODE_TYPE_PREFERRED) != 0)
-                .unwrap_or(modes[0]);
+                .filter(|m| m.hdisplay == mode.hdisplay && m.vdisplay == mode.vdisplay)
+                .map(|m| (exact_mode_refresh_mhz(*m) + 500) / 1_000)
+                .collect();
+            available_hz.sort_unstable_by(|a, b| b.cmp(a));
+            available_hz.dedup();
 
             // Resolve active or compatible CRTC for this connector.
             let mut crtc_id = None;
@@ -90,12 +152,12 @@ impl KmsScanoutSink {
                 }
             }
             if let Some(cid) = crtc_id {
-                selected = Some((conn_id, cid, mode));
+                selected = Some((conn_id, cid, mode, available_hz));
                 break;
             }
         }
 
-        let (connector_id, crtc_id, mode) = selected.ok_or_else(|| {
+        let (connector_id, crtc_id, mode, available_hz) = selected.ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::NotFound,
                 "no connected KMS connector with available CRTC",
@@ -114,12 +176,75 @@ impl KmsScanoutSink {
             crtc_id,
             saved_crtc,
             mode,
+            available_hz,
             buffers: [fb0, fb1],
             front_idx: 0,
             active_dmabuf_fb: None,
             retiring_dmabuf_fb: None,
             modeset_done: false,
         })
+    }
+
+    pub fn refresh_mhz(&self) -> u32 {
+        exact_mode_refresh_mhz(self.mode)
+    }
+
+    pub fn available_refresh_rates(&self) -> &[u32] {
+        &self.available_hz
+    }
+
+    /// Copies `pixels` directly into the back KMS dumb buffer and optionally stamps a cursor
+    /// overlay in-place before flipping (avoiding a redundant 33 MB intermediate framebuffer copy).
+    pub fn present_argb8888_with_cursor(
+        &mut self,
+        pixels: &[u32],
+        cursor: Option<(i32, i32, u32)>,
+    ) -> io::Result<()> {
+        let w = self.width() as usize;
+        let h = self.height() as usize;
+        if pixels.len() != w * h {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "framebuffer size mismatch for KMS mode",
+            ));
+        }
+        let back_idx = 1 - self.front_idx;
+        let back = &mut self.buffers[back_idx];
+        let pitch = back.pitch as usize;
+        back.map.copy_argb8888_rows(pixels, w, h, pitch);
+        if let Some((px, py, scale)) = cursor {
+            back.map
+                .draw_cursor_overlay(w as u32, h as u32, pitch, px, py, scale);
+        }
+
+        let fb_id = back.fb_id;
+        if !self.modeset_done {
+            self.node
+                .set_crtc(self.crtc_id, fb_id, &[self.connector_id], Some(self.mode))?;
+            self.modeset_done = true;
+            self.front_idx = back_idx;
+            self.rotate_dmabuf_fb(None);
+        } else {
+            match self.node.page_flip(self.crtc_id, fb_id, 0) {
+                Ok(()) => {
+                    self.front_idx = back_idx;
+                    self.rotate_dmabuf_fb(None);
+                }
+                // EBUSY (16): previous page flip still pending vblank; avoid blocking SETCRTC stutter.
+                Err(e) if e.raw_os_error() == Some(16) => {}
+                Err(_) => {
+                    self.node.set_crtc(
+                        self.crtc_id,
+                        fb_id,
+                        &[self.connector_id],
+                        Some(self.mode),
+                    )?;
+                    self.front_idx = back_idx;
+                    self.rotate_dmabuf_fb(None);
+                }
+            }
+        }
+        Ok(())
     }
 
     fn destroy_imported_fb(&self, fb: ImportedFb) {
@@ -293,51 +418,11 @@ impl DisplaySink for KmsScanoutSink {
     }
 
     fn refresh_hz(&self) -> u32 {
-        self.mode.vrefresh.max(60)
+        ((exact_mode_refresh_mhz(self.mode) + 500) / 1_000).max(60)
     }
 
     fn present_argb8888(&mut self, pixels: &[u32]) -> io::Result<()> {
-        let w = self.width() as usize;
-        let h = self.height() as usize;
-        if pixels.len() != w * h {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "framebuffer size mismatch for KMS mode",
-            ));
-        }
-        let back_idx = 1 - self.front_idx;
-        let back = &mut self.buffers[back_idx];
-        let pitch = back.pitch as usize;
-        back.map.copy_argb8888_rows(pixels, w, h, pitch);
-
-        let fb_id = back.fb_id;
-        if !self.modeset_done {
-            self.node
-                .set_crtc(self.crtc_id, fb_id, &[self.connector_id], Some(self.mode))?;
-            self.modeset_done = true;
-            self.front_idx = back_idx;
-            self.rotate_dmabuf_fb(None);
-        } else {
-            match self.node.page_flip(self.crtc_id, fb_id, 0) {
-                Ok(()) => {
-                    self.front_idx = back_idx;
-                    self.rotate_dmabuf_fb(None);
-                }
-                // EBUSY (16): previous page flip still pending vblank; avoid blocking SETCRTC stutter.
-                Err(e) if e.raw_os_error() == Some(16) => {}
-                Err(_) => {
-                    self.node.set_crtc(
-                        self.crtc_id,
-                        fb_id,
-                        &[self.connector_id],
-                        Some(self.mode),
-                    )?;
-                    self.front_idx = back_idx;
-                    self.rotate_dmabuf_fb(None);
-                }
-            }
-        }
-        Ok(())
+        self.present_argb8888_with_cursor(pixels, None)
     }
 }
 
@@ -435,5 +520,41 @@ mod tests {
         sink.present_argb8888(&f2).unwrap();
         assert_eq!(sink.flip_count, 2);
         assert_eq!(sink.front_buffer()[0], 0xFF44_5566);
+    }
+
+    #[test]
+    fn select_best_mode_picks_highest_refresh_or_requested_hz() {
+        let m60 = DrmModeModeInfo {
+            hdisplay: 3840,
+            vdisplay: 2160,
+            vrefresh: 60,
+            ty: DRM_MODE_TYPE_PREFERRED,
+            ..Default::default()
+        };
+        let m120 = DrmModeModeInfo {
+            hdisplay: 3840,
+            vdisplay: 2160,
+            vrefresh: 120,
+            ..Default::default()
+        };
+        let m144 = DrmModeModeInfo {
+            hdisplay: 3840,
+            vdisplay: 2160,
+            vrefresh: 144,
+            ..Default::default()
+        };
+        let m1080_240 = DrmModeModeInfo {
+            hdisplay: 1920,
+            vdisplay: 1080,
+            vrefresh: 240,
+            ..Default::default()
+        };
+        let modes = [m60, m120, m144, m1080_240];
+        // Default: highest refresh at native 3840x2160 -> 144Hz (ignores lower-res 240Hz).
+        assert_eq!(select_best_mode(&modes, None).vrefresh, 144);
+        // Explicit 120Hz request selects 120Hz at native resolution.
+        assert_eq!(select_best_mode(&modes, Some(120)).vrefresh, 120);
+        // Explicit 60Hz request selects 60Hz.
+        assert_eq!(select_best_mode(&modes, Some(60)).vrefresh, 60);
     }
 }
