@@ -1069,3 +1069,208 @@ fn wayland_bridge_respects_bound_output_and_seat_versions() {
     assert!(comp.wait().unwrap().success());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn wayland_bridge_forwards_empty_input_region_subsurface_and_scales_hidpi_pointer() {
+    let pid = std::process::id();
+    let dir = std::env::temp_dir().join(format!("aether-wl-sub-input-e2e-{pid}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let comp_sock = dir.join("compositor.sock");
+    let ctrl_sock = dir.join("control.sock");
+    let broker_sock = dir.join("broker.sock");
+    let trusted_sock = dir.join("trusted.sock");
+    let wl_sock = dir.join("wayland-0");
+
+    let mut comp = Command::new(env!("CARGO_BIN_EXE_aether-compositord"))
+        .args([
+            "--compositor-socket",
+            comp_sock.to_str().unwrap(),
+            "--control-socket",
+            ctrl_sock.to_str().unwrap(),
+            "--width",
+            "640",
+            "--height",
+            "480",
+            "--tick-ms",
+            "5",
+        ])
+        .spawn()
+        .expect("spawn compositord");
+    wait_for_socket(&ctrl_sock, Duration::from_secs(2));
+    wait_for_socket(&comp_sock, Duration::from_secs(2));
+
+    let mut broker = Command::new(env!("CARGO_BIN_EXE_aether-brokerd"))
+        .args([
+            "--broker-socket",
+            broker_sock.to_str().unwrap(),
+            "--control-socket",
+            ctrl_sock.to_str().unwrap(),
+            "--trusted-socket",
+            trusted_sock.to_str().unwrap(),
+        ])
+        .spawn()
+        .expect("spawn brokerd");
+    wait_for_socket(&broker_sock, Duration::from_secs(2));
+    wait_for_socket(&trusted_sock, Duration::from_secs(2));
+
+    let mut bridge = Command::new(env!("CARGO_BIN_EXE_aether-wayland-bridge"))
+        .args([
+            "--wayland-socket",
+            wl_sock.to_str().unwrap(),
+            "--broker-socket",
+            broker_sock.to_str().unwrap(),
+            "--compositor-socket",
+            comp_sock.to_str().unwrap(),
+        ])
+        .spawn()
+        .expect("spawn wayland-bridge");
+    wait_for_socket(&wl_sock, Duration::from_secs(2));
+
+    let wl = UnixStreamFd::connect(&wl_sock).unwrap();
+    let mut b = Vec::new();
+    wl_put_u32(&mut b, 2);
+    wl.send_bytes(&wl_encode_msg(WL_DISPLAY_ID, 1, &b), &[])
+        .unwrap();
+
+    for (name, iface, ver, id) in [
+        (GLOBAL_WL_COMPOSITOR, "wl_compositor", 4u32, 3u32),
+        (GLOBAL_WL_SUBCOMPOSITOR, "wl_subcompositor", 1, 4),
+        (GLOBAL_WL_SHM, "wl_shm", 1, 5),
+        (GLOBAL_XDG_WM_BASE, "xdg_wm_base", 2, 6),
+        (GLOBAL_WL_SEAT, "wl_seat", 5, 7),
+    ] {
+        let mut args = Vec::new();
+        wl_put_u32(&mut args, name);
+        wl_put_str(&mut args, iface);
+        wl_put_u32(&mut args, ver);
+        wl_put_u32(&mut args, id);
+        wl.send_bytes(&wl_encode_msg(2, 0, &args), &[]).unwrap();
+    }
+    // Bind wl_pointer(8).
+    let mut b = Vec::new();
+    wl_put_u32(&mut b, 8);
+    wl.send_bytes(&wl_encode_msg(7, 0, &b), &[]).unwrap();
+
+    // Parent toplevel wl_surface(9) with buffer_scale=2, xdg_surface(10), xdg_toplevel(11).
+    let mut b = Vec::new();
+    wl_put_u32(&mut b, 9);
+    wl.send_bytes(&wl_encode_msg(3, 0, &b), &[]).unwrap();
+    let mut b = Vec::new();
+    wl_put_i32(&mut b, 2);
+    wl.send_bytes(&wl_encode_msg(9, 8, &b), &[]).unwrap(); // set_buffer_scale(2)
+    let mut b = Vec::new();
+    wl_put_u32(&mut b, 10);
+    wl_put_u32(&mut b, 9);
+    wl.send_bytes(&wl_encode_msg(6, 2, &b), &[]).unwrap();
+    let mut b = Vec::new();
+    wl_put_u32(&mut b, 11);
+    wl.send_bytes(&wl_encode_msg(10, 1, &b), &[]).unwrap();
+
+    // Child subsurface wl_surface(12), wl_subsurface(13) at (10, 20) logical with empty wl_region(14).
+    let mut b = Vec::new();
+    wl_put_u32(&mut b, 12);
+    wl.send_bytes(&wl_encode_msg(3, 0, &b), &[]).unwrap();
+    let mut b = Vec::new();
+    wl_put_u32(&mut b, 13);
+    wl_put_u32(&mut b, 12);
+    wl_put_u32(&mut b, 9);
+    wl.send_bytes(&wl_encode_msg(4, 1, &b), &[]).unwrap();
+    let mut b = Vec::new();
+    wl_put_i32(&mut b, 10);
+    wl_put_i32(&mut b, 20);
+    wl.send_bytes(&wl_encode_msg(13, 1, &b), &[]).unwrap();
+    let mut b = Vec::new();
+    wl_put_u32(&mut b, 14);
+    wl.send_bytes(&wl_encode_msg(3, 1, &b), &[]).unwrap(); // create_region(14) empty
+    let mut b = Vec::new();
+    wl_put_u32(&mut b, 14);
+    wl.send_bytes(&wl_encode_msg(12, 5, &b), &[]).unwrap(); // set_input_region(14)
+
+    // Inject PointerMove(x=40, y=60 physical) targeting the subsurface's Aether ID.
+    let mut tbc = BrokerClient::connect(&trusted_sock).unwrap();
+    let mut tcc = CompositorClient::connect(&comp_sock).unwrap();
+    let (_, ttok) = tbc.authenticate().unwrap();
+    let (_, _, lay_tok) = tbc
+        .request_capability(CapabilityScope::LayoutControl, 0)
+        .unwrap();
+    thread::sleep(Duration::from_millis(20));
+    tcc.hello(ttok).unwrap();
+    let lay_h = tcc.activate_capability(lay_tok).unwrap();
+
+    let mut sub_aether_sid = None;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if let Ok(list) = tcc.list_surfaces(lay_h) {
+            if let Some(sub) = list.iter().find(|s| s.parent_id.is_some()) {
+                sub_aether_sid = Some(sub.surface_id);
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let sub_sid = sub_aether_sid.expect("subsurface registered in compositor");
+
+    let (_, _, inj_tok) = tbc
+        .request_capability(
+            CapabilityScope::InjectInput {
+                target_surface_id: sub_sid,
+            },
+            200,
+        )
+        .unwrap();
+    thread::sleep(Duration::from_millis(20));
+    let inj_h = tcc.activate_capability(inj_tok).unwrap();
+    tcc.inject_input(inj_h, aether_wire::InputEvent::PointerMove { x: 40, y: 60 })
+        .unwrap();
+
+    // Expect wl_pointer(8)::enter on PARENT surface(9), NOT subsurface(12),
+    // with logical fixed coords: ((40 + 10*2) / 2) << 8 = 30 << 8, ((60 + 20*2) / 2) << 8 = 50 << 8.
+    wl.set_nonblocking(true).unwrap();
+    let mut rx = Vec::new();
+    let mut tmp = [0u8; 4096];
+    let mut fds = Vec::new();
+    let mut enter_payload: Option<Vec<u8>> = None;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        match wl.recv_bytes(&mut tmp, &mut fds) {
+            Ok(n) if n > 0 => rx.extend_from_slice(&tmp[..n]),
+            _ => thread::sleep(Duration::from_millis(5)),
+        }
+        while rx.len() >= 8 {
+            let oid = u32::from_le_bytes(rx[0..4].try_into().unwrap());
+            let w1 = u32::from_le_bytes(rx[4..8].try_into().unwrap());
+            let op = (w1 & 0xFFFF) as u16;
+            let sz = (w1 >> 16) as usize;
+            if rx.len() < sz {
+                break;
+            }
+            if oid == 8 && op == 0 {
+                enter_payload = Some(rx[8..sz].to_vec());
+            }
+            rx.drain(..sz);
+        }
+        if enter_payload.is_some() {
+            break;
+        }
+    }
+    let p = enter_payload.expect("missing wl_pointer::enter");
+    let entered_surf = u32::from_le_bytes(p[4..8].try_into().unwrap());
+    let fixed_x = i32::from_le_bytes(p[8..12].try_into().unwrap());
+    let fixed_y = i32::from_le_bytes(p[12..16].try_into().unwrap());
+    assert_eq!(entered_surf, 9, "must forward input-transparent subsurface pointer to parent");
+    assert_eq!(fixed_x, 30 << 8);
+    assert_eq!(fixed_y, 50 << 8);
+
+    drop(wl);
+    drop(tcc);
+    drop(tbc);
+    for child in [&bridge, &broker, &comp] {
+        send_sigterm(child.id()).unwrap();
+    }
+    assert!(bridge.wait().unwrap().success());
+    assert!(broker.wait().unwrap().success());
+    assert!(comp.wait().unwrap().success());
+    let _ = std::fs::remove_dir_all(&dir);
+}

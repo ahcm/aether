@@ -233,12 +233,19 @@ struct DataOfferState {
     data: Vec<u8>,
 }
 
+#[derive(Default)]
+struct RegionState {
+    rects: Vec<Rect>,
+}
+
 struct WlSurfaceState {
     aether_handle: Option<Handle>,
     aether_surface_id: Option<u64>,
     parent_wl_surface: Option<u32>,
     sub_pos_x: i32,
     sub_pos_y: i32,
+    buffer_scale: u32,
+    input_region_empty: bool,
     is_cursor: bool,
     xdg_surface_id: Option<u32>,
     xdg_toplevel_id: Option<u32>,
@@ -265,12 +272,14 @@ struct WaylandClientSession {
     dmabuf_params: HashMap<u32, DmaBufParamsState>,
     data_sources: HashMap<u32, DataSourceState>,
     data_offers: HashMap<u32, DataOfferState>,
+    regions: HashMap<u32, RegionState>,
     surfaces: HashMap<u32, WlSurfaceState>,
     aether_to_wl_surface: HashMap<u64, u32>,
     pointer_id: Option<u32>,
     keyboard_id: Option<u32>,
     seat_version: u32,
     pointer_entered_surface: Option<u32>,
+    last_pointer_fixed: (i32, i32),
     keyboard_entered_surface: Option<u32>,
     output_id: Option<u32>,
     data_device_id: Option<u32>,
@@ -347,8 +356,45 @@ impl WaylandClientSession {
         }
         self.surfaces
             .iter()
-            .find(|(_, s)| s.xdg_toplevel_id.is_some() && !s.is_cursor)
+            .find(|(_, s)| s.mapped && s.xdg_toplevel_id.is_some() && !s.is_cursor)
+            .or_else(|| {
+                self.surfaces
+                    .iter()
+                    .find(|(_, s)| s.xdg_toplevel_id.is_some() && !s.is_cursor)
+            })
             .map(|(&id, _)| id)
+    }
+
+    /// Resolves pointer target surface and converts physical surface-local `(x, y)` into
+    /// Wayland 24.8 logical fixed-point coordinates, forwarding through input-transparent
+    /// subsurfaces (such as Firefox's MozContainer WebRender subsurface) to their parent.
+    fn resolve_pointer_target(&self, aether_sid: u64, phys_x: i32, phys_y: i32) -> Option<(u32, i32, i32)> {
+        let mut wl_sid = self.resolve_wl_surface(aether_sid)?;
+        let mut sx = phys_x;
+        let mut sy = phys_y;
+        for _ in 0..8 {
+            let surf = self.surfaces.get(&wl_sid)?;
+            if surf.input_region_empty {
+                if let Some(parent) = surf.parent_wl_surface {
+                    if let Some(psurf) = self.surfaces.get(&parent) {
+                        let pscale = psurf.buffer_scale.max(1) as i32;
+                        sx = sx.saturating_add(surf.sub_pos_x.saturating_mul(pscale));
+                        sy = sy.saturating_add(surf.sub_pos_y.saturating_mul(pscale));
+                        wl_sid = parent;
+                        continue;
+                    }
+                }
+            }
+            break;
+        }
+        let scale = self
+            .surfaces
+            .get(&wl_sid)
+            .map(|s| s.buffer_scale.max(1) as i64)
+            .unwrap_or(1);
+        let fx = (((sx as i64) * 256) / scale) as i32;
+        let fy = (((sy as i64) * 256) / scale) as i32;
+        Some((wl_sid, fx, fy))
     }
 
     fn resolve_toplevel_wl_surface(&self, aether_sid: u64) -> Option<u32> {
@@ -369,7 +415,12 @@ impl WaylandClientSession {
         }
         self.surfaces
             .iter()
-            .find(|(_, s)| s.xdg_toplevel_id.is_some() && !s.is_cursor)
+            .find(|(_, s)| s.mapped && s.xdg_toplevel_id.is_some() && !s.is_cursor)
+            .or_else(|| {
+                self.surfaces
+                    .iter()
+                    .find(|(_, s)| s.xdg_toplevel_id.is_some() && !s.is_cursor)
+            })
             .map(|(&id, _)| id)
     }
 
@@ -381,7 +432,7 @@ impl WaylandClientSession {
         }
     }
 
-    fn ensure_pointer_entered(&mut self, wl_sid: u32, x: i32, y: i32) {
+    fn ensure_pointer_entered_fixed(&mut self, wl_sid: u32, fx: i32, fy: i32) {
         let Some(pid) = self.pointer_id else {
             return;
         };
@@ -401,11 +452,12 @@ impl WaylandClientSession {
         let mut enter = Vec::new();
         wl_put_u32(&mut enter, serial);
         wl_put_u32(&mut enter, wl_sid);
-        wl_put_i32(&mut enter, x << 8);
-        wl_put_i32(&mut enter, y << 8);
+        wl_put_i32(&mut enter, fx);
+        wl_put_i32(&mut enter, fy);
         self.send_event(pid, 0, &enter); // wl_pointer::enter
         self.send_pointer_frame(pid);
         self.pointer_entered_surface = Some(wl_sid);
+        self.last_pointer_fixed = (fx, fy);
     }
 
     fn ensure_keyboard_entered(&mut self, wl_sid: u32) {
@@ -612,21 +664,44 @@ impl WaylandClientSession {
             }
         }
 
-        // Propagate compositor tiling resizes and WM close requests to mapped Wayland toplevels.
-        let toplevel_checks: Vec<(u32, Handle, Option<(u32, u32)>, Option<u32>, bool)> = self
+        // Propagate compositor tiling resizes, focus transitions, and WM close requests.
+        let toplevel_checks: Vec<(u32, Handle, Option<(u32, u32)>, Option<u32>, bool, bool)> = self
             .surfaces
             .iter()
             .filter_map(|(&wl_sid, s)| {
                 let h = s.aether_handle?;
-                s.xdg_toplevel_id.map(|tid| (wl_sid, h, s.last_tile_size, Some(tid), s.close_sent))
+                s.xdg_toplevel_id.map(|tid| {
+                    (
+                        wl_sid,
+                        h,
+                        s.last_tile_size,
+                        Some(tid),
+                        s.close_sent,
+                        s.mapped,
+                    )
+                })
             })
             .collect();
-        for (wl_sid, handle, last_sz, top_id_opt, close_sent) in toplevel_checks {
+        for (wl_sid, handle, last_sz, top_id_opt, close_sent, mapped) in toplevel_checks {
             match self.aether_cc.get_surface_layout(handle) {
-                Ok((Some(rect), _)) => {
-                    let cur = (rect.width, rect.height);
-                    if last_sz != Some(cur) && rect.width >= 32 && rect.height >= 32 {
-                        self.send_toplevel_configure(wl_sid, Some(cur));
+                Ok((rect_opt, is_focused)) => {
+                    if let Some(rect) = rect_opt {
+                        let cur = (rect.width, rect.height);
+                        if last_sz != Some(cur) && rect.width >= 32 && rect.height >= 32 {
+                            self.send_toplevel_configure(wl_sid, Some(cur));
+                        }
+                    }
+                    if mapped && is_focused && self.keyboard_entered_surface != Some(wl_sid) {
+                        self.ensure_keyboard_entered(wl_sid);
+                    } else if !is_focused && self.keyboard_entered_surface == Some(wl_sid) {
+                        if let Some(kid) = self.keyboard_id {
+                            let serial = self.next_serial();
+                            let mut leave = Vec::new();
+                            wl_put_u32(&mut leave, serial);
+                            wl_put_u32(&mut leave, wl_sid);
+                            self.send_event(kid, 2, &leave); // wl_keyboard::leave
+                        }
+                        self.keyboard_entered_surface = None;
                     }
                 }
                 Err(aether_client::ClientError::Denied {
@@ -651,23 +726,27 @@ impl WaylandClientSession {
             };
             match deliv.event {
                 InputEvent::PointerMove { x, y } => {
-                    if let (Some(pid), Some(wl_sid)) =
-                        (self.pointer_id, self.resolve_wl_surface(deliv.target_surface_id))
-                    {
-                        self.ensure_pointer_entered(wl_sid, x, y);
+                    if let (Some(pid), Some((wl_sid, fx, fy))) = (
+                        self.pointer_id,
+                        self.resolve_pointer_target(deliv.target_surface_id, x, y),
+                    ) {
+                        self.ensure_pointer_entered_fixed(wl_sid, fx, fy);
+                        self.last_pointer_fixed = (fx, fy);
                         let mut args = Vec::new();
                         wl_put_u32(&mut args, now_ms);
-                        wl_put_i32(&mut args, x << 8);
-                        wl_put_i32(&mut args, y << 8);
+                        wl_put_i32(&mut args, fx);
+                        wl_put_i32(&mut args, fy);
                         self.send_event(pid, 2, &args);
                         self.send_pointer_frame(pid);
                     }
                 }
                 InputEvent::PointerButton { button, pressed } => {
-                    if let (Some(pid), Some(wl_sid)) =
-                        (self.pointer_id, self.resolve_wl_surface(deliv.target_surface_id))
-                    {
-                        self.ensure_pointer_entered(wl_sid, 0, 0);
+                    if let (Some(pid), Some((wl_sid, _, _))) = (
+                        self.pointer_id,
+                        self.resolve_pointer_target(deliv.target_surface_id, 0, 0),
+                    ) {
+                        let (fx, fy) = self.last_pointer_fixed;
+                        self.ensure_pointer_entered_fixed(wl_sid, fx, fy);
                         let serial = self.next_serial();
                         let mut args = Vec::new();
                         wl_put_u32(&mut args, serial);
@@ -907,6 +986,8 @@ impl WaylandClientSession {
                             parent_wl_surface: None,
                             sub_pos_x: 0,
                             sub_pos_y: 0,
+                            buffer_scale: 1,
+                            input_region_empty: false,
                             is_cursor: false,
                             xdg_surface_id: None,
                             xdg_toplevel_id: None,
@@ -928,6 +1009,7 @@ impl WaylandClientSession {
             (WlObject::Compositor, 1) => {
                 if let Some(rid) = wl_get_u32(payload, &mut off) {
                     self.objects.insert(rid, WlObject::Region);
+                    self.regions.insert(rid, RegionState::default());
                 }
             }
             // wl_subcompositor::destroy()
@@ -1028,8 +1110,35 @@ impl WaylandClientSession {
                 self.send_delete_id(obj_id);
             }
             (WlObject::Region, 0) => {
+                self.regions.remove(&obj_id);
                 self.objects.remove(&obj_id);
                 self.send_delete_id(obj_id);
+            }
+            // wl_region::add(x, y, width, height)
+            (WlObject::Region, 1) => {
+                if let (Some(x), Some(y), Some(w), Some(h)) = (
+                    wl_get_i32(payload, &mut off),
+                    wl_get_i32(payload, &mut off),
+                    wl_get_i32(payload, &mut off),
+                    wl_get_i32(payload, &mut off),
+                ) {
+                    if w > 0 && h > 0 {
+                        if let Some(reg) = self.regions.get_mut(&obj_id) {
+                            reg.rects.push(Rect {
+                                x,
+                                y,
+                                width: w as u32,
+                                height: h as u32,
+                            });
+                        }
+                    }
+                }
+            }
+            // wl_region::subtract(x, y, width, height)
+            (WlObject::Region, 2) => {
+                if let Some(reg) = self.regions.get_mut(&obj_id) {
+                    reg.rects.clear();
+                }
             }
             // wl_surface::destroy()
             (WlObject::Surface, 0) => {
@@ -1099,9 +1208,34 @@ impl WaylandClientSession {
                     }
                 }
             }
+            // wl_surface::set_input_region(region)
+            (WlObject::Surface, 5) => {
+                if let Some(reg_id) = wl_get_u32(payload, &mut off) {
+                    let is_empty = if reg_id == 0 {
+                        false
+                    } else {
+                        self.regions
+                            .get(&reg_id)
+                            .is_some_and(|r| r.rects.is_empty())
+                    };
+                    if let Some(surf) = self.surfaces.get_mut(&obj_id) {
+                        surf.input_region_empty = is_empty;
+                    }
+                }
+            }
             // wl_surface::commit()
             (WlObject::Surface, 6) => {
                 self.commit_wl_surface(obj_id);
+            }
+            // wl_surface::set_buffer_scale(scale)
+            (WlObject::Surface, 8) => {
+                if let Some(scale) = wl_get_i32(payload, &mut off) {
+                    if scale >= 1 {
+                        if let Some(surf) = self.surfaces.get_mut(&obj_id) {
+                            surf.buffer_scale = scale as u32;
+                        }
+                    }
+                }
             }
             // xdg_wm_base::destroy()
             (WlObject::XdgWmBase, 0) => {
@@ -1619,6 +1753,13 @@ impl WaylandClientSession {
         let _ = acq.signal();
 
         let (pos_x, pos_y, damage, frame_cb) = {
+            let parent_scale = self
+                .surfaces
+                .get(&wl_sid)
+                .and_then(|s| s.parent_wl_surface)
+                .and_then(|pid| self.surfaces.get(&pid))
+                .map(|p| p.buffer_scale.max(1) as i32)
+                .unwrap_or(1);
             let s = self.surfaces.get_mut(&wl_sid).unwrap();
             let dmg = s.pending_damage.take().unwrap_or(Rect {
                 x: 0,
@@ -1626,7 +1767,12 @@ impl WaylandClientSession {
                 width,
                 height,
             });
-            (s.sub_pos_x, s.sub_pos_y, dmg, s.pending_frame_cb.take())
+            (
+                s.sub_pos_x.saturating_mul(parent_scale),
+                s.sub_pos_y.saturating_mul(parent_scale),
+                dmg,
+                s.pending_frame_cb.take(),
+            )
         };
 
         let _ = self.aether_cc.commit_surface_with_format(
@@ -1818,12 +1964,14 @@ impl WaylandBridgeServer {
             dmabuf_params: HashMap::new(),
             data_sources: HashMap::new(),
             data_offers: HashMap::new(),
+            regions: HashMap::new(),
             surfaces: HashMap::new(),
             aether_to_wl_surface: HashMap::new(),
             pointer_id: None,
             keyboard_id: None,
             seat_version: 5,
             pointer_entered_surface: None,
+            last_pointer_fixed: (0, 0),
             keyboard_entered_surface: None,
             output_id: None,
             data_device_id: None,
