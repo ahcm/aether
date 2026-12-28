@@ -10,6 +10,7 @@ use std::ffi::CString;
 use std::io;
 use std::mem::size_of;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 const O_RDWR: i32 = 2;
@@ -39,6 +40,7 @@ pub const DRM_CLIENT_CAP_ATOMIC: u64 = 3;
 pub const DRM_MODE_CONNECTED: u32 = 1;
 pub const DRM_MODE_TYPE_PREFERRED: u32 = 1 << 3;
 pub const DRM_MODE_PAGE_FLIP_EVENT: u32 = 0x01;
+pub const DRM_MODE_FB_MODIFIERS: u32 = 1 << 1;
 
 pub const DRM_MODE_ATOMIC_TEST_ONLY: u32 = 0x0100;
 pub const DRM_MODE_ATOMIC_NONBLOCK: u32 = 0x0200;
@@ -290,8 +292,25 @@ pub struct DrmModeCrtcPageFlip {
     pub user_data: u64,
 }
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DrmGemClose {
+    pub handle: u32,
+    pub pad: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DrmPrimeHandle {
+    pub handle: u32,
+    pub flags: u32,
+    pub fd: i32,
+}
+
+pub const DRM_IOCTL_GEM_CLOSE: u64 = drm_iow::<DrmGemClose>(0x09);
 pub const DRM_IOCTL_SET_MASTER: u64 = ioc(0, DRM_IOCTL_BASE, 0x1E, 0);
 pub const DRM_IOCTL_DROP_MASTER: u64 = ioc(0, DRM_IOCTL_BASE, 0x1F, 0);
+pub const DRM_IOCTL_PRIME_FD_TO_HANDLE: u64 = drm_iowr::<DrmPrimeHandle>(0x2E);
 pub const DRM_IOCTL_SET_CLIENT_CAP: u64 = drm_iow::<DrmSetClientCap>(0x0D);
 pub const DRM_IOCTL_MODE_GETRESOURCES: u64 = drm_iowr::<DrmModeCardRes>(0xA0);
 pub const DRM_IOCTL_MODE_GETCRTC: u64 = drm_iowr::<DrmModeCrtc>(0xA1);
@@ -734,13 +753,90 @@ impl DrmNode {
         Ok(cmd.fb_id)
     }
 
+    pub fn add_fb2_with_modifier(
+        &self,
+        width: u32,
+        height: u32,
+        pixel_format: u32,
+        handle: u32,
+        pitch: u32,
+        offset: u32,
+        modifier: u64,
+    ) -> io::Result<u32> {
+        let use_mod = modifier != crate::dmabuf::modifier::INVALID;
+        let mut cmd = DrmModeFbCmd2 {
+            fb_id: 0,
+            width,
+            height,
+            pixel_format,
+            flags: if use_mod { DRM_MODE_FB_MODIFIERS } else { 0 },
+            handles: [handle, 0, 0, 0],
+            pitches: [pitch, 0, 0, 0],
+            offsets: [offset, 0, 0, 0],
+            modifier: if use_mod { [modifier, 0, 0, 0] } else { [0; 4] },
+        };
+        self.do_ioctl(DRM_IOCTL_MODE_ADDFB2, &mut cmd)?;
+        Ok(cmd.fb_id)
+    }
+
+    pub fn prime_fd_to_handle(&self, dmabuf_fd: BorrowedFd<'_>) -> io::Result<u32> {
+        let mut arg = DrmPrimeHandle {
+            handle: 0,
+            flags: 0,
+            fd: dmabuf_fd.as_raw_fd(),
+        };
+        self.do_ioctl(DRM_IOCTL_PRIME_FD_TO_HANDLE, &mut arg)?;
+        if arg.handle == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "DRM_IOCTL_PRIME_FD_TO_HANDLE returned handle 0",
+            ));
+        }
+        Ok(arg.handle)
+    }
+
+    pub fn gem_close(&self, handle: u32) -> io::Result<()> {
+        let mut arg = DrmGemClose { handle, pad: 0 };
+        self.do_ioctl(DRM_IOCTL_GEM_CLOSE, &mut arg)
+    }
+
     pub fn rm_fb(&self, mut fb_id: u32) -> io::Result<()> {
         self.do_ioctl(DRM_IOCTL_MODE_RMFB, &mut fb_id)
     }
 }
 
+/// Returns the Linux `dev_t` (`st_rdev`) of a DRM device node such as `/dev/dri/renderD128`.
+pub fn drm_device_dev_t(path: &Path) -> Option<u64> {
+    std::fs::metadata(path).ok().map(|m| m.rdev())
+}
+
+/// Resolves the primary DRM render node `dev_t` for `zwp_linux_dmabuf_v1` v4 feedback.
+pub fn default_render_node_dev_t() -> Option<u64> {
+    for candidate in ["/dev/dri/renderD128", "/dev/dri/renderD129", "/dev/dri/card0"] {
+        if let Some(dev) = drm_device_dev_t(Path::new(candidate)) {
+            if dev != 0 {
+                return Some(dev);
+            }
+        }
+    }
+    None
+}
+
 impl AsFd for DrmNode {
     fn as_fd(&self) -> BorrowedFd<'_> {
         self.fd.as_fd()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prime_and_gem_close_abi_matches_linux_headers() {
+        assert_eq!(size_of::<DrmGemClose>(), 8);
+        assert_eq!(size_of::<DrmPrimeHandle>(), 12);
+        assert_eq!(DRM_IOCTL_GEM_CLOSE, 0x4008_6409);
+        assert_eq!(DRM_IOCTL_PRIME_FD_TO_HANDLE, 0xC00C_642E);
     }
 }

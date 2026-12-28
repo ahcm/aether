@@ -9,7 +9,8 @@
 //! - `Alt+H` / `Super+H`: shrink master pane (-5%)
 //! - `Alt+L` / `Super+L`: grow master pane (+5%)
 //! - `Alt+M` / `Super+M`: swap/promote focused window to master
-//! - `Alt+F` / `Super+F`: toggle monocle (fullscreen) layout
+//! - `Alt+F` / `Super+F`: toggle monocle layout
+//! - `Alt+Shift+F` / `Super+Shift+F`: toggle true borderless fullscreen (hides top bar)
 //! - `Alt+Q` / `Super+Q`: close focused window
 //! - `PrintScreen` / `Alt+P` / `Super+P`: capture capability-gated PNG screenshot
 
@@ -23,7 +24,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aether_client::{BrokerClient, CommitParams, CompositorClient};
-use aether_input::{MOD_ALT, MOD_SUPER};
+use aether_input::{MOD_ALT, MOD_SHIFT, MOD_SUPER};
 use aether_shell::{MasterStackTiler, encode_argb8888_png, render_status_bar};
 use aether_wire::{
     CapabilityScope, ColorMeta, InputEvent, ProtectionFlags, Rect, ShmMemfd, Stratum, Transform2D,
@@ -245,7 +246,7 @@ fn main() -> std::io::Result<()> {
         .request_capability(CapabilityScope::LayoutControl, 0)
         .expect("shell layout cap");
 
-    // Register scoped global WM hotkeys (Alt + key, Super + key, and PrintScreen).
+    // Register scoped global WM hotkeys (Alt + key, Super + key, Shift+F fullscreen, PrintScreen).
     let wm_keys = [KEY_ENTER, KEY_J, KEY_K, KEY_H, KEY_L, KEY_M, KEY_F, KEY_Q, KEY_P];
     let mut hotkey_tokens = Vec::new();
     for kc in wm_keys {
@@ -259,6 +260,17 @@ fn main() -> std::io::Result<()> {
             ) {
                 hotkey_tokens.push(tok);
             }
+        }
+    }
+    for mods in [MOD_ALT | MOD_SHIFT, MOD_SUPER | MOD_SHIFT] {
+        if let Ok((_, _, tok)) = bc.request_capability(
+            CapabilityScope::RegisterHotkey {
+                keycode: KEY_F,
+                modifiers: mods,
+            },
+            0,
+        ) {
+            hotkey_tokens.push(tok);
         }
     }
     for prt_kc in [KEY_SYSRQ, KEY_PRINT] {
@@ -289,6 +301,7 @@ fn main() -> std::io::Result<()> {
     let bar_h = tiler.bar_height.max(1);
     let mut last_applied: HashMap<u64, Rect> = HashMap::new();
     let mut last_bar_label = String::new();
+    let mut last_bar_hidden = false;
     let mut status_notice: Option<(String, Instant)> = None;
 
     while !terminate.load(Ordering::Acquire) {
@@ -299,8 +312,8 @@ fn main() -> std::io::Result<()> {
             }
             if let InputEvent::Key {
                 keycode,
+                modifiers,
                 pressed: true,
-                ..
             } = deliv.event
             {
                 match keycode {
@@ -330,7 +343,11 @@ fn main() -> std::io::Result<()> {
                         layout_dirty = true;
                     }
                     KEY_F => {
-                        tiler.toggle_monocle();
+                        if (modifiers & MOD_SHIFT) != 0 {
+                            tiler.toggle_fullscreen();
+                        } else {
+                            tiler.toggle_monocle();
+                        }
                         layout_dirty = true;
                     }
                     KEY_Q => {
@@ -382,12 +399,18 @@ fn main() -> std::io::Result<()> {
                 status_notice = None;
             }
             let plan = tiler.compute_layout(&surfaces);
-            let mode = if tiler.monocle { "MONO" } else { "TILE" };
+            let mode = if tiler.fullscreen {
+                "FULL"
+            } else if tiler.monocle {
+                "MONO"
+            } else {
+                "TILE"
+            };
             let bar_label = if let Some((ref msg, _)) = status_notice {
                 format!("AETHER | W:{} | {} | {}", plan.len(), mode, msg)
             } else if out_w >= 1000 {
                 format!(
-                    "AETHER | W:{} | {} {}% | ALT+RET:TERM  J/K:FOC  H/L:SIZE  M:SWAP  F:FULL  Q:CLOSE  PRTSC:SHOT",
+                    "AETHER | W:{} | {} {}% | ALT+RET:TERM  J/K:FOC  H/L:SIZE  M:SWAP  F:MONO  SHFT+F:FULL  Q:CLOSE  PRTSC:SHOT",
                     plan.len(),
                     mode,
                     tiler.master_ratio_pct
@@ -396,19 +419,21 @@ fn main() -> std::io::Result<()> {
                 format!("AETHER W:{} {}", plan.len(), mode)
             };
 
-            if bar_label != last_bar_label {
+            let bar_hidden = tiler.fullscreen;
+            if bar_hidden != last_bar_hidden || (!bar_hidden && bar_label != last_bar_label) {
                 let shm = ShmMemfd::create((out_w as usize) * (bar_h as usize) * 4)?;
                 {
                     let mut map = shm.map_mut()?;
                     render_status_bar(out_w, bar_h, &bar_label, map.as_mut_slice());
                 }
+                let bar_y = if bar_hidden { -(bar_h as i32) } else { 0 };
                 let _ = cc.commit_surface(CommitParams {
                     surface_handle: bar_handle,
                     width: out_w,
                     height: bar_h,
                     stride: out_w * 4,
                     pos_x: 0,
-                    pos_y: 0,
+                    pos_y: bar_y,
                     damage: Rect {
                         x: 0,
                         y: 0,
@@ -425,6 +450,7 @@ fn main() -> std::io::Result<()> {
                     release_fence: None,
                 });
                 last_bar_label = bar_label;
+                last_bar_hidden = bar_hidden;
             }
 
             for (sid, rect) in plan {

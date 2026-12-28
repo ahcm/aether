@@ -517,6 +517,23 @@ impl ShmMemfd {
         Ok(Self { fd, len })
     }
 
+    /// Wraps an external DMA-BUF fd without requiring `lseek(SEEK_END)` to succeed or match linear size.
+    pub fn from_dmabuf_fd(fd: OwnedFd, declared_len: usize) -> Self {
+        let end = unsafe { lseek(fd.as_raw_fd(), 0, SEEK_END) };
+        if end > 0 {
+            let _ = unsafe { lseek(fd.as_raw_fd(), 0, SEEK_SET) };
+            Self {
+                fd,
+                len: (end as usize).max(declared_len),
+            }
+        } else {
+            Self {
+                fd,
+                len: declared_len.max(1),
+            }
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.len
     }

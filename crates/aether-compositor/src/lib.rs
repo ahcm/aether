@@ -15,7 +15,7 @@ use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::Path;
 
-use aether_gpu::{CompositeLayer, FrameRenderer, HybridRenderer};
+use aether_gpu::{CompositeLayer, FrameRenderer, HybridRenderer, VulkanDevice};
 use aether_kms::{
     DisplayColorCaps, DmaBufDesc, DmaBufHeap, DmaBufPlane, FormatCaps, FormatModifierPair, fourcc,
     modifier, validate_dmabuf_import,
@@ -47,6 +47,8 @@ pub struct CompositorConfig {
     pub cursor_visible: bool,
     /// When true, uses `HybridRenderer::auto()` (Vulkan GPU with software fallback).
     pub use_gpu_renderer: bool,
+    /// When true, enables zero-copy KMS direct scanout bypass for full-output 1:1 DMA-BUF surfaces.
+    pub kms_direct_scanout: bool,
 }
 
 impl CompositorConfig {
@@ -69,8 +71,21 @@ impl CompositorConfig {
             indicator_color: DEFAULT_INDICATOR_COLOR,
             cursor_visible: false,
             use_gpu_renderer: false,
+            kms_direct_scanout: false,
         }
     }
+}
+
+/// Borrowed descriptor for zero-copy KMS PRIME direct scanout (`DRM_IOCTL_PRIME_FD_TO_HANDLE`).
+pub struct DirectScanoutCandidate<'a> {
+    pub surface_id: u64,
+    pub fd: BorrowedFd<'a>,
+    pub width: u32,
+    pub height: u32,
+    pub fourcc: u32,
+    pub stride: u32,
+    pub offset: u32,
+    pub modifier: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -120,6 +135,7 @@ struct LatchedSurface {
     commit_seq: u64,
     width: u32,
     height: u32,
+    stride: u32,
     pos_x: i32,
     pos_y: i32,
     clip: Option<Rect>,
@@ -129,8 +145,12 @@ struct LatchedSurface {
     protection: ProtectionFlags,
     semantics: Vec<SemanticNode>,
     opaque: bool,
-    /// ARGB8888 pixels copied from client ShmMemfd upon latch before signaling release_fence.
+    /// ARGB8888 pixels copied from client ShmMemfd or Vulkan DMA-BUF readback.
     pixels: Vec<u32>,
+    /// False when CPU pixel readback was skipped for zero-copy KMS direct scanout.
+    pixels_valid: bool,
+    /// Retained buffer fd for zero-copy KMS direct scanout or deferred fallback readback.
+    scanout_buffer: Option<ShmMemfd>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,6 +169,8 @@ struct SurfaceState {
     z_index: i32,
     sync_with_parent: bool,
     layout_override: Option<Rect>,
+    direct_scanout_rejected: bool,
+    last_rejected_modifier: u64,
     pending: VecDeque<PendingCommit>,
     committed: Option<LatchedSurface>,
     feedback: VecDeque<FeedbackEntry>,
@@ -190,6 +212,10 @@ pub struct HeadlessCompositor {
     pointer_y: i32,
     clipboard: Option<(String, Vec<u8>)>,
     gpu_renderer: Option<HybridRenderer>,
+    dmabuf_importer: Option<VulkanDevice>,
+    dmabuf_importer_probed: bool,
+    direct_scanout_sid: Option<u64>,
+    framebuffer_composited: bool,
     dirty: bool,
     rx_buf: Vec<u8>,
     ctrl_buf: Vec<u8>,
@@ -241,10 +267,78 @@ impl HeadlessCompositor {
             pointer_y: init_py,
             clipboard: None,
             gpu_renderer,
+            dmabuf_importer: None,
+            dmabuf_importer_probed: false,
+            direct_scanout_sid: None,
+            framebuffer_composited: false,
             dirty: true,
             rx_buf: vec![0u8; MAX_PAYLOAD_BYTES + FRAME_HEADER_LEN],
             ctrl_buf: vec![0u8; MAX_PAYLOAD_BYTES + FRAME_HEADER_LEN],
         })
+    }
+
+    /// Returns a zero-copy KMS direct scanout candidate when the current frame bypassed CPU compositing.
+    pub fn direct_scanout_candidate(&self) -> Option<DirectScanoutCandidate<'_>> {
+        let sid = self.direct_scanout_sid?;
+        let surf = self.surfaces.get(&sid)?;
+        let l = surf.committed.as_ref()?;
+        let shm = l.scanout_buffer.as_ref()?;
+        Some(DirectScanoutCandidate {
+            surface_id: sid,
+            fd: shm.as_fd(),
+            width: l.width,
+            height: l.height,
+            fourcc: l.buffer_format.fourcc,
+            stride: l.stride,
+            offset: l.buffer_format.offset,
+            modifier: l.buffer_format.modifier,
+        })
+    }
+
+    /// Marks the active direct-scanout surface as incompatible with KMS PRIME scanout and
+    /// materializes the CPU-composited framebuffer as a seamless fallback.
+    pub fn fallback_composite_framebuffer(&mut self) {
+        if let Some(sid) = self.direct_scanout_sid.take() {
+            if let Some(surf) = self.surfaces.get_mut(&sid) {
+                if let Some(ref l) = surf.committed {
+                    surf.direct_scanout_rejected = true;
+                    surf.last_rejected_modifier = l.buffer_format.modifier;
+                }
+            }
+            if !self.framebuffer_composited {
+                // Lazily ensure Vulkan importer if needed for non-linear DMA-BUF fallback.
+                let needs_vk = self.surfaces.get(&sid).and_then(|s| s.committed.as_ref()).is_some_and(
+                    |l| !l.pixels_valid && l.buffer_format.modifier != modifier::LINEAR,
+                );
+                if needs_vk && !self.dmabuf_importer_probed {
+                    self.dmabuf_importer_probed = true;
+                    self.dmabuf_importer = VulkanDevice::try_create().ok();
+                }
+                if let Some(surf) = self.surfaces.get_mut(&sid) {
+                    if let Some(ref mut l) = surf.committed {
+                        if !l.pixels_valid {
+                            if let Some(ref shm) = l.scanout_buffer {
+                                let force_opaque = l.buffer_format.fourcc == fourcc::XRGB8888;
+                                l.opaque = decode_buffer_pixels(
+                                    shm,
+                                    l.width,
+                                    l.height,
+                                    l.stride,
+                                    l.buffer_format,
+                                    force_opaque,
+                                    None,
+                                    &mut l.pixels,
+                                    &mut self.dmabuf_importer,
+                                    &mut self.dmabuf_importer_probed,
+                                );
+                                l.pixels_valid = true;
+                            }
+                        }
+                    }
+                }
+                self.composite_current_frame(self.capture_indicator_active);
+            }
+        }
     }
 
     pub fn gpu_backend_name(&self) -> &'static str {
@@ -918,6 +1012,13 @@ impl HeadlessCompositor {
         let mut latched_parents: HashSet<u64> = HashSet::new();
 
         // Phase 2a: independent surfaces (root surfaces and desynchronized subsurfaces).
+        let capture_active = self
+            .grants
+            .values()
+            .any(|g| g.scope.requires_capture_indicator());
+        let out_w = self.config.width;
+        let out_h = self.config.height;
+
         let mut newly_mapped_normal: Option<u64> = None;
         let indep_ids: Vec<u64> = self
             .surfaces
@@ -926,10 +1027,28 @@ impl HeadlessCompositor {
             .map(|s| s.id)
             .collect();
         for sid in indep_ids {
+            let allow_direct_skip = self.config.kms_direct_scanout && !capture_active && {
+                let s = &self.surfaces[&sid];
+                s.parent.is_none()
+                    && s.stratum == Stratum::Normal
+                    && !s.direct_scanout_rejected
+                    && s.layout_override
+                        .is_some_and(|r| r.x == 0 && r.y == 0 && r.width == out_w && r.height == out_h)
+            };
             let surf = self.surfaces.get_mut(&sid).unwrap();
             let was_unmapped = surf.committed.is_none();
             let is_normal_root = surf.parent.is_none() && surf.stratum == Stratum::Normal;
-            let (latched, dropped) = latch_surface_pending(surf, frame_seq, timestamp_ns, max_wait);
+            let (latched, dropped) = latch_surface_pending(
+                surf,
+                frame_seq,
+                timestamp_ns,
+                max_wait,
+                out_w,
+                out_h,
+                allow_direct_skip,
+                &mut self.dmabuf_importer,
+                &mut self.dmabuf_importer_probed,
+            );
             if latched > 0 {
                 latched_parents.insert(sid);
                 if was_unmapped && is_normal_root && surf.committed.is_some() {
@@ -977,6 +1096,11 @@ impl HeadlessCompositor {
                     frame_seq,
                     timestamp_ns,
                     max_wait,
+                    out_w,
+                    out_h,
+                    false,
+                    &mut self.dmabuf_importer,
+                    &mut self.dmabuf_importer_probed,
                 );
                 if latched > 0 {
                     latched_parents.insert(sid);
@@ -986,13 +1110,132 @@ impl HeadlessCompositor {
             }
         }
 
-        // 3. Composite output (and redacted capture framebuffer only when capture is active).
-        let capture_active = self
-            .grants
-            .values()
-            .any(|g| g.scope.requires_capture_indicator());
+        // 3. Check zero-copy KMS direct scanout eligibility (single full-output 1:1 Normal surface).
         self.capture_indicator_active = capture_active;
+        self.direct_scanout_sid = None;
+        self.framebuffer_composited = false;
 
+        let direct_candidate_sid = if self.config.kms_direct_scanout && !capture_active {
+            self.find_direct_scanout_surface()
+        } else {
+            None
+        };
+
+        if let Some(sid) = direct_candidate_sid {
+            self.direct_scanout_sid = Some(sid);
+        } else {
+            // Materialize pixels for any surface whose readback was optimistically skipped.
+            let need_decode: Vec<u64> = self
+                .surfaces
+                .iter()
+                .filter_map(|(&sid, s)| {
+                    s.committed
+                        .as_ref()
+                        .filter(|l| !l.pixels_valid && l.scanout_buffer.is_some())
+                        .map(|_| sid)
+                })
+                .collect();
+            for sid in need_decode {
+                if let Some(surf) = self.surfaces.get_mut(&sid) {
+                    if let Some(ref mut l) = surf.committed {
+                        if let Some(ref shm) = l.scanout_buffer {
+                            let force_opaque = l.buffer_format.fourcc == fourcc::XRGB8888;
+                            l.opaque = decode_buffer_pixels(
+                                shm,
+                                l.width,
+                                l.height,
+                                l.stride,
+                                l.buffer_format,
+                                force_opaque,
+                                None,
+                                &mut l.pixels,
+                                &mut self.dmabuf_importer,
+                                &mut self.dmabuf_importer_probed,
+                            );
+                            l.pixels_valid = true;
+                        }
+                    }
+                }
+            }
+            self.composite_current_frame(capture_active);
+        }
+
+        self.dirty = false;
+
+        // Keep Broker's cached frame_seq synchronized so ephemeral TTL grants do not expire prematurely.
+        if frame_seq.is_multiple_of(4) {
+            if let Some(ref link) = self.control_link {
+                let ack = ControlMsg::Ack {
+                    epoch: self.epoch,
+                    frame_seq,
+                };
+                if let Ok(bytes) = ack.encode() {
+                    let _ = link.send_packet(&bytes, &[]);
+                }
+            }
+        }
+
+        FrameStats {
+            frame_seq,
+            timestamp_ns,
+            latched_commits,
+            dropped_hung_commits,
+            capture_indicator_active: capture_active,
+        }
+    }
+
+    fn find_direct_scanout_surface(&self) -> Option<u64> {
+        let out_w = self.config.width;
+        let out_h = self.config.height;
+        let out_rect = Rect {
+            x: 0,
+            y: 0,
+            width: out_w,
+            height: out_h,
+        };
+        let order = self.sorted_render_order();
+        let mut visible: Vec<u64> = Vec::new();
+        for &(_, sid) in &order {
+            let (ox, oy) = self.effective_origin(sid);
+            let l = self.surfaces[&sid].committed.as_ref()?;
+            let (dw, dh) = transformed_dims(l.width, l.height, l.transform);
+            let srect = Rect {
+                x: ox,
+                y: oy,
+                width: dw,
+                height: dh,
+            };
+            let inter = intersect_rects(srect, out_rect);
+            if inter.width > 0 && inter.height > 0 {
+                visible.push(sid);
+            }
+        }
+        if visible.len() != 1 {
+            return None;
+        }
+        let sid = visible[0];
+        let s = &self.surfaces[&sid];
+        if s.parent.is_some() || s.stratum != Stratum::Normal || s.direct_scanout_rejected {
+            return None;
+        }
+        let l = s.committed.as_ref()?;
+        let (ox, oy) = self.effective_origin(sid);
+        if ox != 0
+            || oy != 0
+            || l.width != out_w
+            || l.height != out_h
+            || l.transform.scale_x_fp16 != 65_536
+            || l.transform.scale_y_fp16 != 65_536
+            || l.transform.rotation_deg != 0
+            || l.clip.is_some()
+            || l.scanout_buffer.is_none()
+        {
+            return None;
+        }
+        Some(sid)
+    }
+
+    fn composite_current_frame(&mut self, capture_active: bool) {
         self.framebuffer.fill(self.config.clear_color);
         if capture_active {
             self.capture_framebuffer.fill(self.config.clear_color);
@@ -1095,19 +1338,25 @@ impl HeadlessCompositor {
                     width: latched.width,
                     height: latched.height,
                 });
-                let border_color = if self.focused_surface_id == Some(sid) {
-                    0xFF38_BDF8
-                } else {
-                    0xFF33_4155
-                };
-                draw_outer_border(
-                    &mut self.framebuffer,
-                    out_w,
-                    out_h,
-                    frame_rect,
-                    border_w,
-                    border_color,
-                );
+                let is_borderless_fullscreen = frame_rect.x <= 0
+                    && frame_rect.y <= 0
+                    && frame_rect.width >= out_w
+                    && frame_rect.height >= out_h;
+                if !is_borderless_fullscreen {
+                    let border_color = if self.focused_surface_id == Some(sid) {
+                        0xFF38_BDF8
+                    } else {
+                        0xFF33_4155
+                    };
+                    draw_outer_border(
+                        &mut self.framebuffer,
+                        out_w,
+                        out_h,
+                        frame_rect,
+                        border_w,
+                        border_color,
+                    );
+                }
             }
 
             if capture_active {
@@ -1162,28 +1411,7 @@ impl HeadlessCompositor {
             );
         }
 
-        self.dirty = false;
-
-        // Keep Broker's cached frame_seq synchronized so ephemeral TTL grants do not expire prematurely.
-        if frame_seq.is_multiple_of(4) {
-            if let Some(ref link) = self.control_link {
-                let ack = ControlMsg::Ack {
-                    epoch: self.epoch,
-                    frame_seq,
-                };
-                if let Ok(bytes) = ack.encode() {
-                    let _ = link.send_packet(&bytes, &[]);
-                }
-            }
-        }
-
-        FrameStats {
-            frame_seq,
-            timestamp_ns,
-            latched_commits,
-            dropped_hung_commits,
-            capture_indicator_active: capture_active,
-        }
+        self.framebuffer_composited = true;
     }
 
     fn validate_capability(
@@ -1437,6 +1665,8 @@ impl HeadlessCompositor {
                         z_index: 0,
                         sync_with_parent: false,
                         layout_override: None,
+                        direct_scanout_rejected: false,
+                        last_rejected_modifier: modifier::INVALID,
                         pending: VecDeque::new(),
                         committed: None,
                         feedback: VecDeque::new(),
@@ -1548,6 +1778,8 @@ impl HeadlessCompositor {
                         z_index,
                         sync_with_parent,
                         layout_override: None,
+                        direct_scanout_rejected: false,
+                        last_rejected_modifier: modifier::INVALID,
                         pending: VecDeque::new(),
                         committed: None,
                         feedback: VecDeque::new(),
@@ -1671,32 +1903,47 @@ impl HeadlessCompositor {
                 let expected_bytes = (buffer_format.offset as usize)
                     .saturating_add((stride as usize).saturating_mul(height as usize));
                 // Validate DMA-BUF / buffer format descriptor through aether-kms.
+                // Accept ARGB8888/XRGB8888 with LINEAR or GPU hardware modifiers (single-plane).
+                let mut supported_pairs = vec![
+                    FormatModifierPair {
+                        fourcc: fourcc::ARGB8888,
+                        modifier: modifier::LINEAR,
+                    },
+                    FormatModifierPair {
+                        fourcc: fourcc::XRGB8888,
+                        modifier: modifier::LINEAR,
+                    },
+                    FormatModifierPair {
+                        fourcc: fourcc::ARGB8888,
+                        modifier: modifier::AMD_GFX11_DCC,
+                    },
+                    FormatModifierPair {
+                        fourcc: fourcc::XRGB8888,
+                        modifier: modifier::I915_Y_TILED,
+                    },
+                ];
+                if matches!(buffer_format.fourcc, fourcc::ARGB8888 | fourcc::XRGB8888)
+                    && buffer_format.modifier != modifier::INVALID
+                {
+                    supported_pairs.push(FormatModifierPair {
+                        fourcc: buffer_format.fourcc,
+                        modifier: buffer_format.modifier,
+                    });
+                }
                 let format_caps = FormatCaps {
-                    supported: vec![
-                        FormatModifierPair {
-                            fourcc: fourcc::ARGB8888,
-                            modifier: modifier::LINEAR,
-                        },
-                        FormatModifierPair {
-                            fourcc: fourcc::XRGB8888,
-                            modifier: modifier::LINEAR,
-                        },
-                        FormatModifierPair {
-                            fourcc: fourcc::ARGB8888,
-                            modifier: modifier::AMD_GFX11_DCC,
-                        },
-                        FormatModifierPair {
-                            fourcc: fourcc::XRGB8888,
-                            modifier: modifier::I915_Y_TILED,
-                        },
-                    ],
+                    supported: supported_pairs,
                     allow_protected_heap: true,
                     max_width: 4096,
                     max_height: 4096,
                 };
+                let normalized_mod_for_check = if buffer_format.modifier == modifier::INVALID {
+                    modifier::LINEAR
+                } else {
+                    buffer_format.modifier
+                };
                 let dmabuf_desc = DmaBufDesc {
                     fourcc: buffer_format.fourcc,
-                    modifier: buffer_format.modifier,
+                    modifier: normalized_mod_for_check,
                     width,
                     height,
                     planes: vec![DmaBufPlane {
@@ -1731,17 +1978,21 @@ impl HeadlessCompositor {
                             Vec::new(),
                         );
                     };
-                    match ShmMemfd::from_owned_fd(fd, expected_bytes) {
-                        Ok(shm) => Some(shm),
-                        Err(e) => {
-                            return (
-                                CompositorMsg::Error {
-                                    code: ErrorCode::InvalidArgument,
-                                    message: format!("invalid buffer fd: {e}"),
-                                },
-                                Vec::new(),
-                            );
+                    if buffer_format.modifier == modifier::LINEAR {
+                        match ShmMemfd::from_owned_fd(fd, expected_bytes) {
+                            Ok(shm) => Some(shm),
+                            Err(e) => {
+                                return (
+                                    CompositorMsg::Error {
+                                        code: ErrorCode::InvalidArgument,
+                                        message: format!("invalid buffer fd: {e}"),
+                                    },
+                                    Vec::new(),
+                                );
+                            }
                         }
+                    } else {
+                        Some(ShmMemfd::from_dmabuf_fd(fd, expected_bytes))
                     }
                 } else {
                     None
@@ -2332,8 +2583,9 @@ impl HeadlessCompositor {
     }
 }
 
-/// Copies ARGB8888 pixels from `shm` into reusable `out` buffer, updating only `damage`
-/// when reusing an identically sized buffer, and returns whether all copied pixels are opaque.
+/// Copies ARGB8888 pixels from linear `shm` into reusable `out` buffer, updating only `damage`
+/// when reusing an identically sized buffer. Returns `Some(all_opaque)` on success or `None` if
+/// CPU mmap is unavailable (e.g., VRAM-only GPU DMA-BUF).
 #[allow(clippy::too_many_arguments)]
 fn copy_argb_pixels_into(
     shm: &ShmMemfd,
@@ -2344,7 +2596,7 @@ fn copy_argb_pixels_into(
     force_opaque: bool,
     damage: Option<Rect>,
     out: &mut Vec<u32>,
-) -> bool {
+) -> Option<bool> {
     let w = width as usize;
     let h = height as usize;
     let total = w * h;
@@ -2362,42 +2614,110 @@ fn copy_argb_pixels_into(
         let dx1 = d.x.saturating_add(d.width as i32).clamp(0, width as i32) as usize;
         let dy1 = d.y.saturating_add(d.height as i32).clamp(0, height as i32) as usize;
         if dx1 <= dx0 || dy1 <= dy0 {
-            return force_opaque;
+            return Some(force_opaque);
         }
         (dx0, dy0, dx1, dy1)
     };
 
+    let map = shm.map_read_only().ok()?;
+    let src = map.as_slice();
+    let s_stride = stride as usize;
+    let span = x1 - x0;
     let mut all_opaque = true;
-    if let Ok(map) = shm.map_read_only() {
-        let src = map.as_slice();
-        let s_stride = stride as usize;
-        let span = x1 - x0;
-        for y in y0..y1 {
-            let row_byte_start = base_offset + y * s_stride + x0 * 4;
-            let row_byte_end = row_byte_start + span * 4;
-            if row_byte_end > src.len() {
-                continue;
+    for y in y0..y1 {
+        let row_byte_start = base_offset + y * s_stride + x0 * 4;
+        let row_byte_end = row_byte_start + span * 4;
+        if row_byte_end > src.len() {
+            continue;
+        }
+        let src_row = &src[row_byte_start..row_byte_end];
+        let dst_row = &mut out[y * w + x0..y * w + x1];
+        if force_opaque {
+            for (dst, ch) in dst_row.iter_mut().zip(src_row.chunks_exact(4)) {
+                *dst = u32::from_le_bytes([ch[0], ch[1], ch[2], 0xFF]);
             }
-            let src_row = &src[row_byte_start..row_byte_end];
-            let dst_row = &mut out[y * w + x0..y * w + x1];
-            if force_opaque {
-                for (dst, ch) in dst_row.iter_mut().zip(src_row.chunks_exact(4)) {
-                    *dst = u32::from_le_bytes([ch[0], ch[1], ch[2], 0xFF]);
-                }
-            } else {
-                let mut row_and = 0xFF00_0000u32;
-                for (dst, ch) in dst_row.iter_mut().zip(src_row.chunks_exact(4)) {
-                    let px = u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
-                    row_and &= px;
-                    *dst = px;
-                }
-                if (row_and & 0xFF00_0000) != 0xFF00_0000 {
-                    all_opaque = false;
-                }
+        } else {
+            let mut row_and = 0xFF00_0000u32;
+            for (dst, ch) in dst_row.iter_mut().zip(src_row.chunks_exact(4)) {
+                let px = u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
+                row_and &= px;
+                *dst = px;
+            }
+            if (row_and & 0xFF00_0000) != 0xFF00_0000 {
+                all_opaque = false;
             }
         }
     }
-    force_opaque || all_opaque
+    Some(force_opaque || all_opaque)
+}
+
+/// Decodes an SHM or GPU DMA-BUF buffer into ARGB8888 `out` pixels.
+///
+/// Uses zero-overhead CPU `mmap` for linear buffers and lazily initializes a Vulkan
+/// `VK_EXT_external_memory_dma_buf` importer for tiled/compressed/VRAM GPU DMA-BUFs.
+#[allow(clippy::too_many_arguments)]
+fn decode_buffer_pixels(
+    shm: &ShmMemfd,
+    width: u32,
+    height: u32,
+    stride: u32,
+    buffer_format: BufferFormatMeta,
+    force_opaque: bool,
+    damage: Option<Rect>,
+    out: &mut Vec<u32>,
+    dmabuf_importer: &mut Option<VulkanDevice>,
+    dmabuf_importer_probed: &mut bool,
+) -> bool {
+    if buffer_format.modifier == modifier::LINEAR {
+        if let Some(opaque) = copy_argb_pixels_into(
+            shm,
+            width,
+            height,
+            stride,
+            buffer_format.offset as usize,
+            force_opaque,
+            damage,
+            out,
+        ) {
+            return opaque;
+        }
+    }
+    if !*dmabuf_importer_probed {
+        *dmabuf_importer_probed = true;
+        *dmabuf_importer = VulkanDevice::try_create().ok();
+    }
+    if let Some(vk) = dmabuf_importer.as_mut() {
+        if let Ok(dup_fd) = shm.as_fd().try_clone_to_owned() {
+            let desc = DmaBufDesc {
+                fourcc: buffer_format.fourcc,
+                modifier: buffer_format.modifier,
+                width,
+                height,
+                planes: vec![DmaBufPlane {
+                    offset: u64::from(buffer_format.offset),
+                    stride,
+                    size_bytes: (stride as u64).saturating_mul(height as u64),
+                }],
+                heap: DmaBufHeap::DeviceLocal,
+                provenance_identity: IdentityId(0),
+            };
+            if let Ok(opaque) = vk.readback_dmabuf_to_argb8888(&desc, dup_fd, force_opaque, out) {
+                return opaque;
+            }
+        }
+    }
+    // Last-resort linear mmap attempt if Vulkan readback unavailable.
+    copy_argb_pixels_into(
+        shm,
+        width,
+        height,
+        stride,
+        buffer_format.offset as usize,
+        force_opaque,
+        damage,
+        out,
+    )
+    .unwrap_or(force_opaque)
 }
 
 fn export_pixels_memfd(pixels: &[u32]) -> io::Result<OwnedFd> {
@@ -2427,11 +2747,17 @@ fn fill_rect(fb: &mut [u32], fb_w: u32, fb_h: u32, rect: Rect, color: u32) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn latch_surface_pending(
     surface: &mut SurfaceState,
     frame_seq: u64,
     timestamp_ns: u64,
     max_wait: u64,
+    out_w: u32,
+    out_h: u32,
+    allow_direct_skip: bool,
+    dmabuf_importer: &mut Option<VulkanDevice>,
+    dmabuf_importer_probed: &mut bool,
 ) -> (usize, usize) {
     let mut latched = 0usize;
     let mut dropped = 0usize;
@@ -2442,47 +2768,73 @@ fn latch_surface_pending(
         };
         if ready {
             let commit = surface.pending.pop_front().unwrap();
+            if surface.direct_scanout_rejected
+                && commit.buffer_format.modifier != surface.last_rejected_modifier
+            {
+                surface.direct_scanout_rejected = false;
+            }
             let prev = surface.committed.take();
-            let (mut pixels, prev_same_dims, prev_opaque) = match prev {
+            let (mut pixels, prev_same_dims, prev_opaque, prev_valid) = match prev {
                 Some(p) => {
                     let same = p.width == commit.width && p.height == commit.height;
-                    (p.pixels, same, p.opaque)
+                    (p.pixels, same, p.opaque, p.pixels_valid)
                 }
-                None => (Vec::new(), false, false),
+                None => (Vec::new(), false, false, false),
             };
             let force_opaque = commit.buffer_format.fourcc == fourcc::XRGB8888;
-            let opaque = if let Some(ref shm) = commit.buffer {
-                let damage_opt = if prev_same_dims && commit.damage.width > 0 && commit.damage.height > 0 {
+            let skip_cpu = allow_direct_skip
+                && commit.buffer.is_some()
+                && commit.width == out_w
+                && commit.height == out_h
+                && commit.transform.scale_x_fp16 == 65_536
+                && commit.transform.scale_y_fp16 == 65_536
+                && commit.transform.rotation_deg == 0
+                && commit.clip.is_none();
+
+            let (opaque, pixels_valid) = if skip_cpu {
+                (force_opaque, false)
+            } else if let Some(ref shm) = commit.buffer {
+                let damage_opt = if prev_same_dims
+                    && prev_valid
+                    && commit.buffer_format.modifier == modifier::LINEAR
+                    && commit.damage.width > 0
+                    && commit.damage.height > 0
+                {
                     Some(commit.damage)
                 } else {
                     None
                 };
-                let region_opaque = copy_argb_pixels_into(
+                let region_opaque = decode_buffer_pixels(
                     shm,
                     commit.width,
                     commit.height,
                     commit.stride,
-                    commit.buffer_format.offset as usize,
+                    commit.buffer_format,
                     force_opaque,
                     damage_opt,
                     &mut pixels,
+                    dmabuf_importer,
+                    dmabuf_importer_probed,
                 );
-                if damage_opt.is_some() {
+                let opq = if damage_opt.is_some() {
                     prev_opaque && region_opaque
                 } else {
                     region_opaque
-                }
-            } else if prev_same_dims {
-                prev_opaque
+                };
+                (opq, true)
+            } else if prev_same_dims && prev_valid {
+                (prev_opaque, true)
             } else {
                 pixels.clear();
                 pixels.resize((commit.width as usize) * (commit.height as usize), 0);
-                false
+                (false, true)
             };
+
             surface.committed = Some(LatchedSurface {
                 commit_seq: commit.commit_seq,
                 width: commit.width,
                 height: commit.height,
+                stride: commit.stride,
                 pos_x: commit.pos_x,
                 pos_y: commit.pos_y,
                 clip: commit.clip,
@@ -2493,6 +2845,8 @@ fn latch_surface_pending(
                 semantics: commit.semantics,
                 opaque,
                 pixels,
+                pixels_valid,
+                scanout_buffer: commit.buffer,
             });
             if let Some(ref rel) = commit.release_fence {
                 let _ = rel.signal();

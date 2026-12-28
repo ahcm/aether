@@ -133,6 +133,7 @@ fn main() -> std::io::Result<()> {
     let mut cfg = CompositorConfig::headless(args.width, args.height);
     cfg.cursor_visible = kms_sink.is_some() || !evdev.fds().is_empty();
     cfg.use_gpu_renderer = args.use_gpu;
+    cfg.kms_direct_scanout = kms_sink.is_some();
     let mut compositor =
         HeadlessCompositor::bind_daemons(cfg, &args.comp_sock, &args.control_sock)?;
     let mut epoll = Epoll::create()?;
@@ -268,7 +269,27 @@ fn main() -> std::io::Result<()> {
             {
                 let _ = compositor.step_frame();
                 if let Some(ref mut sink) = kms_sink {
-                    let _ = sink.present_argb8888(compositor.framebuffer());
+                    let mut scanned_out = false;
+                    if let Some(cand) = compositor.direct_scanout_candidate() {
+                        if sink
+                            .present_dmabuf(
+                                cand.fd,
+                                cand.width,
+                                cand.height,
+                                cand.fourcc,
+                                cand.stride,
+                                cand.offset,
+                                cand.modifier,
+                            )
+                            .is_ok()
+                        {
+                            scanned_out = true;
+                        }
+                    }
+                    if !scanned_out {
+                        compositor.fallback_composite_framebuffer();
+                        let _ = sink.present_argb8888(compositor.framebuffer());
+                    }
                 }
             }
             next_frame = now + frame_period;

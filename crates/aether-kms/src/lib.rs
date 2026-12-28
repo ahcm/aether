@@ -14,6 +14,6 @@ pub use dmabuf::{
     ConstraintNegotiator, DmaBufDesc, DmaBufError, DmaBufHeap, DmaBufPlane, FormatCaps,
     FormatModifierPair, fourcc, modifier, validate_dmabuf_import,
 };
-pub use drm_sys::DrmNode;
+pub use drm_sys::{DrmNode, default_render_node_dev_t, drm_device_dev_t};
 pub use scanout::{DisplaySink, KmsScanoutSink, MockScanoutSink};
 pub use sync::{DrmSyncobjTimeline, EventFdTimeline, TimelineSync};

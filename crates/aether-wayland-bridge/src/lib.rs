@@ -8,7 +8,7 @@
 //!   `wl_pointer`, `wl_keyboard` + XKB v1 memfd + modifiers).
 //! - Shell & Decorations: `xdg_wm_base`/`xdg_surface`/`xdg_toplevel`/`xdg_positioner`,
 //!   `zxdg_decoration_manager_v1`.
-//! - Zero-Copy Buffers: `zwp_linux_dmabuf_v1` (v3) validated via `aether-kms`.
+//! - Zero-Copy Buffers: `zwp_linux_dmabuf_v1` (v4 feedback + v3 legacy) validated via `aether-kms`.
 //! - Clipboard: `wl_data_device_manager` (v3) bridged to Aether capability-gated clipboard.
 //!
 //! Security isolation: each Wayland client runs under an attenuated Aether sub-identity
@@ -25,9 +25,10 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use aether_client::{BrokerClient, CommitParams, CompositorClient};
+use aether_gpu::VulkanDevice;
 use aether_kms::{
-    DmaBufDesc, DmaBufHeap, DmaBufPlane, FormatCaps, FormatModifierPair, fourcc, modifier,
-    validate_dmabuf_import,
+    DmaBufDesc, DmaBufHeap, DmaBufPlane, FormatCaps, FormatModifierPair, default_render_node_dev_t,
+    fourcc, modifier, validate_dmabuf_import,
 };
 use aether_wire::{
     BufferFormatMeta, CapabilityScope, ColorMeta, Handle, IdentityId, InputEvent, ProtectionFlags,
@@ -204,6 +205,7 @@ enum WlObject {
     DecorationManager,
     ToplevelDecoration,
     LinuxDmabuf,
+    LinuxDmabufFeedback,
     LinuxBufferParams,
     DataDeviceManager,
     DataSource,
@@ -237,6 +239,7 @@ struct DmaBufParamsState {
     plane0_offset: u32,
     plane0_stride: u32,
     modifier: u64,
+    plane_count: u32,
 }
 
 struct DataSourceState {
@@ -265,6 +268,7 @@ struct WlSurfaceState {
     is_cursor: bool,
     xdg_surface_id: Option<u32>,
     xdg_toplevel_id: Option<u32>,
+    fullscreen: bool,
     initial_configure_sent: bool,
     mapped: bool,
     entered_output: bool,
@@ -311,6 +315,8 @@ struct WaylandClientSession {
     output_height: u32,
     xkb_keymap: Vec<u8>,
     altgr_is_mod5: bool,
+    dmabuf_main_device: u64,
+    dmabuf_modifiers: Vec<u64>,
     aether_cc: CompositorClient,
     aether_identity: IdentityId,
     aether_surf_cap: Handle,
@@ -535,22 +541,82 @@ impl WaylandClientSession {
         self.keyboard_entered_surface = Some(wl_sid);
     }
 
-    fn supported_dmabuf_caps() -> FormatCaps {
+    fn supported_dmabuf_caps(&self) -> FormatCaps {
+        let mut supported = Vec::with_capacity(self.dmabuf_modifiers.len() * 2 + 2);
+        for fmt in [fourcc::ARGB8888, fourcc::XRGB8888] {
+            for &m in &self.dmabuf_modifiers {
+                supported.push(FormatModifierPair {
+                    fourcc: fmt,
+                    modifier: m,
+                });
+            }
+        }
         FormatCaps {
-            supported: vec![
-                FormatModifierPair {
-                    fourcc: fourcc::ARGB8888,
-                    modifier: modifier::LINEAR,
-                },
-                FormatModifierPair {
-                    fourcc: fourcc::XRGB8888,
-                    modifier: modifier::LINEAR,
-                },
-            ],
+            supported,
             allow_protected_heap: false,
             max_width: 4096,
             max_height: 4096,
         }
+    }
+
+    /// Emits `zwp_linux_dmabuf_feedback_v1` events (`main_device`, `format_table` memfd,
+    /// scanout + regular tranches, and `done`) so Mesa EGL/Vulkan and Xwayland Glamor enable GPU rendering.
+    fn send_dmabuf_feedback(&self, feedback_id: u32) {
+        let mut entries: Vec<(u32, u64)> = Vec::with_capacity(self.dmabuf_modifiers.len() * 2 + 2);
+        for fmt in [fourcc::ARGB8888, fourcc::XRGB8888] {
+            for &m in &self.dmabuf_modifiers {
+                entries.push((fmt, m));
+            }
+            entries.push((fmt, modifier::INVALID));
+        }
+
+        let mut table_bytes = Vec::with_capacity(entries.len() * 16);
+        for &(fmt, m) in &entries {
+            table_bytes.extend_from_slice(&fmt.to_le_bytes());
+            table_bytes.extend_from_slice(&0u32.to_le_bytes());
+            table_bytes.extend_from_slice(&m.to_le_bytes());
+        }
+
+        let dev_bytes = self.dmabuf_main_device.to_ne_bytes();
+        // opcode 2: main_device(device: array)
+        let mut main_dev = Vec::new();
+        wl_put_array(&mut main_dev, &dev_bytes);
+        self.send_event(feedback_id, 2, &main_dev);
+
+        // opcode 1: format_table(fd: fd, size: uint)
+        if let Ok(shm) = ShmMemfd::create(table_bytes.len().max(16)) {
+            if let Ok(mut map) = shm.map_mut() {
+                map.as_mut_slice()[..table_bytes.len()].copy_from_slice(&table_bytes);
+            }
+            let mut ft = Vec::new();
+            wl_put_u32(&mut ft, table_bytes.len() as u32);
+            self.send_event_with_fd(feedback_id, 1, &ft, shm.as_fd());
+        }
+
+        let mut indices = Vec::with_capacity(entries.len() * 2);
+        for idx in 0..entries.len() {
+            indices.extend_from_slice(&(idx as u16).to_le_bytes());
+        }
+
+        // Emit scanout tranche (flags=1) followed by normal GPU tranche (flags=0).
+        for flags in [1u32, 0u32] {
+            let mut td = Vec::new();
+            wl_put_array(&mut td, &dev_bytes);
+            self.send_event(feedback_id, 4, &td); // tranche_target_device
+
+            let mut tf = Vec::new();
+            wl_put_u32(&mut tf, flags);
+            self.send_event(feedback_id, 6, &tf); // tranche_flags
+
+            let mut fmts = Vec::new();
+            wl_put_array(&mut fmts, &indices);
+            self.send_event(feedback_id, 5, &fmts); // tranche_formats
+
+            self.send_event(feedback_id, 3, &[]); // tranche_done
+        }
+
+        // opcode 0: done()
+        self.send_event(feedback_id, 0, &[]);
     }
 
     fn ensure_aether_surface(&mut self, wl_sid: u32) -> Option<Handle> {
@@ -596,14 +662,15 @@ impl WaylandClientSession {
     }
 
     fn send_toplevel_configure(&mut self, wl_sid: u32, size_override: Option<(u32, u32)>) {
-        let Some((xdg_id, top_id)) = self
+        let Some((xdg_id, top_id, is_fs)) = self
             .surfaces
             .get(&wl_sid)
-            .and_then(|s| Some((s.xdg_surface_id?, s.xdg_toplevel_id?)))
+            .and_then(|s| Some((s.xdg_surface_id?, s.xdg_toplevel_id?, s.fullscreen)))
         else {
             return;
         };
         let scale = self.output_scale();
+        let full_output = size_override == Some((self.output_width, self.output_height));
         let (init_w, init_h) = match size_override {
             Some((pw, ph)) => ((pw / scale).max(64) as i32, (ph / scale).max(64) as i32),
             None => {
@@ -615,9 +682,13 @@ impl WaylandClientSession {
         let mut top_args = Vec::new();
         wl_put_i32(&mut top_args, init_w);
         wl_put_i32(&mut top_args, init_h);
-        // XDG_TOPLEVEL_STATE_ACTIVATED = 4
-        let activated = 4u32.to_le_bytes();
-        wl_put_array(&mut top_args, &activated);
+        // XDG_TOPLEVEL_STATE_FULLSCREEN = 2, XDG_TOPLEVEL_STATE_ACTIVATED = 4
+        let mut states = Vec::with_capacity(8);
+        if is_fs || full_output {
+            states.extend_from_slice(&2u32.to_le_bytes());
+        }
+        states.extend_from_slice(&4u32.to_le_bytes());
+        wl_put_array(&mut top_args, &states);
         self.send_event(top_id, 0, &top_args);
 
         let serial = self.next_serial();
@@ -937,7 +1008,7 @@ impl WaylandClientSession {
                             "zxdg_decoration_manager_v1",
                             1u32,
                         ),
-                        (GLOBAL_ZWP_LINUX_DMABUF, "zwp_linux_dmabuf_v1", 3u32),
+                        (GLOBAL_ZWP_LINUX_DMABUF, "zwp_linux_dmabuf_v1", 4u32),
                         (GLOBAL_WL_DATA_DEVICE_MANAGER, "wl_data_device_manager", 3u32),
                     ] {
                         let mut args = Vec::new();
@@ -1028,18 +1099,22 @@ impl WaylandClientSession {
                     }
                     GLOBAL_ZWP_LINUX_DMABUF => {
                         self.objects.insert(new_id, WlObject::LinuxDmabuf);
-                        let dma_ver = ver.clamp(1, 3);
-                        let caps = Self::supported_dmabuf_caps();
-                        for pair in caps.supported {
-                            let mut f = Vec::new();
-                            wl_put_u32(&mut f, pair.fourcc);
-                            self.send_event(new_id, 0, &f);
-                            if dma_ver >= 3 {
-                                let mut m = Vec::new();
-                                wl_put_u32(&mut m, pair.fourcc);
-                                wl_put_u32(&mut m, (pair.modifier >> 32) as u32);
-                                wl_put_u32(&mut m, pair.modifier as u32);
-                                self.send_event(new_id, 1, &m);
+                        let dma_ver = ver.clamp(1, 4);
+                        // Per linux-dmabuf-v1 spec, legacy format/modifier events are only emitted
+                        // for v1..v3; v4 clients query format_table via get_default_feedback.
+                        if dma_ver <= 3 {
+                            let caps = self.supported_dmabuf_caps();
+                            for pair in caps.supported {
+                                let mut f = Vec::new();
+                                wl_put_u32(&mut f, pair.fourcc);
+                                self.send_event(new_id, 0, &f);
+                                if dma_ver >= 3 {
+                                    let mut m = Vec::new();
+                                    wl_put_u32(&mut m, pair.fourcc);
+                                    wl_put_u32(&mut m, (pair.modifier >> 32) as u32);
+                                    wl_put_u32(&mut m, pair.modifier as u32);
+                                    self.send_event(new_id, 1, &m);
+                                }
                             }
                         }
                     }
@@ -1067,6 +1142,7 @@ impl WaylandClientSession {
                             is_cursor: false,
                             xdg_surface_id: None,
                             xdg_toplevel_id: None,
+                            fullscreen: false,
                             initial_configure_sent: false,
                             mapped: false,
                             entered_output: false,
@@ -1440,9 +1516,29 @@ impl WaylandClientSession {
             (WlObject::XdgToplevel { wl_surface_id, .. }, 0) => {
                 if let Some(s) = self.surfaces.get_mut(&wl_surface_id) {
                     s.xdg_toplevel_id = None;
+                    s.fullscreen = false;
                 }
                 self.objects.remove(&obj_id);
                 self.send_delete_id(obj_id);
+            }
+            // xdg_toplevel::set_fullscreen(output)
+            (WlObject::XdgToplevel { wl_surface_id, .. }, 11) => {
+                let _out = wl_get_u32(payload, &mut off);
+                if let Some(s) = self.surfaces.get_mut(&wl_surface_id) {
+                    s.fullscreen = true;
+                }
+                self.send_toplevel_configure(
+                    wl_surface_id,
+                    Some((self.output_width, self.output_height)),
+                );
+            }
+            // xdg_toplevel::unset_fullscreen()
+            (WlObject::XdgToplevel { wl_surface_id, .. }, 12) => {
+                let prev_tile = self.surfaces.get_mut(&wl_surface_id).and_then(|s| {
+                    s.fullscreen = false;
+                    s.last_tile_size
+                });
+                self.send_toplevel_configure(wl_surface_id, prev_tile);
             }
             // zxdg_toplevel_decoration_v1::destroy()
             (WlObject::ToplevelDecoration, 0) => {
@@ -1486,9 +1582,31 @@ impl WaylandClientSession {
                             plane0_offset: 0,
                             plane0_stride: 0,
                             modifier: modifier::LINEAR,
+                            plane_count: 0,
                         },
                     );
                 }
+            }
+            // zwp_linux_dmabuf_v1::get_default_feedback(id) (v4)
+            (WlObject::LinuxDmabuf, 2) => {
+                if let Some(fb_id) = wl_get_u32(payload, &mut off) {
+                    self.objects.insert(fb_id, WlObject::LinuxDmabufFeedback);
+                    self.send_dmabuf_feedback(fb_id);
+                }
+            }
+            // zwp_linux_dmabuf_v1::get_surface_feedback(id, surface) (v4)
+            (WlObject::LinuxDmabuf, 3) => {
+                if let (Some(fb_id), Some(_surf_id)) =
+                    (wl_get_u32(payload, &mut off), wl_get_u32(payload, &mut off))
+                {
+                    self.objects.insert(fb_id, WlObject::LinuxDmabufFeedback);
+                    self.send_dmabuf_feedback(fb_id);
+                }
+            }
+            // zwp_linux_dmabuf_feedback_v1::destroy()
+            (WlObject::LinuxDmabufFeedback, 0) => {
+                self.objects.remove(&obj_id);
+                self.send_delete_id(obj_id);
             }
             // zwp_linux_buffer_params_v1::destroy()
             (WlObject::LinuxBufferParams, 0) => {
@@ -1504,8 +1622,9 @@ impl WaylandClientSession {
                 let Some(mod_hi) = wl_get_u32(payload, &mut off) else { return };
                 let Some(mod_lo) = wl_get_u32(payload, &mut off) else { return };
                 if let Some(fd) = self.rx_fds.pop_front() {
-                    if plane_idx == 0 {
-                        if let Some(p) = self.dmabuf_params.get_mut(&obj_id) {
+                    if let Some(p) = self.dmabuf_params.get_mut(&obj_id) {
+                        p.plane_count = p.plane_count.saturating_add(1);
+                        if plane_idx == 0 {
                             p.plane0_fd = Some(fd);
                             p.plane0_offset = offset;
                             p.plane0_stride = stride;
@@ -1705,7 +1824,7 @@ impl WaylandClientSession {
         let Some(params) = self.dmabuf_params.remove(&params_id) else {
             return false;
         };
-        if width <= 0 || height <= 0 {
+        if width <= 0 || height <= 0 || params.plane_count != 1 {
             return false;
         }
         let Some(fd) = params.plane0_fd else {
@@ -1715,17 +1834,22 @@ impl WaylandClientSession {
         let h = height as u32;
         let needed = (params.plane0_offset as usize)
             .saturating_add((params.plane0_stride as usize).saturating_mul(h as usize));
-        let Ok(shm) = ShmMemfd::from_owned_fd(fd, needed) else {
-            return false;
+        let shm = if params.modifier == modifier::LINEAR {
+            match ShmMemfd::from_owned_fd(fd, needed) {
+                Ok(s) => s,
+                Err(_) => return false,
+            }
+        } else {
+            ShmMemfd::from_dmabuf_fd(fd, needed)
         };
-        let normalized_mod = if params.modifier == 0x00FF_FFFF_FFFF_FFFF {
+        let check_mod = if params.modifier == modifier::INVALID {
             modifier::LINEAR
         } else {
             params.modifier
         };
-        let desc = DmaBufDesc {
+        let check_desc = DmaBufDesc {
             fourcc: fourcc_code,
-            modifier: normalized_mod,
+            modifier: check_mod,
             width: w,
             height: h,
             planes: vec![DmaBufPlane {
@@ -1736,9 +1860,23 @@ impl WaylandClientSession {
             heap: DmaBufHeap::System,
             provenance_identity: self.aether_identity,
         };
-        if validate_dmabuf_import(&desc, &Self::supported_dmabuf_caps()).is_err() {
+        let mut caps = self.supported_dmabuf_caps();
+        if matches!(fourcc_code, fourcc::ARGB8888 | fourcc::XRGB8888)
+            && check_mod != modifier::INVALID
+            && !caps.supported.iter().any(|p| p.fourcc == fourcc_code && p.modifier == check_mod)
+        {
+            caps.supported.push(FormatModifierPair {
+                fourcc: fourcc_code,
+                modifier: check_mod,
+            });
+        }
+        if validate_dmabuf_import(&check_desc, &caps).is_err() {
             return false;
         }
+        let desc = DmaBufDesc {
+            modifier: params.modifier,
+            ..check_desc
+        };
         self.objects.insert(buf_id, WlObject::Buffer);
         self.buffers
             .insert(buf_id, BufferBacking::DmaBuf { shm, desc });
@@ -1853,8 +1991,13 @@ impl WaylandClientSession {
                 let Ok(dup_fd) = shm.as_fd().try_clone_to_owned() else {
                     return;
                 };
-                let Ok(dup_shm) = ShmMemfd::from_owned_fd(dup_fd, shm.len()) else {
-                    return;
+                let dup_shm = if desc.modifier == modifier::LINEAR {
+                    match ShmMemfd::from_owned_fd(dup_fd, shm.len()) {
+                        Ok(s) => s,
+                        Err(_) => return,
+                    }
+                } else {
+                    ShmMemfd::from_dmabuf_fd(dup_fd, shm.len())
                 };
                 let plane0 = desc.planes[0];
                 (
@@ -1971,6 +2114,8 @@ pub struct WaylandBridgeServer {
     parent_broker: BrokerClient,
     xkb_keymap: Vec<u8>,
     altgr_is_mod5: bool,
+    dmabuf_main_device: u64,
+    dmabuf_modifiers: Vec<u64>,
     sessions: Vec<WaylandClientSession>,
 }
 
@@ -2010,6 +2155,14 @@ impl WaylandBridgeServer {
         listener.set_nonblocking(true)?;
         let xkb_keymap = load_xkb_keymap_bytes(kb_layout, kb_variant, kb_options);
         let altgr_is_mod5 = keymap_uses_level3_altgr(&xkb_keymap);
+        let dmabuf_main_device = default_render_node_dev_t().unwrap_or((226u64 << 8) | 128);
+        let mut dmabuf_modifiers = VulkanDevice::try_create()
+            .ok()
+            .map(|d| d.info.supported_bgra8_modifiers.clone())
+            .unwrap_or_else(|| vec![modifier::LINEAR]);
+        if !dmabuf_modifiers.contains(&modifier::LINEAR) {
+            dmabuf_modifiers.push(modifier::LINEAR);
+        }
         Ok(Self {
             listener,
             broker_path: broker_socket_path.to_path_buf(),
@@ -2017,6 +2170,8 @@ impl WaylandBridgeServer {
             parent_broker,
             xkb_keymap,
             altgr_is_mod5,
+            dmabuf_main_device,
+            dmabuf_modifiers,
             sessions: Vec::new(),
         })
     }
@@ -2156,6 +2311,8 @@ impl WaylandBridgeServer {
             output_height,
             xkb_keymap: self.xkb_keymap.clone(),
             altgr_is_mod5: self.altgr_is_mod5,
+            dmabuf_main_device: self.dmabuf_main_device,
+            dmabuf_modifiers: self.dmabuf_modifiers.clone(),
             aether_cc: cc,
             aether_identity: sub_id,
             aether_surf_cap,

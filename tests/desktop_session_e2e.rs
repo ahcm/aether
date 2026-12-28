@@ -12,8 +12,9 @@ use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use aether_broker::{PolicyBroker, PolicyConfig};
 use aether_client::{BrokerClient, CommitParams, CompositorClient, solid_shm_buffer};
-use aether_compositor::DEFAULT_INDICATOR_COLOR;
+use aether_compositor::{CompositorConfig, DEFAULT_INDICATOR_COLOR, HeadlessCompositor};
 use aether_kms::{fourcc, modifier};
 use aether_shell::{STATUS_BAR_ACCENT, STATUS_BAR_BG};
 use aether_wayland_bridge::{
@@ -1468,4 +1469,334 @@ fn xwayland_destroyed_shm_pool_buffer_renders_and_german_keymap_loads() {
     assert!(broker.wait().unwrap().success());
     assert!(comp.wait().unwrap().success());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn zwp_linux_dmabuf_v4_feedback_and_xdg_fullscreen() {
+    let pid = std::process::id();
+    let dir = std::env::temp_dir().join(format!("aether-dmabuf-v4-e2e-{pid}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let comp_sock = dir.join("compositor.sock");
+    let ctrl_sock = dir.join("control.sock");
+    let broker_sock = dir.join("broker.sock");
+    let trusted_sock = dir.join("trusted.sock");
+    let wl_sock = dir.join("wayland-0");
+
+    let mut comp = Command::new(env!("CARGO_BIN_EXE_aether-compositord"))
+        .args([
+            "--compositor-socket",
+            comp_sock.to_str().unwrap(),
+            "--control-socket",
+            ctrl_sock.to_str().unwrap(),
+            "--width",
+            "1920",
+            "--height",
+            "1080",
+            "--tick-ms",
+            "5",
+        ])
+        .spawn()
+        .expect("spawn compositord");
+    wait_for_socket(&ctrl_sock, Duration::from_secs(2));
+    wait_for_socket(&comp_sock, Duration::from_secs(2));
+
+    let mut broker = Command::new(env!("CARGO_BIN_EXE_aether-brokerd"))
+        .args([
+            "--broker-socket",
+            broker_sock.to_str().unwrap(),
+            "--control-socket",
+            ctrl_sock.to_str().unwrap(),
+            "--trusted-socket",
+            trusted_sock.to_str().unwrap(),
+        ])
+        .spawn()
+        .expect("spawn brokerd");
+    wait_for_socket(&broker_sock, Duration::from_secs(2));
+    wait_for_socket(&trusted_sock, Duration::from_secs(2));
+
+    let mut bridge = Command::new(env!("CARGO_BIN_EXE_aether-wayland-bridge"))
+        .args([
+            "--wayland-socket",
+            wl_sock.to_str().unwrap(),
+            "--broker-socket",
+            broker_sock.to_str().unwrap(),
+            "--compositor-socket",
+            comp_sock.to_str().unwrap(),
+        ])
+        .spawn()
+        .expect("spawn wayland-bridge");
+    wait_for_socket(&wl_sock, Duration::from_secs(2));
+
+    let wl = UnixStreamFd::connect(&wl_sock).unwrap();
+    let mut b = Vec::new();
+    wl_put_u32(&mut b, 2);
+    wl.send_bytes(&wl_encode_msg(WL_DISPLAY_ID, 1, &b), &[])
+        .unwrap();
+
+    for (name, iface, ver, id) in [
+        (GLOBAL_WL_COMPOSITOR, "wl_compositor", 4u32, 3u32),
+        (GLOBAL_XDG_WM_BASE, "xdg_wm_base", 2, 4),
+        (GLOBAL_ZWP_LINUX_DMABUF, "zwp_linux_dmabuf_v1", 4, 5),
+    ] {
+        let mut args = Vec::new();
+        wl_put_u32(&mut args, name);
+        wl_put_str(&mut args, iface);
+        wl_put_u32(&mut args, ver);
+        wl_put_u32(&mut args, id);
+        wl.send_bytes(&wl_encode_msg(2, 0, &args), &[]).unwrap();
+    }
+
+    // Request zwp_linux_dmabuf_v1::get_default_feedback(id=6).
+    let mut b = Vec::new();
+    wl_put_u32(&mut b, 6);
+    wl.send_bytes(&wl_encode_msg(5, 2, &b), &[]).unwrap();
+
+    // Create wl_surface(7) -> xdg_surface(8) -> xdg_toplevel(9) -> set_fullscreen(output=0).
+    let mut b = Vec::new();
+    wl_put_u32(&mut b, 7);
+    wl.send_bytes(&wl_encode_msg(3, 0, &b), &[]).unwrap();
+    let mut b = Vec::new();
+    wl_put_u32(&mut b, 8);
+    wl_put_u32(&mut b, 7);
+    wl.send_bytes(&wl_encode_msg(4, 2, &b), &[]).unwrap();
+    let mut b = Vec::new();
+    wl_put_u32(&mut b, 9);
+    wl.send_bytes(&wl_encode_msg(8, 1, &b), &[]).unwrap();
+    let mut b = Vec::new();
+    wl_put_u32(&mut b, 0);
+    wl.send_bytes(&wl_encode_msg(9, 11, &b), &[]).unwrap(); // xdg_toplevel::set_fullscreen
+
+    // Sync barrier(10).
+    let mut b = Vec::new();
+    wl_put_u32(&mut b, 10);
+    wl.send_bytes(&wl_encode_msg(WL_DISPLAY_ID, 0, &b), &[])
+        .unwrap();
+
+    wl.set_nonblocking(true).unwrap();
+    let mut rx = Vec::new();
+    let mut rx_fds = Vec::new();
+    let mut tmp = [0u8; 4096];
+    let mut fds_chunk = Vec::new();
+    let mut msgs: Vec<(u32, u16, Vec<u8>)> = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        match wl.recv_bytes(&mut tmp, &mut fds_chunk) {
+            Ok(n) if n > 0 => {
+                rx.extend_from_slice(&tmp[..n]);
+                rx_fds.extend(fds_chunk.drain(..));
+            }
+            _ => thread::sleep(Duration::from_millis(5)),
+        }
+        while rx.len() >= 8 {
+            let oid = u32::from_le_bytes(rx[0..4].try_into().unwrap());
+            let w1 = u32::from_le_bytes(rx[4..8].try_into().unwrap());
+            let op = (w1 & 0xFFFF) as u16;
+            let sz = (w1 >> 16) as usize;
+            if rx.len() < sz {
+                break;
+            }
+            msgs.push((oid, op, rx[8..sz].to_vec()));
+            rx.drain(..sz);
+        }
+        if msgs.iter().any(|(o, op, _)| *o == 10 && *op == 0) {
+            break;
+        }
+    }
+
+    // v4 binding must NOT emit deprecated v3 format(0)/modifier(1) events on global id 5.
+    assert!(!msgs.iter().any(|(o, _, _)| *o == 5));
+    // Feedback object 6 must receive main_device(2), format_table(1), tranche events, and done(0).
+    let main_dev_payload = msgs
+        .iter()
+        .find(|(o, op, _)| *o == 6 && *op == 2)
+        .map(|(_, _, p)| p.clone())
+        .expect("missing main_device event");
+    let dev_arr_len = u32::from_le_bytes(main_dev_payload[0..4].try_into().unwrap());
+    assert_eq!(dev_arr_len, 8);
+    let dev_t = u64::from_ne_bytes(main_dev_payload[4..12].try_into().unwrap());
+    assert_ne!(dev_t, 0);
+
+    let ft_payload = msgs
+        .iter()
+        .find(|(o, op, _)| *o == 6 && *op == 1)
+        .map(|(_, _, p)| p.clone())
+        .expect("missing format_table event");
+    let ft_size = u32::from_le_bytes(ft_payload[0..4].try_into().unwrap()) as usize;
+    assert!(ft_size >= 32 && ft_size % 16 == 0);
+    assert!(!rx_fds.is_empty(), "missing format_table memfd");
+    let ft_shm = ShmMemfd::from_owned_fd(rx_fds.remove(0), ft_size).unwrap();
+    let ft_map = ft_shm.map_read_only().unwrap();
+    let mut found_argb_linear = false;
+    for entry in ft_map.as_slice()[..ft_size].chunks_exact(16) {
+        let fmt = u32::from_le_bytes(entry[0..4].try_into().unwrap());
+        let pad = u32::from_le_bytes(entry[4..8].try_into().unwrap());
+        let m = u64::from_le_bytes(entry[8..16].try_into().unwrap());
+        assert_eq!(pad, 0);
+        if fmt == fourcc::ARGB8888 && m == modifier::LINEAR {
+            found_argb_linear = true;
+        }
+    }
+    assert!(found_argb_linear, "format_table must advertise ARGB8888 LINEAR");
+
+    assert!(msgs.iter().any(|(o, op, _)| *o == 6 && *op == 4)); // tranche_target_device
+    assert!(msgs.iter().any(|(o, op, _)| *o == 6 && *op == 5)); // tranche_formats
+    assert!(msgs.iter().any(|(o, op, _)| *o == 6 && *op == 3)); // tranche_done
+    assert!(msgs.iter().any(|(o, op, _)| *o == 6 && *op == 0)); // done
+
+    // xdg_toplevel::set_fullscreen must trigger a configure with (1920, 1080) and FULLSCREEN(2).
+    let fs_cfg = msgs
+        .iter()
+        .filter(|(o, op, _)| *o == 9 && *op == 0)
+        .last()
+        .map(|(_, _, p)| p.clone())
+        .expect("missing xdg_toplevel::configure");
+    let cfg_w = i32::from_le_bytes(fs_cfg[0..4].try_into().unwrap());
+    let cfg_h = i32::from_le_bytes(fs_cfg[4..8].try_into().unwrap());
+    assert_eq!((cfg_w, cfg_h), (1920, 1080));
+    let states_len = u32::from_le_bytes(fs_cfg[8..12].try_into().unwrap()) as usize;
+    let states: Vec<u32> = fs_cfg[12..12 + states_len]
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    assert!(states.contains(&2), "expected XDG_TOPLEVEL_STATE_FULLSCREEN");
+    assert!(states.contains(&4), "expected XDG_TOPLEVEL_STATE_ACTIVATED");
+
+    drop(wl);
+    for child in [&bridge, &broker, &comp] {
+        send_sigterm(child.id()).unwrap();
+    }
+    assert!(bridge.wait().unwrap().success());
+    assert!(broker.wait().unwrap().success());
+    assert!(comp.wait().unwrap().success());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn direct_scanout_candidate_and_fallback_composite() {
+    let (ctrl_comp, ctrl_broker) = aether_wire::SeqPacketStream::pair().unwrap();
+    let mut cfg = CompositorConfig::headless(64, 64);
+    cfg.kms_direct_scanout = true;
+    let mut comp = HeadlessCompositor::new(cfg, None, Some(ctrl_comp)).unwrap();
+    let mut broker = PolicyBroker::new(None, Some(ctrl_broker), PolicyConfig::default()).unwrap();
+
+    let (b_srv, b_cli) = aether_wire::SeqPacketStream::pair().unwrap();
+    let (c_srv, c_cli) = aether_wire::SeqPacketStream::pair().unwrap();
+    broker.add_client_stream(b_srv).unwrap();
+    comp.add_client_stream(c_srv).unwrap();
+
+    let mut bc = BrokerClient::from_stream(b_cli);
+    let mut cc = CompositorClient::from_stream(c_cli);
+
+    let th = thread::spawn(move || {
+        let (_, tok) = bc.authenticate().unwrap();
+        let (_, _, sc_tok) = bc
+            .request_capability(
+                CapabilityScope::CreateSurface {
+                    max_stratum: Stratum::Floating,
+                },
+                0,
+            )
+            .unwrap();
+        let (_, _, lay_tok) = bc
+            .request_capability(CapabilityScope::LayoutControl, 0)
+            .unwrap();
+        thread::sleep(Duration::from_millis(20));
+        cc.hello(tok).unwrap();
+        let sc_h = cc.activate_capability(sc_tok).unwrap();
+        let lay_h = cc.activate_capability(lay_tok).unwrap();
+
+        let (game_h, game_sid) = cc.create_surface(sc_h, Stratum::Normal).unwrap();
+        let (bar_h, _bar_sid) = cc.create_surface(sc_h, Stratum::Floating).unwrap();
+
+        cc.set_layout(
+            lay_h,
+            game_sid,
+            Rect {
+                x: 0,
+                y: 0,
+                width: 64,
+                height: 64,
+            },
+            false,
+        )
+        .unwrap();
+
+        let game_shm = solid_shm_buffer(64, 64, 0xFF33_CC66).unwrap();
+        cc.commit_surface(CommitParams {
+            surface_handle: game_h,
+            width: 64,
+            height: 64,
+            stride: 64 * 4,
+            pos_x: 0,
+            pos_y: 0,
+            damage: Rect {
+                x: 0,
+                y: 0,
+                width: 64,
+                height: 64,
+            },
+            clip: None,
+            transform: Transform2D::default(),
+            color: ColorMeta::default(),
+            protection: ProtectionFlags::default(),
+            semantics: Vec::new(),
+            buffer: Some(&game_shm),
+            acquire_fence: None,
+            release_fence: None,
+        })
+        .unwrap();
+
+        // Hide status bar off-screen above display (y = -16, height = 16).
+        let bar_shm = solid_shm_buffer(64, 16, 0xFF11_2233).unwrap();
+        cc.commit_surface(CommitParams {
+            surface_handle: bar_h,
+            width: 64,
+            height: 16,
+            stride: 64 * 4,
+            pos_x: 0,
+            pos_y: -16,
+            damage: Rect {
+                x: 0,
+                y: 0,
+                width: 64,
+                height: 16,
+            },
+            clip: None,
+            transform: Transform2D::default(),
+            color: ColorMeta::default(),
+            protection: ProtectionFlags::default(),
+            semantics: Vec::new(),
+            buffer: Some(&bar_shm),
+            acquire_fence: None,
+            release_fence: None,
+        })
+        .unwrap();
+
+        (bc, cc, bar_h, bar_shm)
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !th.is_finished() && Instant::now() < deadline {
+        let _ = broker.poll_once();
+        let _ = comp.poll_once();
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert!(th.is_finished(), "client setup thread timed out");
+    let (_bc, _cc, _bar_h, _bar_shm) = th.join().unwrap();
+    let _ = broker.poll_once();
+    let _ = comp.poll_once();
+    comp.step_frame();
+
+    let cand = comp
+        .direct_scanout_candidate()
+        .expect("fullscreen 1:1 surface with off-screen bar must be eligible for direct KMS scanout");
+    assert_eq!((cand.width, cand.height), (64, 64));
+    assert_eq!(cand.stride, 64 * 4);
+
+    // Fallback composition must materialize exact surface pixels into framebuffer.
+    comp.fallback_composite_framebuffer();
+    assert!(comp.direct_scanout_candidate().is_none());
+    assert_eq!(comp.pixel(32, 32), 0xFF33_CC66);
 }

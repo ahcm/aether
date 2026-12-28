@@ -1,6 +1,7 @@
 //! Live DRM/KMS double-buffered scanout sink (`KmsScanoutSink`) and testable `DisplaySink` trait.
 
 use std::io;
+use std::os::fd::BorrowedFd;
 use std::path::Path;
 
 use crate::dmabuf::fourcc;
@@ -23,8 +24,14 @@ struct DumbFb {
     map: DumbBufferMap,
 }
 
+struct ImportedFb {
+    handle: u32,
+    fb_id: u32,
+}
+
 /// Live GBM-free DRM/KMS double-buffered scanout output targeting `/dev/dri/cardN`.
 ///
+/// Supports both double-buffered CPU dumb scanout and zero-copy PRIME DMA-BUF direct scanout.
 /// Restores the original CRTC mode and destroys scanout framebuffers cleanly on Drop.
 pub struct KmsScanoutSink {
     node: DrmNode,
@@ -34,6 +41,8 @@ pub struct KmsScanoutSink {
     mode: DrmModeModeInfo,
     buffers: [DumbFb; 2],
     front_idx: usize,
+    active_dmabuf_fb: Option<ImportedFb>,
+    retiring_dmabuf_fb: Option<ImportedFb>,
     modeset_done: bool,
 }
 
@@ -107,8 +116,116 @@ impl KmsScanoutSink {
             mode,
             buffers: [fb0, fb1],
             front_idx: 0,
+            active_dmabuf_fb: None,
+            retiring_dmabuf_fb: None,
             modeset_done: false,
         })
+    }
+
+    fn destroy_imported_fb(&self, fb: ImportedFb) {
+        let _ = self.node.rm_fb(fb.fb_id);
+        let _ = self.node.gem_close(fb.handle);
+    }
+
+    fn rotate_dmabuf_fb(&mut self, next: Option<ImportedFb>) {
+        if let Some(old) = self.retiring_dmabuf_fb.take() {
+            self.destroy_imported_fb(old);
+        }
+        self.retiring_dmabuf_fb = self.active_dmabuf_fb.take();
+        self.active_dmabuf_fb = next;
+    }
+
+    /// Zero-copy direct KMS scanout of an imported GPU DMA-BUF onto the active CRTC.
+    ///
+    /// Keeps the previously scanning FB alive across one flip before releasing its DRM FB/GEM handle.
+    #[allow(clippy::too_many_arguments)]
+    pub fn present_dmabuf(
+        &mut self,
+        dmabuf_fd: BorrowedFd<'_>,
+        width: u32,
+        height: u32,
+        fourcc_code: u32,
+        stride: u32,
+        offset: u32,
+        modifier: u64,
+    ) -> io::Result<()> {
+        if width != self.width() || height != self.height() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "dmabuf dimensions do not match KMS mode",
+            ));
+        }
+        let handle = self.node.prime_fd_to_handle(dmabuf_fd)?;
+        let fb_res = self
+            .node
+            .add_fb2_with_modifier(width, height, fourcc_code, handle, stride, offset, modifier)
+            .or_else(|e| {
+                if fourcc_code == fourcc::ARGB8888 {
+                    self.node.add_fb2_with_modifier(
+                        width,
+                        height,
+                        fourcc::XRGB8888,
+                        handle,
+                        stride,
+                        offset,
+                        modifier,
+                    )
+                } else {
+                    Err(e)
+                }
+            });
+        let fb_id = match fb_res {
+            Ok(id) => id,
+            Err(e) => {
+                let _ = self.node.gem_close(handle);
+                return Err(e);
+            }
+        };
+        let imported = ImportedFb { handle, fb_id };
+
+        if !self.modeset_done {
+            match self
+                .node
+                .set_crtc(self.crtc_id, fb_id, &[self.connector_id], Some(self.mode))
+            {
+                Ok(()) => {
+                    self.modeset_done = true;
+                    self.rotate_dmabuf_fb(Some(imported));
+                    Ok(())
+                }
+                Err(e) => {
+                    self.destroy_imported_fb(imported);
+                    Err(e)
+                }
+            }
+        } else {
+            match self.node.page_flip(self.crtc_id, fb_id, 0) {
+                Ok(()) => {
+                    self.rotate_dmabuf_fb(Some(imported));
+                    Ok(())
+                }
+                // EBUSY (16): previous flip pending vblank; drop new FB cleanly without stalling.
+                Err(e) if e.raw_os_error() == Some(16) => {
+                    self.destroy_imported_fb(imported);
+                    Ok(())
+                }
+                Err(_) => match self.node.set_crtc(
+                    self.crtc_id,
+                    fb_id,
+                    &[self.connector_id],
+                    Some(self.mode),
+                ) {
+                    Ok(()) => {
+                        self.rotate_dmabuf_fb(Some(imported));
+                        Ok(())
+                    }
+                    Err(e) => {
+                        self.destroy_imported_fb(imported);
+                        Err(e)
+                    }
+                },
+            }
+        }
     }
 
     /// Restores the saved console CRTC and drops DRM master so another VT can take over display.
@@ -120,6 +237,12 @@ impl KmsScanoutSink {
                 &[self.connector_id],
                 Some(self.saved_crtc.mode),
             );
+        }
+        if let Some(fb) = self.retiring_dmabuf_fb.take() {
+            self.destroy_imported_fb(fb);
+        }
+        if let Some(fb) = self.active_dmabuf_fb.take() {
+            self.destroy_imported_fb(fb);
         }
         self.modeset_done = false;
         let _ = self.node.drop_master();
@@ -191,10 +314,12 @@ impl DisplaySink for KmsScanoutSink {
                 .set_crtc(self.crtc_id, fb_id, &[self.connector_id], Some(self.mode))?;
             self.modeset_done = true;
             self.front_idx = back_idx;
+            self.rotate_dmabuf_fb(None);
         } else {
             match self.node.page_flip(self.crtc_id, fb_id, 0) {
                 Ok(()) => {
                     self.front_idx = back_idx;
+                    self.rotate_dmabuf_fb(None);
                 }
                 // EBUSY (16): previous page flip still pending vblank; avoid blocking SETCRTC stutter.
                 Err(e) if e.raw_os_error() == Some(16) => {}
@@ -206,6 +331,7 @@ impl DisplaySink for KmsScanoutSink {
                         Some(self.mode),
                     )?;
                     self.front_idx = back_idx;
+                    self.rotate_dmabuf_fb(None);
                 }
             }
         }
@@ -222,6 +348,12 @@ impl Drop for KmsScanoutSink {
                 &[self.connector_id],
                 Some(self.saved_crtc.mode),
             );
+        }
+        if let Some(fb) = self.retiring_dmabuf_fb.take() {
+            self.destroy_imported_fb(fb);
+        }
+        if let Some(fb) = self.active_dmabuf_fb.take() {
+            self.destroy_imported_fb(fb);
         }
         for fb in &self.buffers {
             let _ = self.node.rm_fb(fb.fb_id);

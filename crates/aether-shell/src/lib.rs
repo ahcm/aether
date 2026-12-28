@@ -24,7 +24,7 @@ pub fn display_scale(width: u32, height: u32) -> u32 {
     }
 }
 
-/// Interactive Master-Stack / Monocle tiling window manager state.
+/// Interactive Master-Stack / Monocle / Borderless-Fullscreen tiling window manager state.
 pub struct MasterStackTiler {
     pub output_width: u32,
     pub output_height: u32,
@@ -33,6 +33,7 @@ pub struct MasterStackTiler {
     pub gap: u32,
     pub master_ratio_pct: u32,
     pub monocle: bool,
+    pub fullscreen: bool,
     pub order: Vec<u64>,
     pub focused: Option<u64>,
 }
@@ -48,6 +49,7 @@ impl MasterStackTiler {
             gap: 4 * scale,
             master_ratio_pct: 50,
             monocle: false,
+            fullscreen: false,
             order: Vec::new(),
             focused: None,
         }
@@ -74,6 +76,9 @@ impl MasterStackTiler {
             self.focused = Some(new_id);
         } else if self.focused.is_none_or(|f| !self.order.contains(&f)) {
             self.focused = self.order.first().copied();
+        }
+        if self.order.is_empty() {
+            self.fullscreen = false;
         }
     }
 
@@ -127,7 +132,15 @@ impl MasterStackTiler {
     }
 
     pub fn toggle_monocle(&mut self) {
-        self.monocle = !self.monocle;
+        if self.fullscreen {
+            self.fullscreen = false;
+        } else {
+            self.monocle = !self.monocle;
+        }
+    }
+
+    pub fn toggle_fullscreen(&mut self) {
+        self.fullscreen = !self.fullscreen;
     }
 
     pub fn compute_layout(&self, surfaces: &[SurfaceInfo]) -> Vec<(u64, Rect)> {
@@ -153,6 +166,37 @@ impl MasterStackTiler {
 
         if windows.is_empty() {
             return Vec::new();
+        }
+
+        if self.fullscreen {
+            let active = self
+                .focused
+                .filter(|f| windows.contains(f))
+                .unwrap_or(windows[0]);
+            let output_rect = Rect {
+                x: 0,
+                y: 0,
+                width: self.output_width.max(1),
+                height: self.output_height.max(1),
+            };
+            return windows
+                .into_iter()
+                .map(|sid| {
+                    if sid == active {
+                        (sid, output_rect)
+                    } else {
+                        (
+                            sid,
+                            Rect {
+                                x: self.output_width as i32 + 64,
+                                y: 0,
+                                width: output_rect.width,
+                                height: output_rect.height,
+                            },
+                        )
+                    }
+                })
+                .collect();
         }
 
         let work_x = self.gap as i32;
@@ -470,5 +514,26 @@ mod tests {
         let active_rect = mono.iter().find(|(id, _)| *id == 10).unwrap().1;
         assert_eq!(active_rect.x, tiler.gap as i32);
         assert_eq!(active_rect.width, 3840 - tiler.gap * 2);
+
+        // Borderless fullscreen gives active window exact 0,0,3840,2160 and parks others off-screen.
+        tiler.toggle_fullscreen();
+        assert!(tiler.fullscreen);
+        let fs = tiler.compute_layout(&surfaces);
+        let fs_active = fs.iter().find(|(id, _)| *id == 10).unwrap().1;
+        let fs_other = fs.iter().find(|(id, _)| *id == 20).unwrap().1;
+        assert_eq!(
+            fs_active,
+            Rect {
+                x: 0,
+                y: 0,
+                width: 3840,
+                height: 2160,
+            }
+        );
+        assert!(fs_other.x >= 3840);
+
+        // Clearing all windows exits fullscreen automatically.
+        tiler.sync_windows(&[]);
+        assert!(!tiler.fullscreen);
     }
 }
