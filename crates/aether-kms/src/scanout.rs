@@ -296,7 +296,13 @@ impl KmsScanoutSink {
 
     /// Probes connector HPD status and automatically re-applies CRTC modeset after monitor
     /// OSD toggles (e.g. VRR/HDR switch) or HDMI cable reconnects. Returns `true` when recovered.
+    ///
+    /// Fast no-op while healthy: avoids `DRM_IOCTL_MODE_GETCONNECTOR` DDC/I2C EDID probes
+    /// (50–150 ms blocking kernel stalls on NVIDIA/HDMI) during normal connected operation.
     pub fn check_hotplug_and_recover(&mut self) -> bool {
+        if self.modeset_done && !self.connector_disconnected {
+            return false;
+        }
         let Ok((conn, modes, _)) = self.node.get_connector(self.connector_id) else {
             return false;
         };

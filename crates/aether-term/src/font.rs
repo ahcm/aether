@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 
-//! Crisp 8x12 monospace bitmap font covering all 95 printable ASCII characters (`0x20..=0x7E`).
+//! Crisp 8x12 monospace bitmap font covering printable ASCII (`0x20..=0x7E`),
+//! German/Latin-1, Unicode Braille (`U+2800..=U+28FF`), Box Drawing (`U+2500..=U+257F`),
+//! Block Elements (`U+2580..=U+259F`), and TUI arrows/shapes (`btop`, `htop`, etc.).
 //!
 //! Layout: each glyph is 12 rows of 8 bits (MSB = leftmost pixel, baseline on row 9,
 //! descenders on rows 10..11). Scales cleanly at integer factors (2x on 1080p, 3x on 4K).
@@ -8,8 +10,278 @@
 pub const GLYPH_W: u32 = 8;
 pub const GLYPH_H: u32 = 12;
 
-/// Returns the 8x12 bitmap rows for a Unicode scalar value (full printable ASCII + German/Latin-1).
+/// Algorithmic 8x12 rendering for all 256 Unicode Braille Patterns (`U+2800..=U+28FF`).
+fn braille_glyph(ch: char) -> [u8; 12] {
+    let bits = (ch as u32) - 0x2800;
+    let mut rows = [0u8; 12];
+    // Left dot column: x = 1..=2 (0x60); right dot column: x = 5..=6 (0x06).
+    let dot_specs: [(u32, usize, u8); 8] = [
+        (0x01, 0, 0x60), // dot 1
+        (0x02, 3, 0x60), // dot 2
+        (0x04, 6, 0x60), // dot 3
+        (0x40, 9, 0x60), // dot 7
+        (0x08, 0, 0x06), // dot 4
+        (0x10, 3, 0x06), // dot 5
+        (0x20, 6, 0x06), // dot 6
+        (0x80, 9, 0x06), // dot 8
+    ];
+    for (mask, y, col_bits) in dot_specs {
+        if (bits & mask) != 0 {
+            rows[y] |= col_bits;
+            rows[y + 1] |= col_bits;
+        }
+    }
+    rows
+}
+
+/// Algorithmic 8x12 rendering for all 32 Unicode Block Elements (`U+2580..=U+259F`).
+fn block_element_glyph(ch: char) -> [u8; 12] {
+    let mut rows = [0u8; 12];
+    match ch as u32 {
+        0x2580 => {
+            // '▀' upper half
+            rows[0..6].fill(0xFF);
+        }
+        0x2581..=0x2588 => {
+            // '▁'..'█' lower 1/8..8/8
+            let eigths = (ch as u32) - 0x2580;
+            let count = ((eigths * 12 + 4) / 8).clamp(1, 12) as usize;
+            rows[12 - count..12].fill(0xFF);
+        }
+        0x2589..=0x258F => {
+            // '▉'..'▏' left 7/8..1/8
+            let cols = (0x2590 - (ch as u32)) as u32;
+            let mask = 0xFFu8 << (8 - cols);
+            rows.fill(mask);
+        }
+        0x2590 => rows.fill(0x0F), // '▐' right half
+        0x2591 => {
+            // '░' light shade
+            for (i, r) in rows.iter_mut().enumerate() {
+                *r = if i % 4 == 0 { 0x88 } else if i % 4 == 2 { 0x22 } else { 0x00 };
+            }
+        }
+        0x2592 => {
+            // '▒' medium shade
+            for (i, r) in rows.iter_mut().enumerate() {
+                *r = if i % 2 == 0 { 0xAA } else { 0x55 };
+            }
+        }
+        0x2593 => {
+            // '▓' dark shade
+            for (i, r) in rows.iter_mut().enumerate() {
+                *r = if i % 2 == 0 { 0xEE } else { 0xBB };
+            }
+        }
+        0x2594 => rows[0..2].fill(0xFF), // '▔' upper 1/8
+        0x2595 => rows.fill(0x01),       // '▕' right 1/8
+        0x2596..=0x259F => {
+            // Quadrant combinations (UL, UR, LL, LR)
+            let (ul, ur, ll, lr) = match ch as u32 {
+                0x2596 => (false, false, true, false),  // ▖
+                0x2597 => (false, false, false, true),  // ▗
+                0x2598 => (true, false, false, false),  // ▘
+                0x2599 => (true, false, true, true),    // ▙
+                0x259A => (true, false, false, true),   // ▚
+                0x259B => (true, true, true, false),    // ▛
+                0x259C => (true, true, false, true),    // ▜
+                0x259D => (false, true, false, false),  // ▝
+                0x259E => (false, true, true, false),   // ▞
+                _ => (false, true, true, true),         // ▟
+            };
+            let top = (if ul { 0xF0 } else { 0 }) | (if ur { 0x0F } else { 0 });
+            let bot = (if ll { 0xF0 } else { 0 }) | (if lr { 0x0F } else { 0 });
+            rows[0..6].fill(top);
+            rows[6..12].fill(bot);
+        }
+        _ => {}
+    }
+    rows
+}
+
+/// Composes an 8x12 box-drawing glyph from 4 arm weights: 0=none, 1=light, 2=heavy, 3=double.
+fn box_arms(up: u8, down: u8, left: u8, right: u8) -> [u8; 12] {
+    let mut rows = [0u8; 12];
+    // Horizontal center: y=5 (light), y=5..=6 (heavy), y=4 & y=6 (double).
+    // Vertical center: x=3 (0x10 light), x=3..=4 (0x18 heavy), x=2 & x=5 (0x24 double).
+    let draw_v = |rows: &mut [u8; 12], y0: usize, y1: usize, w: u8| {
+        let mask = match w {
+            1 => 0x10,
+            2 => 0x18,
+            3 => 0x24,
+            _ => return,
+        };
+        for r in &mut rows[y0..y1] {
+            *r |= mask;
+        }
+    };
+    let draw_h = |rows: &mut [u8; 12], mask: u8, w: u8| match w {
+        1 => rows[5] |= mask,
+        2 => {
+            rows[5] |= mask;
+            rows[6] |= mask;
+        }
+        3 => {
+            rows[4] |= mask;
+            rows[6] |= mask;
+        }
+        _ => {}
+    };
+    let v_mid_top = if left == 3 || right == 3 { 7 } else if left == 2 || right == 2 { 7 } else { 6 };
+    let v_mid_bot = if left == 3 || right == 3 { 4 } else { 5 };
+    draw_v(&mut rows, 0, v_mid_top, up);
+    draw_v(&mut rows, v_mid_bot, 12, down);
+    let left_mask = if up == 3 || down == 3 { 0xFC } else if up == 2 || down == 2 { 0xF8 } else { 0xF0 };
+    let right_mask = if up == 3 || down == 3 { 0x3F } else { 0x1F };
+    draw_h(&mut rows, left_mask, left);
+    draw_h(&mut rows, right_mask, right);
+    rows
+}
+
+/// Algorithmic 8x12 rendering for Unicode Box Drawing (`U+2500..=U+257F`).
+fn box_drawing_glyph(ch: char) -> [u8; 12] {
+    match ch {
+        // Rounded corners (heavily used by btop)
+        '╭' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x07, 0x08, 0x10, 0x10, 0x10, 0x10, 0x10],
+        '╮' => [0x00, 0x00, 0x00, 0x00, 0x00, 0xE0, 0x10, 0x08, 0x08, 0x08, 0x08, 0x08],
+        '╯' => [0x08, 0x08, 0x08, 0x08, 0x10, 0xE0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+        '╰' => [0x10, 0x10, 0x10, 0x10, 0x08, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+        // Diagonals
+        '╱' => [0x01, 0x01, 0x02, 0x04, 0x04, 0x08, 0x10, 0x10, 0x20, 0x40, 0x40, 0x80],
+        '╲' => [0x80, 0x80, 0x40, 0x20, 0x20, 0x10, 0x08, 0x08, 0x04, 0x02, 0x02, 0x01],
+        '╳' => [0x81, 0x81, 0x42, 0x24, 0x24, 0x18, 0x18, 0x18, 0x24, 0x42, 0x42, 0x81],
+        // Dashed horizontals / verticals
+        '┄' | '┈' => [0x00, 0x00, 0x00, 0x00, 0x00, 0xCC, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+        '┅' | '┉' => [0x00, 0x00, 0x00, 0x00, 0x00, 0xCC, 0xCC, 0x00, 0x00, 0x00, 0x00, 0x00],
+        '┆' | '┊' => [0x10, 0x10, 0x00, 0x10, 0x10, 0x00, 0x10, 0x10, 0x00, 0x10, 0x10, 0x00],
+        '┇' | '┋' => [0x18, 0x18, 0x00, 0x18, 0x18, 0x00, 0x18, 0x18, 0x00, 0x18, 0x18, 0x00],
+        // Lines & corners & tees
+        '─' => box_arms(0, 0, 1, 1),
+        '━' => box_arms(0, 0, 2, 2),
+        '│' => box_arms(1, 1, 0, 0),
+        '┃' => box_arms(2, 2, 0, 0),
+        '┌' => box_arms(0, 1, 0, 1),
+        '┍' => box_arms(0, 1, 0, 2),
+        '┎' => box_arms(0, 2, 0, 1),
+        '┏' => box_arms(0, 2, 0, 2),
+        '┐' => box_arms(0, 1, 1, 0),
+        '┑' => box_arms(0, 1, 2, 0),
+        '┒' => box_arms(0, 2, 1, 0),
+        '┓' => box_arms(0, 2, 2, 0),
+        '└' => box_arms(1, 0, 0, 1),
+        '┕' => box_arms(1, 0, 0, 2),
+        '┖' => box_arms(2, 0, 0, 1),
+        '┗' => box_arms(2, 0, 0, 2),
+        '┘' => box_arms(1, 0, 1, 0),
+        '┙' => box_arms(1, 0, 2, 0),
+        '┚' => box_arms(2, 0, 1, 0),
+        '┛' => box_arms(2, 0, 2, 0),
+        '├' => box_arms(1, 1, 0, 1),
+        '┝' => box_arms(1, 1, 0, 2),
+        '┞' => box_arms(2, 1, 0, 1),
+        '┟' => box_arms(1, 2, 0, 1),
+        '┠' => box_arms(2, 2, 0, 1),
+        '┡' => box_arms(2, 1, 0, 2),
+        '┢' => box_arms(1, 2, 0, 2),
+        '┣' => box_arms(2, 2, 0, 2),
+        '┤' => box_arms(1, 1, 1, 0),
+        '┥' => box_arms(1, 1, 2, 0),
+        '┦' => box_arms(2, 1, 1, 0),
+        '┧' => box_arms(1, 2, 1, 0),
+        '┨' => box_arms(2, 2, 1, 0),
+        '┩' => box_arms(2, 1, 2, 0),
+        '┪' => box_arms(1, 2, 2, 0),
+        '┫' => box_arms(2, 2, 2, 0),
+        '┬' => box_arms(0, 1, 1, 1),
+        '┭' => box_arms(0, 1, 2, 1),
+        '┮' => box_arms(0, 1, 1, 2),
+        '┯' => box_arms(0, 1, 2, 2),
+        '┰' => box_arms(0, 2, 1, 1),
+        '┱' => box_arms(0, 2, 2, 1),
+        '┲' => box_arms(0, 2, 1, 2),
+        '┳' => box_arms(0, 2, 2, 2),
+        '┴' => box_arms(1, 0, 1, 1),
+        '┵' => box_arms(1, 0, 2, 1),
+        '┶' => box_arms(1, 0, 1, 2),
+        '┷' => box_arms(1, 0, 2, 2),
+        '┸' => box_arms(2, 0, 1, 1),
+        '┹' => box_arms(2, 0, 2, 1),
+        '┺' => box_arms(2, 0, 1, 2),
+        '┻' => box_arms(2, 0, 2, 2),
+        '┼' => box_arms(1, 1, 1, 1),
+        '┽' => box_arms(1, 1, 2, 1),
+        '┾' => box_arms(1, 1, 1, 2),
+        '┿' => box_arms(1, 1, 2, 2),
+        '╀' => box_arms(2, 1, 1, 1),
+        '╁' => box_arms(1, 2, 1, 1),
+        '╂' => box_arms(2, 2, 1, 1),
+        '╃' => box_arms(2, 1, 2, 1),
+        '╄' => box_arms(2, 1, 1, 2),
+        '╅' => box_arms(1, 2, 2, 1),
+        '╆' => box_arms(1, 2, 1, 2),
+        '╇' => box_arms(2, 1, 2, 2),
+        '╈' => box_arms(1, 2, 2, 2),
+        '╉' => box_arms(2, 2, 2, 1),
+        '╊' => box_arms(2, 2, 1, 2),
+        '╋' => box_arms(2, 2, 2, 2),
+        // Double lines & mixed double/single
+        '═' => box_arms(0, 0, 3, 3),
+        '║' => box_arms(3, 3, 0, 0),
+        '╒' => box_arms(0, 1, 0, 3),
+        '╓' => box_arms(0, 3, 0, 1),
+        '╔' => box_arms(0, 3, 0, 3),
+        '╕' => box_arms(0, 1, 3, 0),
+        '╖' => box_arms(0, 3, 1, 0),
+        '╗' => box_arms(0, 3, 3, 0),
+        '╘' => box_arms(1, 0, 0, 3),
+        '╙' => box_arms(3, 0, 0, 1),
+        '╚' => box_arms(3, 0, 0, 3),
+        '╛' => box_arms(1, 0, 3, 0),
+        '╜' => box_arms(3, 0, 1, 0),
+        '╝' => box_arms(3, 0, 3, 0),
+        '╞' => box_arms(1, 1, 0, 3),
+        '╟' => box_arms(3, 3, 0, 1),
+        '╠' => box_arms(3, 3, 0, 3),
+        '╡' => box_arms(1, 1, 3, 0),
+        '╢' => box_arms(3, 3, 1, 0),
+        '╣' => box_arms(3, 3, 3, 0),
+        '╤' => box_arms(0, 1, 3, 3),
+        '╥' => box_arms(0, 3, 1, 1),
+        '╦' => box_arms(0, 3, 3, 3),
+        '╧' => box_arms(1, 0, 3, 3),
+        '╨' => box_arms(3, 0, 1, 1),
+        '╩' => box_arms(3, 0, 3, 3),
+        '╪' => box_arms(1, 1, 3, 3),
+        '╫' => box_arms(3, 3, 1, 1),
+        '╬' => box_arms(3, 3, 3, 3),
+        // Half arms
+        '╴' => box_arms(0, 0, 1, 0),
+        '╵' => box_arms(1, 0, 0, 0),
+        '╶' => box_arms(0, 0, 0, 1),
+        '╷' => box_arms(0, 1, 0, 0),
+        '╸' => box_arms(0, 0, 2, 0),
+        '╹' => box_arms(2, 0, 0, 0),
+        '╺' => box_arms(0, 0, 0, 2),
+        '╻' => box_arms(0, 2, 0, 0),
+        '╼' => box_arms(0, 0, 1, 2),
+        '╽' => box_arms(1, 2, 0, 0),
+        '╾' => box_arms(0, 0, 2, 1),
+        '╿' => box_arms(2, 1, 0, 0),
+        _ => box_arms(1, 1, 1, 1),
+    }
+}
+
+/// Returns the 8x12 bitmap rows for a Unicode scalar value.
 pub fn glyph_8x12(ch: char) -> [u8; 12] {
+    if ('\u{2800}'..='\u{28FF}').contains(&ch) {
+        return braille_glyph(ch);
+    }
+    if ('\u{2580}'..='\u{259F}').contains(&ch) {
+        return block_element_glyph(ch);
+    }
+    if ('\u{2500}'..='\u{257F}').contains(&ch) {
+        return box_drawing_glyph(ch);
+    }
     match ch {
         'ä' => return [0x00, 0x00, 0x66, 0x00, 0x3C, 0x06, 0x3E, 0x66, 0x66, 0x3E, 0x00, 0x00],
         'ö' => return [0x00, 0x00, 0x66, 0x00, 0x3C, 0x66, 0x66, 0x66, 0x66, 0x3C, 0x00, 0x00],
@@ -24,18 +296,37 @@ pub fn glyph_8x12(ch: char) -> [u8; 12] {
         'µ' => return [0x00, 0x00, 0x00, 0x00, 0x66, 0x66, 0x66, 0x66, 0x7C, 0x60, 0x60, 0x60],
         '²' => return [0x00, 0x38, 0x0C, 0x18, 0x3C, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
         '³' => return [0x00, 0x38, 0x0C, 0x18, 0x0C, 0x38, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+        // Arrows & triangles & TUI indicators
+        '↑' => return [0x00, 0x18, 0x3C, 0x7E, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x00, 0x00],
+        '↓' => return [0x00, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x7E, 0x3C, 0x18, 0x00, 0x00],
+        '←' => return [0x00, 0x00, 0x10, 0x30, 0x7E, 0xFF, 0x7E, 0x30, 0x10, 0x00, 0x00, 0x00],
+        '→' | '➜' => return [0x00, 0x00, 0x08, 0x0C, 0x7E, 0xFF, 0x7E, 0x0C, 0x08, 0x00, 0x00, 0x00],
+        '↔' => return [0x00, 0x00, 0x18, 0x3C, 0x7E, 0xFF, 0x7E, 0x3C, 0x18, 0x00, 0x00, 0x00],
+        '▲' | '▴' => return [0x00, 0x00, 0x18, 0x18, 0x3C, 0x3C, 0x7E, 0x7E, 0xFF, 0x00, 0x00, 0x00],
+        '▼' | '▾' => return [0x00, 0x00, 0xFF, 0x7E, 0x7E, 0x3C, 0x3C, 0x18, 0x18, 0x00, 0x00, 0x00],
+        '▶' | '▸' | '►' | '' => return [0x00, 0x40, 0x60, 0x70, 0x78, 0x7C, 0x78, 0x70, 0x60, 0x40, 0x00, 0x00],
+        '◀' | '◂' | '◄' | '' => return [0x00, 0x02, 0x06, 0x0E, 0x1E, 0x3E, 0x1E, 0x0E, 0x06, 0x02, 0x00, 0x00],
+        '■' => return [0x00, 0x00, 0x7E, 0x7E, 0x7E, 0x7E, 0x7E, 0x7E, 0x7E, 0x00, 0x00, 0x00],
+        '□' => return [0x00, 0x00, 0x7E, 0x42, 0x42, 0x42, 0x42, 0x42, 0x7E, 0x00, 0x00, 0x00],
+        '▪' => return [0x00, 0x00, 0x00, 0x3C, 0x3C, 0x3C, 0x3C, 0x00, 0x00, 0x00, 0x00, 0x00],
+        '▫' => return [0x00, 0x00, 0x00, 0x3C, 0x24, 0x24, 0x3C, 0x00, 0x00, 0x00, 0x00, 0x00],
+        '●' => return [0x00, 0x00, 0x3C, 0x7E, 0x7E, 0x7E, 0x7E, 0x7E, 0x3C, 0x00, 0x00, 0x00],
+        '○' => return [0x00, 0x00, 0x3C, 0x42, 0x42, 0x42, 0x42, 0x42, 0x3C, 0x00, 0x00, 0x00],
+        '•' => return [0x00, 0x00, 0x00, 0x00, 0x3C, 0x3C, 0x3C, 0x00, 0x00, 0x00, 0x00, 0x00],
+        '·' => return [0x00, 0x00, 0x00, 0x00, 0x18, 0x18, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+        '◆' => return [0x00, 0x00, 0x18, 0x3C, 0x7E, 0xFF, 0x7E, 0x3C, 0x18, 0x00, 0x00, 0x00],
+        '◇' => return [0x00, 0x00, 0x18, 0x24, 0x42, 0x81, 0x42, 0x24, 0x18, 0x00, 0x00, 0x00],
+        '…' => return [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xDB, 0xDB, 0x00, 0x00],
+        '±' => return [0x00, 0x00, 0x18, 0x18, 0x7E, 0x18, 0x18, 0x00, 0x7E, 0x00, 0x00, 0x00],
+        '×' => return [0x00, 0x00, 0x00, 0x66, 0x3C, 0x18, 0x3C, 0x66, 0x00, 0x00, 0x00, 0x00],
+        '÷' => return [0x00, 0x00, 0x18, 0x18, 0x00, 0x7E, 0x00, 0x18, 0x18, 0x00, 0x00, 0x00],
+        '✓' | '✔' => return [0x00, 0x00, 0x02, 0x06, 0x0C, 0x18, 0xB0, 0xE0, 0x40, 0x00, 0x00, 0x00],
+        '✗' | '✘' => return [0x00, 0x00, 0x66, 0x66, 0x3C, 0x18, 0x3C, 0x66, 0x66, 0x00, 0x00, 0x00],
         _ => {}
     }
     let ascii = match ch {
         ' '..='~' => ch as u8,
-        '\u{2500}' | '\u{2501}' | '\u{2550}' => b'-',
-        '\u{2502}' | '\u{2503}' | '\u{2551}' => b'|',
-        '\u{250C}'..='\u{256C}' => b'+',
-        '\u{2022}' | '\u{00B7}' => b'*',
-        '\u{2192}' | '\u{279C}' | '\u{276F}' => b'>',
-        '\u{2190}' => b'<',
-        '\u{2191}' => b'^',
-        '\u{2193}' => b'v',
+        '\u{276F}' => b'>',
         '\u{2018}' | '\u{2019}' => b'\'',
         '\u{201C}' | '\u{201D}' => b'"',
         '\u{2013}' | '\u{2014}' => b'-',
@@ -237,3 +528,22 @@ const FONT_8X12: [[u8; 12]; 95] = [
     // 0x7E '~'
     [0x00, 0x00, 0x00, 0x00, 0x36, 0x6C, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn renders_braille_box_drawing_and_block_elements() {
+        assert_eq!(glyph_8x12('\u{2800}'), [0u8; 12]);
+        assert_eq!(glyph_8x12('\u{28FF}')[0], 0x66);
+        assert_eq!(glyph_8x12('\u{28FF}')[9], 0x66);
+        assert_eq!(glyph_8x12('█'), [0xFF; 12]);
+        assert_eq!(glyph_8x12('▀')[0], 0xFF);
+        assert_eq!(glyph_8x12('▀')[11], 0x00);
+        assert_eq!(glyph_8x12('─')[5], 0xFF);
+        assert_eq!(glyph_8x12('│')[0], 0x10);
+        assert_ne!(glyph_8x12('╭'), glyph_8x12('?'));
+        assert_ne!(glyph_8x12('▲'), glyph_8x12('?'));
+    }
+}
