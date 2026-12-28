@@ -19,9 +19,10 @@ use aether_kms::{fourcc, modifier};
 use aether_shell::{STATUS_BAR_ACCENT, STATUS_BAR_BG};
 use aether_wayland_bridge::{
     GLOBAL_WL_COMPOSITOR, GLOBAL_WL_DATA_DEVICE_MANAGER, GLOBAL_WL_OUTPUT, GLOBAL_WL_SEAT,
-    GLOBAL_WL_SHM, GLOBAL_WL_SUBCOMPOSITOR, GLOBAL_XDG_WM_BASE, GLOBAL_ZWP_LINUX_DMABUF,
-    GLOBAL_ZXDG_DECORATION_MANAGER, WL_DISPLAY_ID, WL_SHM_FORMAT_ARGB8888,
-    ZXDG_DECORATION_MODE_SERVER_SIDE, wl_encode_msg, wl_put_i32, wl_put_str, wl_put_u32,
+    GLOBAL_WL_SHM, GLOBAL_WL_SUBCOMPOSITOR, GLOBAL_WP_VIEWPORTER, GLOBAL_XDG_WM_BASE,
+    GLOBAL_ZWP_LINUX_DMABUF, GLOBAL_ZXDG_DECORATION_MANAGER, GLOBAL_ZXDG_OUTPUT_MANAGER,
+    WL_DISPLAY_ID, WL_SHM_FORMAT_ARGB8888, ZXDG_DECORATION_MODE_SERVER_SIDE, wl_encode_msg,
+    wl_put_i32, wl_put_str, wl_put_u32,
 };
 use aether_wire::{
     CapabilityScope, ColorMeta, ProtectionFlags, Rect, ShmMemfd, Stratum, SyncFence, Transform2D,
@@ -1799,4 +1800,203 @@ fn direct_scanout_candidate_and_fallback_composite() {
     comp.fallback_composite_framebuffer();
     assert!(comp.direct_scanout_candidate().is_none());
     assert_eq!(comp.pixel(32, 32), 0xFF33_CC66);
+}
+
+#[test]
+fn wp_viewporter_scales_buffer_and_xdg_output_reports_logical_4k() {
+    let pid = std::process::id();
+    let dir = std::env::temp_dir().join(format!("aether-vp-xout-e2e-{pid}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let comp_sock = dir.join("compositor.sock");
+    let ctrl_sock = dir.join("control.sock");
+    let broker_sock = dir.join("broker.sock");
+    let trusted_sock = dir.join("trusted.sock");
+    let wl_sock = dir.join("wayland-0");
+
+    let mut comp = Command::new(env!("CARGO_BIN_EXE_aether-compositord"))
+        .args([
+            "--compositor-socket",
+            comp_sock.to_str().unwrap(),
+            "--control-socket",
+            ctrl_sock.to_str().unwrap(),
+            "--width",
+            "3840",
+            "--height",
+            "2160",
+            "--tick-ms",
+            "5",
+        ])
+        .spawn()
+        .expect("spawn compositord");
+    wait_for_socket(&ctrl_sock, Duration::from_secs(2));
+    wait_for_socket(&comp_sock, Duration::from_secs(2));
+
+    let mut broker = Command::new(env!("CARGO_BIN_EXE_aether-brokerd"))
+        .args([
+            "--broker-socket",
+            broker_sock.to_str().unwrap(),
+            "--control-socket",
+            ctrl_sock.to_str().unwrap(),
+            "--trusted-socket",
+            trusted_sock.to_str().unwrap(),
+        ])
+        .spawn()
+        .expect("spawn brokerd");
+    wait_for_socket(&broker_sock, Duration::from_secs(2));
+    wait_for_socket(&trusted_sock, Duration::from_secs(2));
+
+    let mut bridge = Command::new(env!("CARGO_BIN_EXE_aether-wayland-bridge"))
+        .args([
+            "--wayland-socket",
+            wl_sock.to_str().unwrap(),
+            "--broker-socket",
+            broker_sock.to_str().unwrap(),
+            "--compositor-socket",
+            comp_sock.to_str().unwrap(),
+        ])
+        .spawn()
+        .expect("spawn wayland-bridge");
+    wait_for_socket(&wl_sock, Duration::from_secs(2));
+
+    let mut bc = BrokerClient::connect(&broker_sock).unwrap();
+    let mut cc = CompositorClient::connect(&comp_sock).unwrap();
+    let (_, tok) = bc.authenticate().unwrap();
+    let (_, _, cap_tok) = bc
+        .request_capability(CapabilityScope::CaptureOutput, 600)
+        .unwrap();
+    thread::sleep(Duration::from_millis(20));
+    cc.hello(tok).unwrap();
+    let cap_h = cc.activate_capability(cap_tok).unwrap();
+
+    let wl = UnixStreamFd::connect(&wl_sock).unwrap();
+    let mut b = Vec::new();
+    wl_put_u32(&mut b, 2);
+    wl.send_bytes(&wl_encode_msg(WL_DISPLAY_ID, 1, &b), &[])
+        .unwrap();
+
+    for (name, iface, ver, id) in [
+        (GLOBAL_WL_COMPOSITOR, "wl_compositor", 4u32, 3u32),
+        (GLOBAL_WL_SHM, "wl_shm", 1, 4),
+        (GLOBAL_WL_OUTPUT, "wl_output", 4, 5),
+        (GLOBAL_WP_VIEWPORTER, "wp_viewporter", 1, 6),
+        (GLOBAL_ZXDG_OUTPUT_MANAGER, "zxdg_output_manager_v1", 3, 7),
+    ] {
+        let mut args = Vec::new();
+        wl_put_u32(&mut args, name);
+        wl_put_str(&mut args, iface);
+        wl_put_u32(&mut args, ver);
+        wl_put_u32(&mut args, id);
+        wl.send_bytes(&wl_encode_msg(2, 0, &args), &[]).unwrap();
+    }
+
+    // Request zxdg_output_v1(id=8) for wl_output(5).
+    let mut b = Vec::new();
+    wl_put_u32(&mut b, 8);
+    wl_put_u32(&mut b, 5);
+    wl.send_bytes(&wl_encode_msg(7, 1, &b), &[]).unwrap();
+
+    // Create wl_surface(9), wp_viewport(10), set_destination(100, 80) -> physical 200x160 on 4K!
+    let mut b = Vec::new();
+    wl_put_u32(&mut b, 9);
+    wl.send_bytes(&wl_encode_msg(3, 0, &b), &[]).unwrap();
+    let mut b = Vec::new();
+    wl_put_u32(&mut b, 10);
+    wl_put_u32(&mut b, 9);
+    wl.send_bytes(&wl_encode_msg(6, 1, &b), &[]).unwrap();
+    let mut b = Vec::new();
+    wl_put_i32(&mut b, 100);
+    wl_put_i32(&mut b, 80);
+    wl.send_bytes(&wl_encode_msg(10, 2, &b), &[]).unwrap();
+
+    // Attach 20x20 orange buffer and commit -> must stretch to 200x160 physical pixels.
+    let shm = solid_shm_buffer(20, 20, 0xFFFF_8800).unwrap();
+    let mut b = Vec::new();
+    wl_put_u32(&mut b, 11);
+    wl_put_i32(&mut b, (20 * 20 * 4) as i32);
+    wl.send_bytes(&wl_encode_msg(4, 0, &b), &[shm.as_fd()])
+        .unwrap();
+    let mut b = Vec::new();
+    wl_put_u32(&mut b, 12);
+    wl_put_i32(&mut b, 0);
+    wl_put_i32(&mut b, 20);
+    wl_put_i32(&mut b, 20);
+    wl_put_i32(&mut b, 20 * 4);
+    wl_put_u32(&mut b, WL_SHM_FORMAT_ARGB8888);
+    wl.send_bytes(&wl_encode_msg(11, 0, &b), &[]).unwrap();
+    let mut b = Vec::new();
+    wl_put_u32(&mut b, 12);
+    wl_put_i32(&mut b, 0);
+    wl_put_i32(&mut b, 0);
+    wl.send_bytes(&wl_encode_msg(9, 1, &b), &[]).unwrap();
+    wl.send_bytes(&wl_encode_msg(9, 6, &[]), &[]).unwrap();
+
+    // Sync barrier(13).
+    let mut b = Vec::new();
+    wl_put_u32(&mut b, 13);
+    wl.send_bytes(&wl_encode_msg(WL_DISPLAY_ID, 0, &b), &[])
+        .unwrap();
+
+    wl.set_nonblocking(true).unwrap();
+    let mut rx = Vec::new();
+    let mut tmp = [0u8; 4096];
+    let mut fds = Vec::new();
+    let mut logical_size = None;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut synced = false;
+    while Instant::now() < deadline && !synced {
+        if let Ok(n) = wl.recv_bytes(&mut tmp, &mut fds) {
+            if n > 0 {
+                rx.extend_from_slice(&tmp[..n]);
+            }
+        }
+        while rx.len() >= 8 {
+            let oid = u32::from_le_bytes(rx[0..4].try_into().unwrap());
+            let w1 = u32::from_le_bytes(rx[4..8].try_into().unwrap());
+            let op = (w1 & 0xFFFF) as u16;
+            let sz = (w1 >> 16) as usize;
+            if rx.len() < sz {
+                break;
+            }
+            if oid == 8 && op == 1 && sz >= 16 {
+                let lw = i32::from_le_bytes(rx[8..12].try_into().unwrap());
+                let lh = i32::from_le_bytes(rx[12..16].try_into().unwrap());
+                logical_size = Some((lw, lh));
+            }
+            if oid == 13 && op == 0 {
+                synced = true;
+            }
+            rx.drain(..sz);
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(logical_size, Some((1920, 1080)));
+
+    // Verify wp_viewport destination stretched 20x20 buffer to 200x160 physical (pixel (180,140) lit, (210,170) clear).
+    let px_deadline = Instant::now() + Duration::from_secs(2);
+    let mut stretched_ok = false;
+    while Instant::now() < px_deadline {
+        if let Ok(Some(frame)) = cc.poll_capture(cap_h) {
+            if frame.pixel(180, 140).unwrap() == 0xFFFF_8800
+                && frame.pixel(210, 170).unwrap() != 0xFFFF_8800
+            {
+                stretched_ok = true;
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(stretched_ok, "wp_viewport::set_destination did not scale buffer to physical bounds");
+
+    drop(wl);
+    drop(cc);
+    drop(bc);
+    for child in [&bridge, &broker, &comp] {
+        send_sigterm(child.id()).unwrap();
+    }
+    assert!(bridge.wait().unwrap().success());
+    assert!(broker.wait().unwrap().success());
+    assert!(comp.wait().unwrap().success());
+    let _ = std::fs::remove_dir_all(&dir);
 }

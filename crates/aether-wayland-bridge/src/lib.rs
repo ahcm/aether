@@ -49,6 +49,8 @@ pub const GLOBAL_ZXDG_DECORATION_MANAGER: u32 = 6;
 pub const GLOBAL_ZWP_LINUX_DMABUF: u32 = 7;
 pub const GLOBAL_WL_DATA_DEVICE_MANAGER: u32 = 8;
 pub const GLOBAL_WL_SUBCOMPOSITOR: u32 = 9;
+pub const GLOBAL_WP_VIEWPORTER: u32 = 10;
+pub const GLOBAL_ZXDG_OUTPUT_MANAGER: u32 = 11;
 
 /// Fallback compact XKB v1 US QWERTY keymap when `xkbcli` is unavailable.
 const FALLBACK_XKB_KEYMAP: &str = concat!(
@@ -211,6 +213,10 @@ enum WlObject {
     DataSource,
     DataDevice,
     DataOffer,
+    Viewporter,
+    Viewport { wl_surface_id: u32 },
+    XdgOutputManager { version: u32 },
+    XdgOutput,
 }
 
 struct ShmPoolState {
@@ -263,7 +269,11 @@ struct WlSurfaceState {
     sub_pos_x: i32,
     sub_pos_y: i32,
     buffer_scale: u32,
-    applied_scale_fp16: u32,
+    viewport_src: Option<(i32, i32, u32, u32)>,
+    viewport_dst: Option<(u32, u32)>,
+    applied_scale_x_fp16: u32,
+    applied_scale_y_fp16: u32,
+    last_logged_geom: Option<(u32, u32, u32, Option<(u32, u32)>, Option<(u32, u32)>, u32, u32)>,
     input_region_empty: bool,
     is_cursor: bool,
     xdg_surface_id: Option<u32>,
@@ -415,16 +425,33 @@ impl WaylandClientSession {
             }
             break;
         }
-        // Invert the exact applied display transform and buffer_scale into Wayland 24.8 logical coords:
-        // logical_fixed = (phys * 65536 * 256) / (applied_scale_fp16 * buffer_scale).
-        let (scale_fp16, buf_scale) = self
+        // Invert the exact applied display transform into Wayland 24.8 logical surface coords.
+        let (has_vp_dst, scale_x_fp16, scale_y_fp16, buf_scale) = self
             .surfaces
             .get(&wl_sid)
-            .map(|s| (s.applied_scale_fp16.max(1) as i64, s.buffer_scale.max(1) as i64))
-            .unwrap_or((65_536, 1));
-        let denom = (scale_fp16 * buf_scale).max(1);
-        let fx = (((sx as i64) * 65_536 * 256) / denom) as i32;
-        let fy = (((sy as i64) * 65_536 * 256) / denom) as i32;
+            .map(|s| {
+                (
+                    s.viewport_dst.is_some(),
+                    s.applied_scale_x_fp16.max(1) as i64,
+                    s.applied_scale_y_fp16.max(1) as i64,
+                    s.buffer_scale.max(1) as i64,
+                )
+            })
+            .unwrap_or((false, 65_536, 65_536, 1));
+        let (fx, fy) = if has_vp_dst {
+            let os = self.output_scale().max(1) as i64;
+            (
+                (((sx as i64) * 256) / os) as i32,
+                (((sy as i64) * 256) / os) as i32,
+            )
+        } else {
+            let denom_x = (scale_x_fp16 * buf_scale).max(1);
+            let denom_y = (scale_y_fp16 * buf_scale).max(1);
+            (
+                (((sx as i64) * 65_536 * 256) / denom_x) as i32,
+                (((sy as i64) * 65_536 * 256) / denom_y) as i32,
+            )
+        };
         Some((wl_sid, fx, fy))
     }
 
@@ -1010,6 +1037,8 @@ impl WaylandClientSession {
                         ),
                         (GLOBAL_ZWP_LINUX_DMABUF, "zwp_linux_dmabuf_v1", 4u32),
                         (GLOBAL_WL_DATA_DEVICE_MANAGER, "wl_data_device_manager", 3u32),
+                        (GLOBAL_WP_VIEWPORTER, "wp_viewporter", 1u32),
+                        (GLOBAL_ZXDG_OUTPUT_MANAGER, "zxdg_output_manager_v1", 3u32),
                     ] {
                         let mut args = Vec::new();
                         wl_put_u32(&mut args, name);
@@ -1121,6 +1150,17 @@ impl WaylandClientSession {
                     GLOBAL_WL_DATA_DEVICE_MANAGER => {
                         self.objects.insert(new_id, WlObject::DataDeviceManager);
                     }
+                    GLOBAL_WP_VIEWPORTER => {
+                        self.objects.insert(new_id, WlObject::Viewporter);
+                    }
+                    GLOBAL_ZXDG_OUTPUT_MANAGER => {
+                        self.objects.insert(
+                            new_id,
+                            WlObject::XdgOutputManager {
+                                version: ver.clamp(1, 3),
+                            },
+                        );
+                    }
                     _ => {}
                 }
             }
@@ -1137,7 +1177,11 @@ impl WaylandClientSession {
                             sub_pos_x: 0,
                             sub_pos_y: 0,
                             buffer_scale: 1,
-                            applied_scale_fp16: 65_536,
+                            viewport_src: None,
+                            viewport_dst: None,
+                            applied_scale_x_fp16: 65_536,
+                            applied_scale_y_fp16: 65_536,
+                            last_logged_geom: None,
                             input_region_empty: false,
                             is_cursor: false,
                             xdg_surface_id: None,
@@ -1809,6 +1853,110 @@ impl WaylandClientSession {
                 self.objects.remove(&obj_id);
                 self.send_delete_id(obj_id);
             }
+            // wp_viewporter::destroy()
+            (WlObject::Viewporter, 0) => {
+                self.objects.remove(&obj_id);
+                self.send_delete_id(obj_id);
+            }
+            // wp_viewporter::get_viewport(id, surface)
+            (WlObject::Viewporter, 1) => {
+                if let (Some(vp_id), Some(wl_sid)) =
+                    (wl_get_u32(payload, &mut off), wl_get_u32(payload, &mut off))
+                {
+                    self.objects
+                        .insert(vp_id, WlObject::Viewport { wl_surface_id: wl_sid });
+                }
+            }
+            // wp_viewport::destroy()
+            (WlObject::Viewport { wl_surface_id }, 0) => {
+                if let Some(s) = self.surfaces.get_mut(&wl_surface_id) {
+                    s.viewport_src = None;
+                    s.viewport_dst = None;
+                }
+                self.objects.remove(&obj_id);
+                self.send_delete_id(obj_id);
+            }
+            // wp_viewport::set_source(x: fixed, y: fixed, width: fixed, height: fixed)
+            (WlObject::Viewport { wl_surface_id }, 1) => {
+                if let (Some(x), Some(y), Some(w), Some(h)) = (
+                    wl_get_i32(payload, &mut off),
+                    wl_get_i32(payload, &mut off),
+                    wl_get_i32(payload, &mut off),
+                    wl_get_i32(payload, &mut off),
+                ) {
+                    if let Some(s) = self.surfaces.get_mut(&wl_surface_id) {
+                        if x == -256 && y == -256 && w == -256 && h == -256 {
+                            s.viewport_src = None;
+                        } else if w > 0 && h > 0 {
+                            s.viewport_src = Some((
+                                x >> 8,
+                                y >> 8,
+                                ((w + 128) >> 8).max(1) as u32,
+                                ((h + 128) >> 8).max(1) as u32,
+                            ));
+                        }
+                    }
+                }
+            }
+            // wp_viewport::set_destination(width: int, height: int)
+            (WlObject::Viewport { wl_surface_id }, 2) => {
+                if let (Some(w), Some(h)) =
+                    (wl_get_i32(payload, &mut off), wl_get_i32(payload, &mut off))
+                {
+                    if let Some(s) = self.surfaces.get_mut(&wl_surface_id) {
+                        if w == -1 && h == -1 {
+                            s.viewport_dst = None;
+                        } else if w > 0 && h > 0 {
+                            s.viewport_dst = Some((w as u32, h as u32));
+                        }
+                    }
+                }
+            }
+            // zxdg_output_manager_v1::destroy()
+            (WlObject::XdgOutputManager { .. }, 0) => {
+                self.objects.remove(&obj_id);
+                self.send_delete_id(obj_id);
+            }
+            // zxdg_output_manager_v1::get_xdg_output(id, output)
+            (WlObject::XdgOutputManager { version }, 1) => {
+                if let (Some(xout_id), Some(wl_out_id)) =
+                    (wl_get_u32(payload, &mut off), wl_get_u32(payload, &mut off))
+                {
+                    self.objects.insert(xout_id, WlObject::XdgOutput);
+                    let scale = self.output_scale().max(1);
+                    let log_w = (self.output_width / scale).max(1) as i32;
+                    let log_h = (self.output_height / scale).max(1) as i32;
+
+                    let mut pos = Vec::new();
+                    wl_put_i32(&mut pos, 0);
+                    wl_put_i32(&mut pos, 0);
+                    self.send_event(xout_id, 0, &pos); // logical_position
+
+                    let mut sz = Vec::new();
+                    wl_put_i32(&mut sz, log_w);
+                    wl_put_i32(&mut sz, log_h);
+                    self.send_event(xout_id, 1, &sz); // logical_size
+
+                    if version >= 2 {
+                        let mut nm = Vec::new();
+                        wl_put_str(&mut nm, "AETHER-1");
+                        self.send_event(xout_id, 3, &nm);
+                        let mut desc = Vec::new();
+                        wl_put_str(&mut desc, "Aether Display Output");
+                        self.send_event(xout_id, 4, &desc);
+                    }
+                    if version < 3 {
+                        self.send_event(xout_id, 2, &[]); // zxdg_output_v1::done
+                    } else if self.outputs.contains(&wl_out_id) {
+                        self.send_event(wl_out_id, 2, &[]); // wl_output::done
+                    }
+                }
+            }
+            // zxdg_output_v1::destroy()
+            (WlObject::XdgOutput, 0) => {
+                self.objects.remove(&obj_id);
+                self.send_delete_id(obj_id);
+            }
             _ => {}
         }
     }
@@ -2020,7 +2168,7 @@ impl WaylandClientSession {
         let _ = acq.signal();
 
         let out_scale = self.output_scale().max(1);
-        let (pos_x, pos_y, damage, frame_cb, buf_scale, tile_bounds) = {
+        let (pos_x, pos_y, damage, frame_cb, buf_scale, tile_bounds, vp_src, vp_dst, is_toplevel) = {
             let s = self.surfaces.get_mut(&wl_sid).unwrap();
             let dmg = s.pending_damage.take().unwrap_or(Rect {
                 x: 0,
@@ -2035,33 +2183,79 @@ impl WaylandClientSession {
                 s.pending_frame_cb.take(),
                 s.buffer_scale.max(1),
                 s.last_tile_size,
+                s.viewport_src,
+                s.viewport_dst,
+                s.xdg_toplevel_id.is_some(),
             )
         };
-        // Upscale non-HiDPI (buffer_scale < output_scale) surfaces such as Xwayland to fill their
-        // tile on 4K displays, but cap uniformly to tile/output bounds so fullscreen games that
-        // already render at high physical resolutions are never blown up beyond the tile.
-        let desired_fp16 = ((u64::from(out_scale) * 65_536) / u64::from(buf_scale)).max(1);
-        let (max_w, max_h) = tile_bounds.unwrap_or((self.output_width, self.output_height));
-        let scale_fp16 = if buf_scale < out_scale && width > 0 && height > 0 && max_w > 0 && max_h > 0 {
-            let fit_x = (u64::from(max_w) * 65_536) / u64::from(width);
-            let fit_y = (u64::from(max_h) * 65_536) / u64::from(height);
-            let fit = fit_x.min(fit_y).max(1);
-            if desired_fp16 <= fit + 2048 {
-                desired_fp16
-            } else if (63_488..=67_584).contains(&fit) {
-                65_536
-            } else {
-                fit.min(desired_fp16)
-            }
+        let (scale_x_fp16, scale_y_fp16, clip) = if let Some((dst_w, dst_h)) = vp_dst {
+            // wp_viewport::set_destination defines exact logical surface dimensions; scale to physical pixels.
+            let dst_phys_w = dst_w.saturating_mul(out_scale).max(1);
+            let dst_phys_h = dst_h.saturating_mul(out_scale).max(1);
+            let (src_w, src_h) = match vp_src {
+                Some((_, _, sw, sh)) => (
+                    sw.saturating_mul(buf_scale).min(width).max(1),
+                    sh.saturating_mul(buf_scale).min(height).max(1),
+                ),
+                None => (width.max(1), height.max(1)),
+            };
+            let sx = ((u64::from(dst_phys_w) * 65_536) / u64::from(src_w)).max(1) as u32;
+            let sy = ((u64::from(dst_phys_h) * 65_536) / u64::from(src_h)).max(1) as u32;
+            let clip_rect = vp_src.map(|_| Rect {
+                x: 0,
+                y: 0,
+                width: dst_phys_w,
+                height: dst_phys_h,
+            });
+            (sx, sy, clip_rect)
         } else {
-            desired_fp16
-        } as u32;
+            // Upscale non-HiDPI (buffer_scale < output_scale) surfaces such as Xwayland to fill their
+            // tile on 4K displays, but cap uniformly to tile/output bounds so fullscreen games that
+            // already render at high physical resolutions are never blown up beyond the tile.
+            let desired_fp16 = ((u64::from(out_scale) * 65_536) / u64::from(buf_scale)).max(1);
+            let (max_w, max_h) = tile_bounds.unwrap_or((self.output_width, self.output_height));
+            let scale_fp16 =
+                if buf_scale < out_scale && width > 0 && height > 0 && max_w > 0 && max_h > 0 {
+                    let fit_x = (u64::from(max_w) * 65_536) / u64::from(width);
+                    let fit_y = (u64::from(max_h) * 65_536) / u64::from(height);
+                    let fit = fit_x.min(fit_y).max(1);
+                    if desired_fp16 <= fit + 2048 {
+                        desired_fp16
+                    } else if (63_488..=67_584).contains(&fit) {
+                        65_536
+                    } else {
+                        fit.min(desired_fp16)
+                    }
+                } else {
+                    desired_fp16
+                } as u32;
+            (scale_fp16, scale_fp16, None)
+        };
         if let Some(s) = self.surfaces.get_mut(&wl_sid) {
-            s.applied_scale_fp16 = scale_fp16;
+            s.applied_scale_x_fp16 = scale_x_fp16;
+            s.applied_scale_y_fp16 = scale_y_fp16;
+            if is_toplevel {
+                let geom_key = (
+                    width,
+                    height,
+                    buf_scale,
+                    vp_dst,
+                    tile_bounds,
+                    scale_x_fp16,
+                    scale_y_fp16,
+                );
+                if s.last_logged_geom != Some(geom_key) {
+                    s.last_logged_geom = Some(geom_key);
+                    eprintln!(
+                        "aether-wayland-bridge: surf={wl_sid} buf={width}x{height} bscale={buf_scale} vp_src={vp_src:?} vp_dst={vp_dst:?} tile={tile_bounds:?} scale_fp16={scale_x_fp16}x{scale_y_fp16} fmt=0x{:x} mod=0x{:x}",
+                        fmt_meta.fourcc, fmt_meta.modifier
+                    );
+                }
+            }
         }
         let transform = Transform2D {
-            scale_x_fp16: scale_fp16,
-            scale_y_fp16: scale_fp16,
+            scale_x_fp16,
+            scale_y_fp16,
             rotation_deg: 0,
         };
 
@@ -2074,7 +2268,7 @@ impl WaylandClientSession {
                 pos_x,
                 pos_y,
                 damage,
-                clip: None,
+                clip,
                 transform,
                 color: ColorMeta::default(),
                 protection: ProtectionFlags::default(),
