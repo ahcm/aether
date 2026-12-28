@@ -260,6 +260,7 @@ struct WlSurfaceState {
     sub_pos_x: i32,
     sub_pos_y: i32,
     buffer_scale: u32,
+    applied_scale_fp16: u32,
     input_region_empty: bool,
     is_cursor: bool,
     xdg_surface_id: Option<u32>,
@@ -391,7 +392,6 @@ impl WaylandClientSession {
     /// subsurfaces (such as Firefox's MozContainer WebRender subsurface) to their parent.
     fn resolve_pointer_target(&self, aether_sid: u64, phys_x: i32, phys_y: i32) -> Option<(u32, i32, i32)> {
         let mut wl_sid = self.resolve_wl_surface(aether_sid)?;
-        let out_scale = self.output_scale().max(1) as i32;
         let mut sx = phys_x;
         let mut sy = phys_y;
         for _ in 0..8 {
@@ -409,15 +409,16 @@ impl WaylandClientSession {
             }
             break;
         }
-        // Surface-local coordinates in Wayland are always in logical pixels (physical / output_scale),
-        // whether the client rendered at buffer_scale=output_scale (1:1) or buffer_scale=1 (upscaled).
-        let div = self
+        // Invert the exact applied display transform and buffer_scale into Wayland 24.8 logical coords:
+        // logical_fixed = (phys * 65536 * 256) / (applied_scale_fp16 * buffer_scale).
+        let (scale_fp16, buf_scale) = self
             .surfaces
             .get(&wl_sid)
-            .map(|s| s.buffer_scale.max(self.output_scale()).max(1) as i64)
-            .unwrap_or(i64::from(out_scale));
-        let fx = (((sx as i64) * 256) / div) as i32;
-        let fy = (((sy as i64) * 256) / div) as i32;
+            .map(|s| (s.applied_scale_fp16.max(1) as i64, s.buffer_scale.max(1) as i64))
+            .unwrap_or((65_536, 1));
+        let denom = (scale_fp16 * buf_scale).max(1);
+        let fx = (((sx as i64) * 65_536 * 256) / denom) as i32;
+        let fy = (((sy as i64) * 65_536 * 256) / denom) as i32;
         Some((wl_sid, fx, fy))
     }
 
@@ -1061,6 +1062,7 @@ impl WaylandClientSession {
                             sub_pos_x: 0,
                             sub_pos_y: 0,
                             buffer_scale: 1,
+                            applied_scale_fp16: 65_536,
                             input_region_empty: false,
                             is_cursor: false,
                             xdg_surface_id: None,
@@ -1875,7 +1877,7 @@ impl WaylandClientSession {
         let _ = acq.signal();
 
         let out_scale = self.output_scale().max(1);
-        let (pos_x, pos_y, damage, frame_cb, buf_scale) = {
+        let (pos_x, pos_y, damage, frame_cb, buf_scale, tile_bounds) = {
             let s = self.surfaces.get_mut(&wl_sid).unwrap();
             let dmg = s.pending_damage.take().unwrap_or(Rect {
                 x: 0,
@@ -1889,11 +1891,31 @@ impl WaylandClientSession {
                 dmg,
                 s.pending_frame_cb.take(),
                 s.buffer_scale.max(1),
+                s.last_tile_size,
             )
         };
-        // Upscale non-HiDPI (buffer_scale < output_scale) surfaces such as Xwayland so they
-        // fill their full logical tile on 4K displays; HiDPI (buffer_scale == output_scale) stays 1:1.
-        let scale_fp16 = ((u64::from(out_scale) * 65_536) / u64::from(buf_scale)).max(1) as u32;
+        // Upscale non-HiDPI (buffer_scale < output_scale) surfaces such as Xwayland to fill their
+        // tile on 4K displays, but cap uniformly to tile/output bounds so fullscreen games that
+        // already render at high physical resolutions are never blown up beyond the tile.
+        let desired_fp16 = ((u64::from(out_scale) * 65_536) / u64::from(buf_scale)).max(1);
+        let (max_w, max_h) = tile_bounds.unwrap_or((self.output_width, self.output_height));
+        let scale_fp16 = if buf_scale < out_scale && width > 0 && height > 0 && max_w > 0 && max_h > 0 {
+            let fit_x = (u64::from(max_w) * 65_536) / u64::from(width);
+            let fit_y = (u64::from(max_h) * 65_536) / u64::from(height);
+            let fit = fit_x.min(fit_y).max(1);
+            if desired_fp16 <= fit + 2048 {
+                desired_fp16
+            } else if (63_488..=67_584).contains(&fit) {
+                65_536
+            } else {
+                fit.min(desired_fp16)
+            }
+        } else {
+            desired_fp16
+        } as u32;
+        if let Some(s) = self.surfaces.get_mut(&wl_sid) {
+            s.applied_scale_fp16 = scale_fp16;
+        }
         let transform = Transform2D {
             scale_x_fp16: scale_fp16,
             scale_y_fp16: scale_fp16,
