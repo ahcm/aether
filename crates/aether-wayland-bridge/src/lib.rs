@@ -1592,13 +1592,14 @@ impl WaylandClientSession {
             // xdg_toplevel::set_fullscreen(output)
             (WlObject::XdgToplevel { wl_surface_id, .. }, 11) => {
                 let _out = wl_get_u32(payload, &mut off);
-                if let Some(s) = self.surfaces.get_mut(&wl_surface_id) {
+                let cur_tile = self.surfaces.get_mut(&wl_surface_id).and_then(|s| {
                     s.fullscreen = true;
-                }
-                self.send_toplevel_configure(
-                    wl_surface_id,
-                    Some((self.output_width, self.output_height)),
-                );
+                    s.last_tile_size
+                });
+                // Use the actual WM tile size when tiled so set_fullscreen never fights aether-shelld
+                // in a 20Hz resize loop; fall back to full output only before tiling assigns a rect.
+                let cfg_size = cur_tile.unwrap_or((self.output_width, self.output_height));
+                self.send_toplevel_configure(wl_surface_id, Some(cfg_size));
             }
             // xdg_toplevel::unset_fullscreen()
             (WlObject::XdgToplevel { wl_surface_id, .. }, 12) => {

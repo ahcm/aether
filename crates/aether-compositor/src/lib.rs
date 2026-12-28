@@ -1274,20 +1274,44 @@ impl HeadlessCompositor {
         {
             return None;
         }
+        // NVIDIA block-linear/compressed modifiers (vendor 0x03) require explicit sync
+        // (wp_linux_drm_syncobj_v1 + IN_FENCE_FD) for tear/flicker-free direct KMS scanout;
+        // route through synchronized Vulkan DMA-BUF import until explicit sync is wired.
+        if (l.buffer_format.modifier >> 56) == 0x03 {
+            return None;
+        }
         Some(sid)
     }
 
     fn composite_current_frame(&mut self, capture_active: bool) {
-        self.framebuffer.fill(self.config.clear_color);
+        let order = self.sorted_render_order();
+        let out_w = self.config.width;
+        let out_h = self.config.height;
+
+        let full_opaque_cover = order.iter().any(|&(_, sid)| {
+            let s = &self.surfaces[&sid];
+            let Some(l) = s.committed.as_ref() else {
+                return false;
+            };
+            let (ox, oy) = self.effective_origin(sid);
+            l.opaque
+                && ox == 0
+                && oy == 0
+                && l.width == out_w
+                && l.height == out_h
+                && l.transform.scale_x_fp16 == 65_536
+                && l.transform.scale_y_fp16 == 65_536
+                && l.transform.rotation_deg == 0
+                && l.clip.is_none()
+        });
+        if !full_opaque_cover {
+            self.framebuffer.fill(self.config.clear_color);
+        }
         if capture_active {
             self.capture_framebuffer.fill(self.config.clear_color);
         }
         self.capture_output_redacted = false;
 
-        let order = self.sorted_render_order();
-
-        let out_w = self.config.width;
-        let out_h = self.config.height;
         let mut indicator_drawn = false;
 
         // If GPU renderer is enabled and all surfaces have unrotated full-output clips,
@@ -2829,6 +2853,7 @@ fn latch_surface_pending(
             let force_opaque = commit.buffer_format.fourcc == fourcc::XRGB8888;
             let skip_cpu = allow_direct_skip
                 && commit.buffer.is_some()
+                && (commit.buffer_format.modifier >> 56) != 0x03
                 && commit.width == out_w
                 && commit.height == out_h
                 && commit.transform.scale_x_fp16 == 65_536
