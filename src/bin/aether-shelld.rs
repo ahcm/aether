@@ -131,8 +131,8 @@ fn launch_terminal(args: &ShellArgs) {
 
 fn capture_screenshot(bc: &mut BrokerClient, cc: &mut CompositorClient) -> Result<PathBuf, String> {
     let (cap_id, _, tok) = bc
-        .request_capability(CapabilityScope::CaptureOutput, 60)
-        .map_err(|e| format!("broker denied CaptureOutput: {e:?}"))?;
+        .request_capability(CapabilityScope::CaptureOutput, 120)
+        .map_err(|e| format!("broker denied: {e:?}"))?;
 
     let mut cap_h = None;
     for _ in 0..30 {
@@ -144,19 +144,28 @@ fn capture_screenshot(bc: &mut BrokerClient, cc: &mut CompositorClient) -> Resul
     }
     let Some(cap_h) = cap_h else {
         let _ = bc.revoke_capability(cap_id);
-        return Err("compositor did not ingest CaptureOutput capability".to_owned());
+        return Err("activate timeout".to_owned());
     };
 
     // Wait for compositor to composite capture_framebuffer with CaptureOutput active.
     thread::sleep(Duration::from_millis(40));
-    let frame_res = cc.poll_capture(cap_h);
+    let mut frame_res = cc.poll_capture(cap_h);
+    if matches!(frame_res, Ok(None)) {
+        for _ in 0..10 {
+            thread::sleep(Duration::from_millis(10));
+            frame_res = cc.poll_capture(cap_h);
+            if !matches!(frame_res, Ok(None)) {
+                break;
+            }
+        }
+    }
     // Immediately revoke ephemeral capture lease so the Indicator badge clears cleanly.
     let _ = bc.revoke_capability(cap_id);
 
     let frame = match frame_res {
         Ok(Some(f)) => f,
-        Ok(None) => return Err("no captured frame available".to_owned()),
-        Err(e) => return Err(format!("poll_capture failed: {e:?}")),
+        Ok(None) => return Err("no frame".to_owned()),
+        Err(e) => return Err(format!("poll: {e:?}")),
     };
 
     let map = frame
@@ -344,9 +353,10 @@ fn main() -> std::io::Result<()> {
                         }
                         Err(e) => {
                             eprintln!("aether-shelld: screenshot failed: {e}");
+                            let brief: String = e.chars().take(28).collect();
                             status_notice = Some((
-                                "SHOT FAILED".to_owned(),
-                                Instant::now() + Duration::from_secs(3),
+                                format!("SHOT ERR: {brief}"),
+                                Instant::now() + Duration::from_secs(4),
                             ));
                         }
                     },

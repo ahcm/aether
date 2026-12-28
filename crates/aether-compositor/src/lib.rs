@@ -1154,6 +1154,19 @@ impl HeadlessCompositor {
 
         self.dirty = false;
 
+        // Keep Broker's cached frame_seq synchronized so ephemeral TTL grants do not expire prematurely.
+        if frame_seq.is_multiple_of(4) {
+            if let Some(ref link) = self.control_link {
+                let ack = ControlMsg::Ack {
+                    epoch: self.epoch,
+                    frame_seq,
+                };
+                if let Ok(bytes) = ack.encode() {
+                    let _ = link.send_packet(&bytes, &[]);
+                }
+            }
+        }
+
         FrameStats {
             frame_seq,
             timestamp_ns,

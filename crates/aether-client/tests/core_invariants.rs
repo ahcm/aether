@@ -1522,3 +1522,37 @@ fn brokered_clipboard_isolation_and_secure_prompt_block() {
         ));
     });
 }
+
+#[test]
+fn ephemeral_capture_after_many_frames_uses_synced_frame_seq() {
+    let mut rig = TestRig::new(PolicyConfig::default(), CompositorConfig::headless(64, 64));
+
+    // Advance compositor 100 frames before any ephemeral capture request is made.
+    for _ in 0..100 {
+        rig.compositor.step_frame();
+        rig.broker.poll_once().unwrap();
+    }
+
+    let mut bc = rig.connect_broker();
+    let mut cc = rig.connect_compositor();
+    let (mut bc, mut cc, cap_id, cap_h) = rig.drive(move || {
+        let (_, tok) = bc.authenticate().unwrap();
+        let (cap_id, _, ctok) = bc
+            .request_capability(CapabilityScope::CaptureOutput, 10)
+            .unwrap();
+        cc.hello(tok).unwrap();
+        let cap_h = cc.activate_capability(ctok).unwrap();
+        (bc, cc, cap_id, cap_h)
+    });
+
+    rig.compositor.step_frame();
+
+    rig.drive(move || {
+        let frame = cc
+            .poll_capture(cap_h)
+            .expect("ephemeral capture must not expire prematurely")
+            .expect("captured frame");
+        assert_eq!((frame.width, frame.height), (64, 64));
+        bc.revoke_capability(cap_id).unwrap();
+    });
+}

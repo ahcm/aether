@@ -615,6 +615,7 @@ impl PolicyBroker {
                         };
                     }
                 };
+                self.drain_control_acks();
                 let cap_id = CapabilityId(self.next_cap_id);
                 self.next_cap_id += 1;
                 let expires_at_frame = if ttl_frames == 0 {
