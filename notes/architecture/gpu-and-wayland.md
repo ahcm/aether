@@ -11,8 +11,10 @@
 - `CompositorMsg::CommitSurface` carries `BufferFormatMeta { fourcc, modifier, offset }`, validated via `aether_kms::validate_dmabuf_import()` before staging pending commits.
 
 ## Extended Wayland Bridge Protocols (`crates/aether-wayland-bridge`)
-- `wl_output` (v4): Emits `geometry`, `mode` (queried from Aether `Welcome` dimensions), `scale`, `name`, `description`, `done`.
-- `wl_keyboard::keymap`: Allocates a minimal XKB v1 US QWERTY keymap in a `ShmMemfd`, sends fd via `SCM_RIGHTS`, and emits `repeat_info(25, 400)`.
+- Server-allocated object IDs (`zwp_linux_buffer_params_v1::created`, `wl_data_device::data_offer`, `zwp_primary_selection_device_v1::data_offer`): start at `WL_SERVER_ID_START = 0xFF00_0000`, never advance on failed creation, never emit `wl_display::delete_id` for IDs `>= 0xFF00_0000`, and recycle via FIFO queue after pruning `inflight_releases`/`pending_buffer`.
+- `wl_output` (v4): Emits `geometry`, `mode` (live width, height, and refresh mHz from Aether `Welcome`), `scale`, `name`, `description`, `done`.
+- `wl_keyboard::keymap`: Compiles configured XKB layout/variant via `xkbcli` (fallback US QWERTY) in a `ShmMemfd`, sends fd via `SCM_RIGHTS`, and emits `repeat_info(25, 400)`.
 - `zxdg_decoration_manager_v1`: Negotiates `ZXDG_DECORATION_MODE_SERVER_SIDE (2)` for clean tiling WM framing.
-- `zwp_linux_dmabuf_v1` (v3): Advertises fourcc/modifier pairs, validates `zwp_linux_buffer_params_v1` imports via `aether-kms`, and forwards validated `BufferFormatMeta` into Aether `CommitSurface`.
-- `wl_data_device_manager` (v3): Bridges Wayland selections and `wl_data_offer::receive` directly to Aether capability-gated clipboard (`ClipboardRead`/`ClipboardWrite`), preserving `SecurePrompt`/`SessionLock` clipboard blocking.
+- `zwp_linux_dmabuf_v1` (v4 feedback + v3 legacy): Advertises `ARGB8888`, `XRGB8888`, `ABGR8888`, and `XBGR8888` fourcc/modifier pairs, validates `zwp_linux_buffer_params_v1` imports via `aether-kms`, and forwards validated `BufferFormatMeta` into Aether `CommitSurface` (with R/B channel conversion for `ABGR8888`/`XBGR8888` in Vulkan and linear readback).
+- `wl_data_device_manager` (v3) & `zwp_primary_selection_device_manager_v1` (v1): Forward selection `receive(mime, fd)` directly to the owning Wayland client's `send(mime, fd)` over `SCM_RIGHTS`, with Aether capability-gated clipboard fallback when no Wayland source owns the clipboard.
+- `wp_fractional_scale_manager_v1` (v1), `wp_cursor_shape_manager_v1` (v1), `xdg_activation_v1` (v1), `xdg_toplevel_icon_manager_v1` (v1): Support HiDPI terminal scaling, server-side cursor shape negotiation, surface activation tokens, and toplevel icon registration.

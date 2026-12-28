@@ -39,6 +39,8 @@ use aether_wire::{
 use xwm::{XwmAction, XwmClient};
 
 pub const WL_DISPLAY_ID: u32 = 1;
+/// First server-allocated Wayland object ID (`WL_SERVER_ID_START` in libwayland).
+pub const WL_SERVER_ID_START: u32 = 0xFF00_0000;
 pub const WL_SHM_FORMAT_ARGB8888: u32 = 0;
 pub const WL_SHM_FORMAT_XRGB8888: u32 = 1;
 pub const ZXDG_DECORATION_MODE_SERVER_SIDE: u32 = 2;
@@ -55,6 +57,11 @@ pub const GLOBAL_WL_SUBCOMPOSITOR: u32 = 9;
 pub const GLOBAL_WP_VIEWPORTER: u32 = 10;
 pub const GLOBAL_ZXDG_OUTPUT_MANAGER: u32 = 11;
 pub const GLOBAL_XWAYLAND_SHELL: u32 = 12;
+pub const GLOBAL_WP_FRACTIONAL_SCALE_MANAGER: u32 = 13;
+pub const GLOBAL_WP_CURSOR_SHAPE_MANAGER: u32 = 14;
+pub const GLOBAL_XDG_ACTIVATION: u32 = 15;
+pub const GLOBAL_ZWP_PRIMARY_SELECTION_MANAGER: u32 = 16;
+pub const GLOBAL_XDG_TOPLEVEL_ICON_MANAGER: u32 = 17;
 
 /// Fallback compact XKB v1 US QWERTY keymap when `xkbcli` is unavailable.
 const FALLBACK_XKB_KEYMAP: &str = concat!(
@@ -223,6 +230,50 @@ enum WlObject {
     XdgOutput,
     XwaylandShell,
     XwaylandSurface { wl_surface_id: u32 },
+    FractionalScaleManager,
+    FractionalScale,
+    CursorShapeManager,
+    CursorShapeDevice,
+    XdgActivation,
+    XdgActivationToken,
+    PrimarySelectionManager,
+    PrimarySelectionSource,
+    PrimarySelectionDevice,
+    PrimarySelectionOffer,
+    ToplevelIconManager,
+    ToplevelIcon,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SelectionKind {
+    Clipboard,
+    Primary,
+}
+
+#[derive(Clone)]
+struct ActiveSelection {
+    owner_session_id: u64,
+    source_id: u32,
+    mimes: Vec<String>,
+}
+
+enum SelectionCmd {
+    SetSelection {
+        kind: SelectionKind,
+        source_id: Option<u32>,
+        mimes: Vec<String>,
+    },
+    SourceDestroyed {
+        kind: SelectionKind,
+        source_id: u32,
+    },
+    Receive {
+        kind: SelectionKind,
+        owner_session_id: u64,
+        source_id: u32,
+        mime: String,
+        fd: OwnedFd,
+    },
 }
 
 enum XwmOutCmd {
@@ -264,9 +315,15 @@ struct DataSourceState {
     mimes: Vec<String>,
 }
 
-struct DataOfferState {
-    mime: String,
-    data: Vec<u8>,
+enum DataOfferState {
+    Inline {
+        data: Vec<u8>,
+    },
+    WaylandSource {
+        owner_session_id: u64,
+        source_id: u32,
+        kind: SelectionKind,
+    },
 }
 
 #[derive(Default)]
@@ -321,6 +378,7 @@ impl WlSurfaceState {
 }
 
 struct WaylandClientSession {
+    session_id: u64,
     stream: UnixStreamFd,
     started_at: Instant,
     rx_buf: Vec<u8>,
@@ -331,6 +389,8 @@ struct WaylandClientSession {
     dmabuf_params: HashMap<u32, DmaBufParamsState>,
     data_sources: HashMap<u32, DataSourceState>,
     data_offers: HashMap<u32, DataOfferState>,
+    primary_sources: HashMap<u32, DataSourceState>,
+    primary_offers: HashMap<u32, DataOfferState>,
     regions: HashMap<u32, RegionState>,
     surfaces: HashMap<u32, WlSurfaceState>,
     aether_to_wl_surface: HashMap<u64, u32>,
@@ -344,10 +404,12 @@ struct WaylandClientSession {
     last_pointer_fixed: (i32, i32),
     keyboard_entered_surface: Option<u32>,
     data_device_id: Option<u32>,
+    primary_device_id: Option<u32>,
     last_xkb_mods: u32,
     last_layout_poll: Instant,
     serial: u32,
     next_server_id: u32,
+    free_server_ids: VecDeque<u32>,
     output_width: u32,
     output_height: u32,
     output_refresh_mhz: u32,
@@ -359,6 +421,7 @@ struct WaylandClientSession {
     dmabuf_modifiers: Vec<u64>,
     has_xwayland_shell: bool,
     xwm_out_cmds: Vec<XwmOutCmd>,
+    selection_cmds: Vec<SelectionCmd>,
     aether_cc: CompositorClient,
     aether_identity: IdentityId,
     aether_surf_cap: Handle,
@@ -378,9 +441,23 @@ impl WaylandClientSession {
     }
 
     fn alloc_server_id(&mut self) -> u32 {
+        if let Some(id) = self.free_server_ids.pop_front() {
+            return id;
+        }
         let id = self.next_server_id;
         self.next_server_id = self.next_server_id.wrapping_add(1);
         id
+    }
+
+    /// Acknowledges destruction of a client-allocated object via `wl_display::delete_id`,
+    /// or recycles a server-allocated ID (`>= WL_SERVER_ID_START`) without emitting `delete_id`
+    /// (per Wayland spec, `delete_id` only applies to client-created IDs).
+    fn release_object_id(&mut self, obj_id: u32) {
+        if obj_id >= WL_SERVER_ID_START {
+            self.free_server_ids.push_back(obj_id);
+        } else {
+            self.send_delete_id(obj_id);
+        }
     }
 
     fn send_bytes_all(&self, mut buf: &[u8], fds: &[BorrowedFd<'_>]) {
@@ -414,6 +491,9 @@ impl WaylandClientSession {
     }
 
     fn send_delete_id(&self, obj_id: u32) {
+        if obj_id >= WL_SERVER_ID_START {
+            return;
+        }
         let mut del = Vec::new();
         wl_put_u32(&mut del, obj_id);
         self.send_event(WL_DISPLAY_ID, 1, &del);
@@ -602,8 +682,13 @@ impl WaylandClientSession {
     }
 
     fn supported_dmabuf_caps(&self) -> FormatCaps {
-        let mut supported = Vec::with_capacity(self.dmabuf_modifiers.len() * 2 + 2);
-        for fmt in [fourcc::ARGB8888, fourcc::XRGB8888] {
+        let mut supported = Vec::with_capacity(self.dmabuf_modifiers.len() * 4 + 4);
+        for fmt in [
+            fourcc::ARGB8888,
+            fourcc::XRGB8888,
+            fourcc::ABGR8888,
+            fourcc::XBGR8888,
+        ] {
             for &m in &self.dmabuf_modifiers {
                 supported.push(FormatModifierPair {
                     fourcc: fmt,
@@ -622,8 +707,13 @@ impl WaylandClientSession {
     /// Emits `zwp_linux_dmabuf_feedback_v1` events (`main_device`, `format_table` memfd,
     /// scanout + regular tranches, and `done`) so Mesa EGL/Vulkan and Xwayland Glamor enable GPU rendering.
     fn send_dmabuf_feedback(&self, feedback_id: u32) {
-        let mut entries: Vec<(u32, u64)> = Vec::with_capacity(self.dmabuf_modifiers.len() * 2 + 2);
-        for fmt in [fourcc::ARGB8888, fourcc::XRGB8888] {
+        let mut entries: Vec<(u32, u64)> = Vec::with_capacity(self.dmabuf_modifiers.len() * 4 + 4);
+        for fmt in [
+            fourcc::ARGB8888,
+            fourcc::XRGB8888,
+            fourcc::ABGR8888,
+            fourcc::XBGR8888,
+        ] {
             for &m in &self.dmabuf_modifiers {
                 entries.push((fmt, m));
             }
@@ -802,13 +892,8 @@ impl WaylandClientSession {
         if let Ok(Some((mime, data))) = self.aether_cc.get_clipboard(cr_h) {
             let offer_id = self.alloc_server_id();
             self.objects.insert(offer_id, WlObject::DataOffer);
-            self.data_offers.insert(
-                offer_id,
-                DataOfferState {
-                    mime: mime.clone(),
-                    data,
-                },
-            );
+            self.data_offers
+                .insert(offer_id, DataOfferState::Inline { data });
             let mut a1 = Vec::new();
             wl_put_u32(&mut a1, offer_id);
             self.send_event(dd_id, 0, &a1);
@@ -821,6 +906,57 @@ impl WaylandClientSession {
             wl_put_u32(&mut a3, offer_id);
             self.send_event(dd_id, 5, &a3);
         }
+    }
+
+    fn push_wayland_selection_offer(&mut self, kind: SelectionKind, sel: Option<&ActiveSelection>) {
+        let (dev_id, sel_opcode, offer_obj) = match kind {
+            SelectionKind::Clipboard => (self.data_device_id, 5u16, WlObject::DataOffer),
+            SelectionKind::Primary => (
+                self.primary_device_id,
+                1u16,
+                WlObject::PrimarySelectionOffer,
+            ),
+        };
+        let Some(dev_id) = dev_id else {
+            return;
+        };
+        let Some(sel) = sel else {
+            let mut a = Vec::new();
+            wl_put_u32(&mut a, 0);
+            self.send_event(dev_id, sel_opcode, &a);
+            return;
+        };
+        let offer_id = self.alloc_server_id();
+        self.objects.insert(offer_id, offer_obj);
+        let backing = DataOfferState::WaylandSource {
+            owner_session_id: sel.owner_session_id,
+            source_id: sel.source_id,
+            kind,
+        };
+        match kind {
+            SelectionKind::Clipboard => {
+                self.data_offers.insert(offer_id, backing);
+            }
+            SelectionKind::Primary => {
+                self.primary_offers.insert(offer_id, backing);
+            }
+        }
+        // data_offer(offer_id) -> opcode 0 on both wl_data_device and zwp_primary_selection_device_v1
+        let mut a1 = Vec::new();
+        wl_put_u32(&mut a1, offer_id);
+        self.send_event(dev_id, 0, &a1);
+
+        // offer(mime) -> opcode 0 on both wl_data_offer and zwp_primary_selection_offer_v1
+        for mime in &sel.mimes {
+            let mut a2 = Vec::new();
+            wl_put_str(&mut a2, mime);
+            self.send_event(offer_id, 0, &a2);
+        }
+
+        // selection(offer_id)
+        let mut a3 = Vec::new();
+        wl_put_u32(&mut a3, offer_id);
+        self.send_event(dev_id, sel_opcode, &a3);
     }
 
     fn poll_aether_feedback_and_input(&mut self) {
@@ -1110,7 +1246,11 @@ impl WaylandClientSession {
         }
     }
 
-    fn poll_wayland(&mut self) -> bool {
+    fn poll_wayland(
+        &mut self,
+        active_clip: Option<&ActiveSelection>,
+        active_prim: Option<&ActiveSelection>,
+    ) -> bool {
         let mut tmp = [0u8; 4096];
         let mut fds = Vec::new();
         loop {
@@ -1138,12 +1278,19 @@ impl WaylandClientSession {
             }
             let payload: Vec<u8> = self.rx_buf[8..size].to_vec();
             self.rx_buf.drain(..size);
-            self.dispatch_request(obj_id, opcode, &payload);
+            self.dispatch_request(obj_id, opcode, &payload, active_clip, active_prim);
         }
         true
     }
 
-    fn dispatch_request(&mut self, obj_id: u32, opcode: u16, payload: &[u8]) {
+    fn dispatch_request(
+        &mut self,
+        obj_id: u32,
+        opcode: u16,
+        payload: &[u8],
+        active_clip: Option<&ActiveSelection>,
+        active_prim: Option<&ActiveSelection>,
+    ) {
         let Some(&obj) = self.objects.get(&obj_id) else {
             return;
         };
@@ -1181,6 +1328,27 @@ impl WaylandClientSession {
                         (GLOBAL_WP_VIEWPORTER, "wp_viewporter", 1u32),
                         (GLOBAL_ZXDG_OUTPUT_MANAGER, "zxdg_output_manager_v1", 3u32),
                         (GLOBAL_XWAYLAND_SHELL, "xwayland_shell_v1", 1u32),
+                        (
+                            GLOBAL_WP_FRACTIONAL_SCALE_MANAGER,
+                            "wp_fractional_scale_manager_v1",
+                            1u32,
+                        ),
+                        (
+                            GLOBAL_WP_CURSOR_SHAPE_MANAGER,
+                            "wp_cursor_shape_manager_v1",
+                            1u32,
+                        ),
+                        (GLOBAL_XDG_ACTIVATION, "xdg_activation_v1", 1u32),
+                        (
+                            GLOBAL_ZWP_PRIMARY_SELECTION_MANAGER,
+                            "zwp_primary_selection_device_manager_v1",
+                            1u32,
+                        ),
+                        (
+                            GLOBAL_XDG_TOPLEVEL_ICON_MANAGER,
+                            "xdg_toplevel_icon_manager_v1",
+                            1u32,
+                        ),
                     ] {
                         let mut args = Vec::new();
                         wl_put_u32(&mut args, name);
@@ -1306,6 +1474,25 @@ impl WaylandClientSession {
                     GLOBAL_XWAYLAND_SHELL => {
                         self.objects.insert(new_id, WlObject::XwaylandShell);
                         self.has_xwayland_shell = true;
+                    }
+                    GLOBAL_WP_FRACTIONAL_SCALE_MANAGER => {
+                        self.objects
+                            .insert(new_id, WlObject::FractionalScaleManager);
+                    }
+                    GLOBAL_WP_CURSOR_SHAPE_MANAGER => {
+                        self.objects.insert(new_id, WlObject::CursorShapeManager);
+                    }
+                    GLOBAL_XDG_ACTIVATION => {
+                        self.objects.insert(new_id, WlObject::XdgActivation);
+                    }
+                    GLOBAL_ZWP_PRIMARY_SELECTION_MANAGER => {
+                        self.objects
+                            .insert(new_id, WlObject::PrimarySelectionManager);
+                    }
+                    GLOBAL_XDG_TOPLEVEL_ICON_MANAGER => {
+                        self.objects.insert(new_id, WlObject::ToplevelIconManager);
+                        // xdg_toplevel_icon_manager_v1::done() (opcode 1): required even with no icon_size preference.
+                        self.send_event(new_id, 1, &[]);
                     }
                     _ => {}
                 }
@@ -1460,7 +1647,13 @@ impl WaylandClientSession {
             (WlObject::Buffer, 0) => {
                 self.buffers.remove(&obj_id);
                 self.objects.remove(&obj_id);
-                self.send_delete_id(obj_id);
+                for surf in self.surfaces.values_mut() {
+                    surf.inflight_releases.retain(|(bid, _)| *bid != obj_id);
+                    if surf.pending_buffer == Some(obj_id) {
+                        surf.pending_buffer = None;
+                    }
+                }
+                self.release_object_id(obj_id);
             }
             (WlObject::Region, 0) => {
                 self.regions.remove(&obj_id);
@@ -1831,13 +2024,16 @@ impl WaylandClientSession {
                     }
                 }
             }
+            // zwp_linux_buffer_params_v1::create(width, height, format, flags)
             (WlObject::LinuxBufferParams, 2) => {
                 let Some(width) = wl_get_i32(payload, &mut off) else { return };
                 let Some(height) = wl_get_i32(payload, &mut off) else { return };
                 let Some(fmt) = wl_get_u32(payload, &mut off) else { return };
                 let _flags = wl_get_u32(payload, &mut off);
-                let new_buf_id = self.alloc_server_id();
-                if self.finalize_dmabuf_params(obj_id, new_buf_id, width, height, fmt) {
+                if let Some(backing) = self.build_dmabuf_backing(obj_id, width, height, fmt) {
+                    let new_buf_id = self.alloc_server_id();
+                    self.objects.insert(new_buf_id, WlObject::Buffer);
+                    self.buffers.insert(new_buf_id, backing);
                     let mut args = Vec::new();
                     wl_put_u32(&mut args, new_buf_id);
                     self.send_event(obj_id, 0, &args);
@@ -1845,13 +2041,17 @@ impl WaylandClientSession {
                     self.send_event(obj_id, 1, &[]);
                 }
             }
+            // zwp_linux_buffer_params_v1::create_immed(buffer_id, width, height, format, flags)
             (WlObject::LinuxBufferParams, 3) => {
                 let Some(buf_id) = wl_get_u32(payload, &mut off) else { return };
                 let Some(width) = wl_get_i32(payload, &mut off) else { return };
                 let Some(height) = wl_get_i32(payload, &mut off) else { return };
                 let Some(fmt) = wl_get_u32(payload, &mut off) else { return };
                 let _flags = wl_get_u32(payload, &mut off);
-                let _ = self.finalize_dmabuf_params(obj_id, buf_id, width, height, fmt);
+                if let Some(backing) = self.build_dmabuf_backing(obj_id, width, height, fmt) {
+                    self.objects.insert(buf_id, WlObject::Buffer);
+                    self.buffers.insert(buf_id, backing);
+                }
             }
             // wl_seat::get_pointer(id)
             (WlObject::Seat { version }, 0) => {
@@ -1949,7 +2149,11 @@ impl WaylandClientSession {
                 {
                     self.objects.insert(dd_id, WlObject::DataDevice);
                     self.data_device_id = Some(dd_id);
-                    self.push_clipboard_selection_offer();
+                    if active_clip.is_some() {
+                        self.push_wayland_selection_offer(SelectionKind::Clipboard, active_clip);
+                    } else {
+                        self.push_clipboard_selection_offer();
+                    }
                 }
             }
             // wl_data_source::offer(mime_type)
@@ -1964,21 +2168,35 @@ impl WaylandClientSession {
             (WlObject::DataSource, 1) => {
                 self.data_sources.remove(&obj_id);
                 self.objects.remove(&obj_id);
+                self.selection_cmds.push(SelectionCmd::SourceDestroyed {
+                    kind: SelectionKind::Clipboard,
+                    source_id: obj_id,
+                });
                 self.send_delete_id(obj_id);
             }
             // wl_data_device::set_selection(source, serial)
             (WlObject::DataDevice, 1) => {
                 if let Some(src_id) = wl_get_u32(payload, &mut off) {
-                    if let (Some(cw_h), Some(ds)) =
-                        (self.aether_clip_write, self.data_sources.get(&src_id))
-                    {
-                        if let Some(mime) = ds.mimes.first() {
+                    if src_id == 0 {
+                        self.selection_cmds.push(SelectionCmd::SetSelection {
+                            kind: SelectionKind::Clipboard,
+                            source_id: None,
+                            mimes: Vec::new(),
+                        });
+                    } else if let Some(ds) = self.data_sources.get(&src_id) {
+                        let mimes = ds.mimes.clone();
+                        if let (Some(cw_h), Some(mime)) = (self.aether_clip_write, mimes.first()) {
                             let _ = self.aether_cc.set_clipboard(
                                 cw_h,
                                 mime.clone(),
                                 format!("wl-selection:{mime}").into_bytes(),
                             );
                         }
+                        self.selection_cmds.push(SelectionCmd::SetSelection {
+                            kind: SelectionKind::Clipboard,
+                            source_id: Some(src_id),
+                            mimes,
+                        });
                     }
                 }
             }
@@ -1992,12 +2210,27 @@ impl WaylandClientSession {
             }
             // wl_data_offer::receive(mime_type) + 1 fd
             (WlObject::DataOffer, 1) => {
-                let _mime = wl_get_str(payload, &mut off);
+                let mime = wl_get_str(payload, &mut off).unwrap_or_default();
                 if let Some(fd) = self.rx_fds.pop_front() {
-                    if let Some(offer) = self.data_offers.get(&obj_id) {
-                        let _ = offer.mime.len();
-                        let mut file = File::from(fd);
-                        let _ = file.write_all(&offer.data);
+                    match self.data_offers.get(&obj_id) {
+                        Some(DataOfferState::Inline { data }) => {
+                            let mut file = File::from(fd);
+                            let _ = file.write_all(data);
+                        }
+                        Some(DataOfferState::WaylandSource {
+                            owner_session_id,
+                            source_id,
+                            kind,
+                        }) => {
+                            self.selection_cmds.push(SelectionCmd::Receive {
+                                kind: *kind,
+                                owner_session_id: *owner_session_id,
+                                source_id: *source_id,
+                                mime,
+                                fd,
+                            });
+                        }
+                        None => {}
                     }
                 }
             }
@@ -2005,7 +2238,7 @@ impl WaylandClientSession {
             (WlObject::DataOffer, 2) => {
                 self.data_offers.remove(&obj_id);
                 self.objects.remove(&obj_id);
-                self.send_delete_id(obj_id);
+                self.release_object_id(obj_id);
             }
             // wp_viewporter::destroy()
             (WlObject::Viewporter, 0) => {
@@ -2145,36 +2378,216 @@ impl WaylandClientSession {
                 self.objects.remove(&obj_id);
                 self.send_delete_id(obj_id);
             }
+            // wp_fractional_scale_manager_v1::destroy()
+            (WlObject::FractionalScaleManager, 0) => {
+                self.objects.remove(&obj_id);
+                self.send_delete_id(obj_id);
+            }
+            // wp_fractional_scale_manager_v1::get_fractional_scale(id, surface)
+            (WlObject::FractionalScaleManager, 1) => {
+                if let (Some(fs_id), Some(_wl_sid)) =
+                    (wl_get_u32(payload, &mut off), wl_get_u32(payload, &mut off))
+                {
+                    self.objects.insert(fs_id, WlObject::FractionalScale);
+                    let mut args = Vec::new();
+                    wl_put_u32(&mut args, self.output_scale().saturating_mul(120));
+                    self.send_event(fs_id, 0, &args); // preferred_scale
+                }
+            }
+            // wp_fractional_scale_v1::destroy()
+            (WlObject::FractionalScale, 0) => {
+                self.objects.remove(&obj_id);
+                self.send_delete_id(obj_id);
+            }
+            // wp_cursor_shape_manager_v1::destroy()
+            (WlObject::CursorShapeManager, 0) => {
+                self.objects.remove(&obj_id);
+                self.send_delete_id(obj_id);
+            }
+            // wp_cursor_shape_manager_v1::get_pointer(id, pointer) / get_tablet_tool_v2(id, tool)
+            (WlObject::CursorShapeManager, 1 | 2) => {
+                if let Some(dev_id) = wl_get_u32(payload, &mut off) {
+                    let _ = wl_get_u32(payload, &mut off);
+                    self.objects.insert(dev_id, WlObject::CursorShapeDevice);
+                }
+            }
+            // wp_cursor_shape_device_v1::destroy()
+            (WlObject::CursorShapeDevice, 0) => {
+                self.objects.remove(&obj_id);
+                self.send_delete_id(obj_id);
+            }
+            // xdg_activation_v1::destroy()
+            (WlObject::XdgActivation, 0) => {
+                self.objects.remove(&obj_id);
+                self.send_delete_id(obj_id);
+            }
+            // xdg_activation_v1::get_activation_token(id)
+            (WlObject::XdgActivation, 1) => {
+                if let Some(tok_id) = wl_get_u32(payload, &mut off) {
+                    self.objects.insert(tok_id, WlObject::XdgActivationToken);
+                }
+            }
+            // xdg_activation_v1::activate(token, surface)
+            (WlObject::XdgActivation, 2) => {
+                let _token = wl_get_str(payload, &mut off);
+                if let Some(wl_sid) = wl_get_u32(payload, &mut off) {
+                    if self
+                        .surfaces
+                        .get(&wl_sid)
+                        .is_some_and(|s| s.mapped && s.is_managed_toplevel())
+                    {
+                        self.ensure_keyboard_entered(wl_sid);
+                    }
+                }
+            }
+            // xdg_activation_token_v1::commit() -> done(token)
+            (WlObject::XdgActivationToken, 3) => {
+                let ser = self.next_serial();
+                let token = format!("aether-act-{}-{ser}", self.session_id);
+                let mut args = Vec::new();
+                wl_put_str(&mut args, &token);
+                self.send_event(obj_id, 0, &args);
+            }
+            // xdg_activation_token_v1::destroy()
+            (WlObject::XdgActivationToken, 4) => {
+                self.objects.remove(&obj_id);
+                self.send_delete_id(obj_id);
+            }
+            // zwp_primary_selection_device_manager_v1::create_source(id)
+            (WlObject::PrimarySelectionManager, 0) => {
+                if let Some(src_id) = wl_get_u32(payload, &mut off) {
+                    self.objects
+                        .insert(src_id, WlObject::PrimarySelectionSource);
+                    self.primary_sources
+                        .insert(src_id, DataSourceState { mimes: Vec::new() });
+                }
+            }
+            // zwp_primary_selection_device_manager_v1::get_device(id, seat)
+            (WlObject::PrimarySelectionManager, 1) => {
+                if let (Some(dev_id), Some(_seat)) =
+                    (wl_get_u32(payload, &mut off), wl_get_u32(payload, &mut off))
+                {
+                    self.objects
+                        .insert(dev_id, WlObject::PrimarySelectionDevice);
+                    self.primary_device_id = Some(dev_id);
+                    if active_prim.is_some() {
+                        self.push_wayland_selection_offer(SelectionKind::Primary, active_prim);
+                    }
+                }
+            }
+            // zwp_primary_selection_device_manager_v1::destroy()
+            (WlObject::PrimarySelectionManager, 2) => {
+                self.objects.remove(&obj_id);
+                self.send_delete_id(obj_id);
+            }
+            // zwp_primary_selection_source_v1::offer(mime_type)
+            (WlObject::PrimarySelectionSource, 0) => {
+                if let Some(mime) = wl_get_str(payload, &mut off) {
+                    if let Some(ps) = self.primary_sources.get_mut(&obj_id) {
+                        ps.mimes.push(mime);
+                    }
+                }
+            }
+            // zwp_primary_selection_source_v1::destroy()
+            (WlObject::PrimarySelectionSource, 1) => {
+                self.primary_sources.remove(&obj_id);
+                self.objects.remove(&obj_id);
+                self.selection_cmds.push(SelectionCmd::SourceDestroyed {
+                    kind: SelectionKind::Primary,
+                    source_id: obj_id,
+                });
+                self.send_delete_id(obj_id);
+            }
+            // zwp_primary_selection_device_v1::set_selection(source, serial)
+            (WlObject::PrimarySelectionDevice, 0) => {
+                if let Some(src_id) = wl_get_u32(payload, &mut off) {
+                    if src_id == 0 {
+                        self.selection_cmds.push(SelectionCmd::SetSelection {
+                            kind: SelectionKind::Primary,
+                            source_id: None,
+                            mimes: Vec::new(),
+                        });
+                    } else if let Some(ps) = self.primary_sources.get(&src_id) {
+                        self.selection_cmds.push(SelectionCmd::SetSelection {
+                            kind: SelectionKind::Primary,
+                            source_id: Some(src_id),
+                            mimes: ps.mimes.clone(),
+                        });
+                    }
+                }
+            }
+            // zwp_primary_selection_device_v1::destroy()
+            (WlObject::PrimarySelectionDevice, 1) => {
+                if self.primary_device_id == Some(obj_id) {
+                    self.primary_device_id = None;
+                }
+                self.objects.remove(&obj_id);
+                self.send_delete_id(obj_id);
+            }
+            // zwp_primary_selection_offer_v1::receive(mime_type, fd)
+            (WlObject::PrimarySelectionOffer, 0) => {
+                let mime = wl_get_str(payload, &mut off).unwrap_or_default();
+                if let Some(fd) = self.rx_fds.pop_front() {
+                    if let Some(DataOfferState::WaylandSource {
+                        owner_session_id,
+                        source_id,
+                        kind,
+                    }) = self.primary_offers.get(&obj_id)
+                    {
+                        self.selection_cmds.push(SelectionCmd::Receive {
+                            kind: *kind,
+                            owner_session_id: *owner_session_id,
+                            source_id: *source_id,
+                            mime,
+                            fd,
+                        });
+                    }
+                }
+            }
+            // zwp_primary_selection_offer_v1::destroy()
+            (WlObject::PrimarySelectionOffer, 1) => {
+                self.primary_offers.remove(&obj_id);
+                self.objects.remove(&obj_id);
+                self.release_object_id(obj_id);
+            }
+            // xdg_toplevel_icon_manager_v1::destroy()
+            (WlObject::ToplevelIconManager, 0) => {
+                self.objects.remove(&obj_id);
+                self.send_delete_id(obj_id);
+            }
+            // xdg_toplevel_icon_manager_v1::create_icon(id)
+            (WlObject::ToplevelIconManager, 1) => {
+                if let Some(icon_id) = wl_get_u32(payload, &mut off) {
+                    self.objects.insert(icon_id, WlObject::ToplevelIcon);
+                }
+            }
+            // xdg_toplevel_icon_v1::destroy()
+            (WlObject::ToplevelIcon, 0) => {
+                self.objects.remove(&obj_id);
+                self.send_delete_id(obj_id);
+            }
             _ => {}
         }
     }
 
-    fn finalize_dmabuf_params(
+    fn build_dmabuf_backing(
         &mut self,
         params_id: u32,
-        buf_id: u32,
         width: i32,
         height: i32,
         fourcc_code: u32,
-    ) -> bool {
-        let Some(params) = self.dmabuf_params.remove(&params_id) else {
-            return false;
-        };
+    ) -> Option<BufferBacking> {
+        let params = self.dmabuf_params.remove(&params_id)?;
         if width <= 0 || height <= 0 || params.plane_count != 1 {
-            return false;
+            return None;
         }
-        let Some(fd) = params.plane0_fd else {
-            return false;
-        };
+        let fd = params.plane0_fd?;
         let w = width as u32;
         let h = height as u32;
         let needed = (params.plane0_offset as usize)
             .saturating_add((params.plane0_stride as usize).saturating_mul(h as usize));
         let shm = if params.modifier == modifier::LINEAR {
-            match ShmMemfd::from_owned_fd(fd, needed) {
-                Ok(s) => s,
-                Err(_) => return false,
-            }
+            ShmMemfd::from_owned_fd(fd, needed).ok()?
         } else {
             ShmMemfd::from_dmabuf_fd(fd, needed)
         };
@@ -2197,9 +2610,14 @@ impl WaylandClientSession {
             provenance_identity: self.aether_identity,
         };
         let mut caps = self.supported_dmabuf_caps();
-        if matches!(fourcc_code, fourcc::ARGB8888 | fourcc::XRGB8888)
-            && check_mod != modifier::INVALID
-            && !caps.supported.iter().any(|p| p.fourcc == fourcc_code && p.modifier == check_mod)
+        if matches!(
+            fourcc_code,
+            fourcc::ARGB8888 | fourcc::XRGB8888 | fourcc::ABGR8888 | fourcc::XBGR8888
+        ) && check_mod != modifier::INVALID
+            && !caps
+                .supported
+                .iter()
+                .any(|p| p.fourcc == fourcc_code && p.modifier == check_mod)
         {
             caps.supported.push(FormatModifierPair {
                 fourcc: fourcc_code,
@@ -2207,16 +2625,13 @@ impl WaylandClientSession {
             });
         }
         if validate_dmabuf_import(&check_desc, &caps).is_err() {
-            return false;
+            return None;
         }
         let desc = DmaBufDesc {
             modifier: params.modifier,
             ..check_desc
         };
-        self.objects.insert(buf_id, WlObject::Buffer);
-        self.buffers
-            .insert(buf_id, BufferBacking::DmaBuf { shm, desc });
-        true
+        Some(BufferBacking::DmaBuf { shm, desc })
     }
 
     fn commit_wl_surface(&mut self, wl_sid: u32) {
@@ -2558,6 +2973,9 @@ pub struct WaylandBridgeServer {
     xwm: Option<XwmClient>,
     pending_serial_pairs: HashMap<u64, (u32, bool, i32, i32)>,
     pending_id_pairs: HashMap<u32, (u32, bool, i32, i32)>,
+    next_session_id: u64,
+    active_clipboard: Option<ActiveSelection>,
+    active_primary: Option<ActiveSelection>,
     sessions: Vec<WaylandClientSession>,
 }
 
@@ -2641,6 +3059,9 @@ impl WaylandBridgeServer {
             xwm: None,
             pending_serial_pairs: HashMap::new(),
             pending_id_pairs: HashMap::new(),
+            next_session_id: 1,
+            active_clipboard: None,
+            active_primary: None,
             sessions: Vec::new(),
         })
     }
@@ -2832,10 +3253,14 @@ impl WaylandBridgeServer {
         }
 
         let mut xwm_cmds = Vec::new();
+        let mut selection_events: Vec<(u64, SelectionCmd)> = Vec::new();
+        let mut dead_session_ids: Vec<u64> = Vec::new();
         let pending_serial = &mut self.pending_serial_pairs;
         let pending_id = &mut self.pending_id_pairs;
+        let clip_snap = self.active_clipboard.as_ref();
+        let prim_snap = self.active_primary.as_ref();
         self.sessions.retain_mut(|s| {
-            let alive = s.poll_wayland();
+            let alive = s.poll_wayland(clip_snap, prim_snap);
             if alive {
                 // Reconcile any newly committed xwayland_surface_v1 serials against buffered X11 pairs.
                 if !pending_serial.is_empty() || !pending_id.is_empty() {
@@ -2863,9 +3288,120 @@ impl WaylandBridgeServer {
                 }
                 s.poll_aether_feedback_and_input();
                 xwm_cmds.extend(s.xwm_out_cmds.drain(..));
+                let sid = s.session_id;
+                for cmd in s.selection_cmds.drain(..) {
+                    selection_events.push((sid, cmd));
+                }
+            } else {
+                dead_session_ids.push(s.session_id);
             }
             alive
         });
+
+        for dead_id in dead_session_ids {
+            if self
+                .active_clipboard
+                .as_ref()
+                .is_some_and(|a| a.owner_session_id == dead_id)
+            {
+                self.active_clipboard = None;
+                for sess in &mut self.sessions {
+                    sess.push_wayland_selection_offer(SelectionKind::Clipboard, None);
+                }
+            }
+            if self
+                .active_primary
+                .as_ref()
+                .is_some_and(|a| a.owner_session_id == dead_id)
+            {
+                self.active_primary = None;
+                for sess in &mut self.sessions {
+                    sess.push_wayland_selection_offer(SelectionKind::Primary, None);
+                }
+            }
+        }
+
+        for (from_sid, cmd) in selection_events {
+            match cmd {
+                SelectionCmd::SetSelection {
+                    kind,
+                    source_id,
+                    mimes,
+                } => {
+                    let prev = match kind {
+                        SelectionKind::Clipboard => self.active_clipboard.take(),
+                        SelectionKind::Primary => self.active_primary.take(),
+                    };
+                    if let Some(p) = prev {
+                        if Some(p.source_id) != source_id || p.owner_session_id != from_sid {
+                            let cancel_op = match kind {
+                                SelectionKind::Clipboard => 2u16, // wl_data_source::cancelled
+                                SelectionKind::Primary => 1u16, // zwp_primary_selection_source_v1::cancelled
+                            };
+                            if let Some(owner) = self
+                                .sessions
+                                .iter()
+                                .find(|s| s.session_id == p.owner_session_id)
+                            {
+                                if owner.objects.contains_key(&p.source_id) {
+                                    owner.send_event(p.source_id, cancel_op, &[]);
+                                }
+                            }
+                        }
+                    }
+                    let next = source_id.map(|sid| ActiveSelection {
+                        owner_session_id: from_sid,
+                        source_id: sid,
+                        mimes,
+                    });
+                    match kind {
+                        SelectionKind::Clipboard => self.active_clipboard = next.clone(),
+                        SelectionKind::Primary => self.active_primary = next.clone(),
+                    }
+                    for sess in &mut self.sessions {
+                        sess.push_wayland_selection_offer(kind, next.as_ref());
+                    }
+                }
+                SelectionCmd::SourceDestroyed { kind, source_id } => {
+                    let slot = match kind {
+                        SelectionKind::Clipboard => &mut self.active_clipboard,
+                        SelectionKind::Primary => &mut self.active_primary,
+                    };
+                    if slot
+                        .as_ref()
+                        .is_some_and(|a| a.owner_session_id == from_sid && a.source_id == source_id)
+                    {
+                        *slot = None;
+                        for sess in &mut self.sessions {
+                            sess.push_wayland_selection_offer(kind, None);
+                        }
+                    }
+                }
+                SelectionCmd::Receive {
+                    kind,
+                    owner_session_id,
+                    source_id,
+                    mime,
+                    fd,
+                } => {
+                    if let Some(owner) = self
+                        .sessions
+                        .iter()
+                        .find(|s| s.session_id == owner_session_id)
+                    {
+                        if owner.objects.contains_key(&source_id) {
+                            let send_op = match kind {
+                                SelectionKind::Clipboard => 1u16, // wl_data_source::send(mime, fd)
+                                SelectionKind::Primary => 0u16, // zwp_primary_selection_source_v1::send(mime, fd)
+                            };
+                            let mut args = Vec::new();
+                            wl_put_str(&mut args, &mime);
+                            owner.send_event_with_fd(source_id, send_op, &args, fd.as_fd());
+                        }
+                    }
+                }
+            }
+        }
 
         if let Some(ref mut xwm) = self.xwm {
             for cmd in xwm_cmds {
@@ -2990,9 +3526,13 @@ impl WaylandBridgeServer {
             None => auto_scale,
         };
 
+        let session_id = self.next_session_id;
+        self.next_session_id = self.next_session_id.wrapping_add(1).max(1);
+
         let mut objects = HashMap::new();
         objects.insert(WL_DISPLAY_ID, WlObject::Display);
         Ok(WaylandClientSession {
+            session_id,
             stream,
             started_at: Instant::now(),
             rx_buf: Vec::new(),
@@ -3003,6 +3543,8 @@ impl WaylandBridgeServer {
             dmabuf_params: HashMap::new(),
             data_sources: HashMap::new(),
             data_offers: HashMap::new(),
+            primary_sources: HashMap::new(),
+            primary_offers: HashMap::new(),
             regions: HashMap::new(),
             surfaces: HashMap::new(),
             aether_to_wl_surface: HashMap::new(),
@@ -3013,10 +3555,12 @@ impl WaylandBridgeServer {
             last_pointer_fixed: (0, 0),
             keyboard_entered_surface: None,
             data_device_id: None,
+            primary_device_id: None,
             last_xkb_mods: 0,
             last_layout_poll: Instant::now() - std::time::Duration::from_secs(1),
             serial: 1,
-            next_server_id: 0xFF00_0001,
+            next_server_id: WL_SERVER_ID_START,
+            free_server_ids: VecDeque::new(),
             output_width,
             output_height,
             output_refresh_mhz,
@@ -3028,6 +3572,7 @@ impl WaylandBridgeServer {
             dmabuf_modifiers: self.dmabuf_modifiers.clone(),
             has_xwayland_shell: false,
             xwm_out_cmds: Vec::new(),
+            selection_cmds: Vec::new(),
             aether_cc: cc,
             aether_identity: sub_id,
             aether_surf_cap,

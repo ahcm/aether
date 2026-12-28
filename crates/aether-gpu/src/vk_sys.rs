@@ -54,6 +54,7 @@ const VK_FORMAT_FEATURE_TRANSFER_SRC_BIT: u32 = 0x0000_4000;
 
 const VK_QUEUE_GRAPHICS_BIT: u32 = 0x1;
 const VK_QUEUE_TRANSFER_BIT: u32 = 0x4;
+const VK_FORMAT_R8G8B8A8_UNORM: i32 = 37;
 const VK_FORMAT_B8G8R8A8_UNORM: i32 = 44;
 const VK_IMAGE_TYPE_2D: i32 = 1;
 const VK_IMAGE_TILING_OPTIMAL: i32 = 0;
@@ -988,6 +989,7 @@ impl VulkanDevice {
         }
         let vk_fmt = match desc.fourcc {
             fourcc::ARGB8888 | fourcc::XRGB8888 => VK_FORMAT_B8G8R8A8_UNORM,
+            fourcc::ABGR8888 | fourcc::XBGR8888 => VK_FORMAT_R8G8B8A8_UNORM,
             _ => {
                 return Err(io::Error::new(
                     io::ErrorKind::Unsupported,
@@ -1268,8 +1270,9 @@ impl VulkanDevice {
         if dst.len() != pixel_count {
             dst.resize(pixel_count, 0);
         }
+        let swap_rb = matches!(desc.fourcc, fourcc::ABGR8888 | fourcc::XBGR8888);
         let mut all_opaque = true;
-        if force_opaque {
+        if force_opaque && !swap_rb {
             // XRGB8888 (XR24): KMS scanout, opaque blit, and RGB PNG ignore the alpha byte;
             // copy directly with SIMD memcpy instead of an 8.3M-pixel scalar unpack loop.
             unsafe {
@@ -1278,6 +1281,23 @@ impl VulkanDevice {
                     dst.as_mut_ptr().cast::<u8>(),
                     byte_len,
                 );
+            }
+        } else if swap_rb {
+            let src = unsafe { std::slice::from_raw_parts(self.readback_ptr, byte_len) };
+            if force_opaque {
+                for (d, ch) in dst.iter_mut().zip(src.chunks_exact(4)) {
+                    *d = u32::from_le_bytes([ch[2], ch[1], ch[0], 0xFF]);
+                }
+            } else {
+                let mut alpha_and = 0xFF00_0000u32;
+                for (d, ch) in dst.iter_mut().zip(src.chunks_exact(4)) {
+                    let px = u32::from_le_bytes([ch[2], ch[1], ch[0], ch[3]]);
+                    alpha_and &= px;
+                    *d = px;
+                }
+                if (alpha_and & 0xFF00_0000) != 0xFF00_0000 {
+                    all_opaque = false;
+                }
             }
         } else {
             let src = unsafe { std::slice::from_raw_parts(self.readback_ptr, byte_len) };

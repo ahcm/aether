@@ -9,6 +9,8 @@ pub mod fourcc {
 
     pub const XRGB8888: u32 = make_fourcc(b'X', b'R', b'2', b'4');
     pub const ARGB8888: u32 = make_fourcc(b'A', b'R', b'2', b'4');
+    pub const XBGR8888: u32 = make_fourcc(b'X', b'B', b'2', b'4');
+    pub const ABGR8888: u32 = make_fourcc(b'A', b'B', b'2', b'4');
     pub const ABGR2101010: u32 = make_fourcc(b'A', b'B', b'3', b'0');
     pub const ABGR16161616F: u32 = make_fourcc(b'A', b'B', b'4', b'H');
     pub const NV12: u32 = make_fourcc(b'N', b'V', b'1', b'2');
@@ -85,7 +87,11 @@ struct FormatGeometry {
 
 fn format_geometry(code: u32) -> Option<FormatGeometry> {
     match code {
-        fourcc::XRGB8888 | fourcc::ARGB8888 | fourcc::ABGR2101010 => Some(FormatGeometry {
+        fourcc::XRGB8888
+        | fourcc::ARGB8888
+        | fourcc::XBGR8888
+        | fourcc::ABGR8888
+        | fourcc::ABGR2101010 => Some(FormatGeometry {
             planes: 1,
             plane0_bpp: 4,
             plane1_bpp: 0,

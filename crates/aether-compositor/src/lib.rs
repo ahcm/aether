@@ -362,7 +362,10 @@ impl HeadlessCompositor {
                     if let Some(ref mut l) = surf.committed {
                         if !l.pixels_valid {
                             if let Some(ref shm) = l.scanout_buffer {
-                                let force_opaque = l.buffer_format.fourcc == fourcc::XRGB8888;
+                                let force_opaque = matches!(
+                                    l.buffer_format.fourcc,
+                                    fourcc::XRGB8888 | fourcc::XBGR8888
+                                );
                                 l.opaque = decode_buffer_pixels(
                                     shm,
                                     l.width,
@@ -1230,7 +1233,10 @@ impl HeadlessCompositor {
                 if let Some(surf) = self.surfaces.get_mut(&sid) {
                     if let Some(ref mut l) = surf.committed {
                         if let Some(ref shm) = l.scanout_buffer {
-                            let force_opaque = l.buffer_format.fourcc == fourcc::XRGB8888;
+                            let force_opaque = matches!(
+                                l.buffer_format.fourcc,
+                                fourcc::XRGB8888 | fourcc::XBGR8888
+                            );
                             l.opaque = decode_buffer_pixels(
                                 shm,
                                 l.width,
@@ -2074,7 +2080,7 @@ impl HeadlessCompositor {
                 let expected_bytes = (buffer_format.offset as usize)
                     .saturating_add((stride as usize).saturating_mul(height as usize));
                 // Validate DMA-BUF / buffer format descriptor through aether-kms.
-                // Accept ARGB8888/XRGB8888 with LINEAR or GPU hardware modifiers (single-plane).
+                // Accept ARGB8888/XRGB8888/ABGR8888/XBGR8888 with LINEAR or GPU hardware modifiers (single-plane).
                 let mut supported_pairs = vec![
                     FormatModifierPair {
                         fourcc: fourcc::ARGB8888,
@@ -2082,6 +2088,14 @@ impl HeadlessCompositor {
                     },
                     FormatModifierPair {
                         fourcc: fourcc::XRGB8888,
+                        modifier: modifier::LINEAR,
+                    },
+                    FormatModifierPair {
+                        fourcc: fourcc::ABGR8888,
+                        modifier: modifier::LINEAR,
+                    },
+                    FormatModifierPair {
+                        fourcc: fourcc::XBGR8888,
                         modifier: modifier::LINEAR,
                     },
                     FormatModifierPair {
@@ -2093,8 +2107,10 @@ impl HeadlessCompositor {
                         modifier: modifier::I915_Y_TILED,
                     },
                 ];
-                if matches!(buffer_format.fourcc, fourcc::ARGB8888 | fourcc::XRGB8888)
-                    && buffer_format.modifier != modifier::INVALID
+                if matches!(
+                    buffer_format.fourcc,
+                    fourcc::ARGB8888 | fourcc::XRGB8888 | fourcc::ABGR8888 | fourcc::XBGR8888
+                ) && buffer_format.modifier != modifier::INVALID
                 {
                     supported_pairs.push(FormatModifierPair {
                         fourcc: buffer_format.fourcc,
@@ -2765,6 +2781,7 @@ fn copy_argb_pixels_into(
     stride: u32,
     base_offset: usize,
     force_opaque: bool,
+    swap_rb: bool,
     damage: Option<Rect>,
     out: &mut Vec<u32>,
 ) -> Option<bool> {
@@ -2804,15 +2821,29 @@ fn copy_argb_pixels_into(
         let src_row = &src[row_byte_start..row_byte_end];
         let dst_row = &mut out[y * w + x0..y * w + x1];
         if force_opaque {
-            for (dst, ch) in dst_row.iter_mut().zip(src_row.chunks_exact(4)) {
-                *dst = u32::from_le_bytes([ch[0], ch[1], ch[2], 0xFF]);
+            if swap_rb {
+                for (dst, ch) in dst_row.iter_mut().zip(src_row.chunks_exact(4)) {
+                    *dst = u32::from_le_bytes([ch[2], ch[1], ch[0], 0xFF]);
+                }
+            } else {
+                for (dst, ch) in dst_row.iter_mut().zip(src_row.chunks_exact(4)) {
+                    *dst = u32::from_le_bytes([ch[0], ch[1], ch[2], 0xFF]);
+                }
             }
         } else {
             let mut row_and = 0xFF00_0000u32;
-            for (dst, ch) in dst_row.iter_mut().zip(src_row.chunks_exact(4)) {
-                let px = u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
-                row_and &= px;
-                *dst = px;
+            if swap_rb {
+                for (dst, ch) in dst_row.iter_mut().zip(src_row.chunks_exact(4)) {
+                    let px = u32::from_le_bytes([ch[2], ch[1], ch[0], ch[3]]);
+                    row_and &= px;
+                    *dst = px;
+                }
+            } else {
+                for (dst, ch) in dst_row.iter_mut().zip(src_row.chunks_exact(4)) {
+                    let px = u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
+                    row_and &= px;
+                    *dst = px;
+                }
             }
             if (row_and & 0xFF00_0000) != 0xFF00_0000 {
                 all_opaque = false;
@@ -2839,6 +2870,10 @@ fn decode_buffer_pixels(
     dmabuf_importer: &mut Option<VulkanDevice>,
     dmabuf_importer_probed: &mut bool,
 ) -> bool {
+    let swap_rb = matches!(
+        buffer_format.fourcc,
+        fourcc::ABGR8888 | fourcc::XBGR8888
+    );
     if buffer_format.modifier == modifier::LINEAR {
         if let Some(opaque) = copy_argb_pixels_into(
             shm,
@@ -2847,6 +2882,7 @@ fn decode_buffer_pixels(
             stride,
             buffer_format.offset as usize,
             force_opaque,
+            swap_rb,
             damage,
             out,
         ) {
@@ -2885,6 +2921,7 @@ fn decode_buffer_pixels(
         stride,
         buffer_format.offset as usize,
         force_opaque,
+        swap_rb,
         damage,
         out,
     )
@@ -2955,7 +2992,10 @@ fn latch_surface_pending(
                 }
                 None => (Vec::new(), false, false, false),
             };
-            let force_opaque = commit.buffer_format.fourcc == fourcc::XRGB8888;
+            let force_opaque = matches!(
+                commit.buffer_format.fourcc,
+                fourcc::XRGB8888 | fourcc::XBGR8888
+            );
             let skip_cpu = allow_direct_skip
                 && commit.buffer.is_some()
                 && (commit.buffer_format.modifier >> 56) != 0x03

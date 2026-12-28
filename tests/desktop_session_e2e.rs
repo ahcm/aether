@@ -19,10 +19,13 @@ use aether_kms::{fourcc, modifier};
 use aether_shell::{STATUS_BAR_ACCENT, STATUS_BAR_BG};
 use aether_wayland_bridge::{
     GLOBAL_WL_COMPOSITOR, GLOBAL_WL_DATA_DEVICE_MANAGER, GLOBAL_WL_OUTPUT, GLOBAL_WL_SEAT,
-    GLOBAL_WL_SHM, GLOBAL_WL_SUBCOMPOSITOR, GLOBAL_WP_VIEWPORTER, GLOBAL_XDG_WM_BASE,
-    GLOBAL_XWAYLAND_SHELL, GLOBAL_ZWP_LINUX_DMABUF, GLOBAL_ZXDG_DECORATION_MANAGER,
-    GLOBAL_ZXDG_OUTPUT_MANAGER, WL_DISPLAY_ID, WL_SHM_FORMAT_ARGB8888, WaylandBridgeServer,
-    ZXDG_DECORATION_MODE_SERVER_SIDE, wl_encode_msg, wl_put_i32, wl_put_str, wl_put_u32,
+    GLOBAL_WL_SHM, GLOBAL_WL_SUBCOMPOSITOR, GLOBAL_WP_CURSOR_SHAPE_MANAGER,
+    GLOBAL_WP_FRACTIONAL_SCALE_MANAGER, GLOBAL_WP_VIEWPORTER, GLOBAL_XDG_ACTIVATION,
+    GLOBAL_XDG_TOPLEVEL_ICON_MANAGER, GLOBAL_XDG_WM_BASE, GLOBAL_XWAYLAND_SHELL,
+    GLOBAL_ZWP_LINUX_DMABUF, GLOBAL_ZWP_PRIMARY_SELECTION_MANAGER, GLOBAL_ZXDG_DECORATION_MANAGER,
+    GLOBAL_ZXDG_OUTPUT_MANAGER, WL_DISPLAY_ID, WL_SERVER_ID_START, WL_SHM_FORMAT_ARGB8888,
+    WaylandBridgeServer, ZXDG_DECORATION_MODE_SERVER_SIDE, wl_encode_msg, wl_put_i32, wl_put_str,
+    wl_put_u32,
 };
 use aether_wire::{
     CapabilityScope, ColorMeta, ProtectionFlags, Rect, ShmMemfd, Stratum, SyncFence, Transform2D,
@@ -39,6 +42,8 @@ fn wait_for_socket(path: &Path, timeout: Duration) {
         );
         thread::sleep(Duration::from_millis(5));
     }
+    // Allow the daemon's listen() syscall to complete after bind() creates the socket inode.
+    thread::sleep(Duration::from_millis(10));
 }
 
 #[test]
@@ -536,8 +541,8 @@ fn extended_wayland_protocols_dmabuf_xkb_output_decoration_clipboard() {
         "missing zxdg_toplevel_decoration::configure(SERVER_SIDE)"
     );
 
-    // Verify wl_data_device(17)::selection(offer_id=0xFF00_0001) and receive clipboard via ShmMemfd/file!
-    let offer_id = 0xFF00_0001u32;
+    // Verify wl_data_device(17)::selection(offer_id=WL_SERVER_ID_START) and receive clipboard via ShmMemfd/file!
+    let offer_id = WL_SERVER_ID_START;
     let mut sel_args = Vec::new();
     wl_put_u32(&mut sel_args, offer_id);
     let expected_sel = wl_encode_msg(17, 5, &sel_args);
@@ -2399,6 +2404,435 @@ fn rootless_xwayland_shell_pairs_managed_and_override_redirect_windows_with_xwm(
     );
 
     drop(wl);
+    drop(bridge);
+    drop(cc);
+    drop(bc);
+    for child in [&broker, &comp] {
+        send_sigterm(child.id()).unwrap();
+    }
+    assert!(broker.wait().unwrap().success());
+    assert!(comp.wait().unwrap().success());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wayland_server_id_dmabuf_create_and_terminal_protocols() {
+    use std::io::Write;
+
+    let pid = std::process::id();
+    let dir = std::env::temp_dir().join(format!("aether-wl-term-e2e-{pid}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let comp_sock = dir.join("compositor.sock");
+    let ctrl_sock = dir.join("control.sock");
+    let broker_sock = dir.join("broker.sock");
+    let trusted_sock = dir.join("trusted.sock");
+    let wl_sock = dir.join("wayland-0");
+
+    let mut comp = Command::new(env!("CARGO_BIN_EXE_aether-compositord"))
+        .args([
+            "--compositor-socket",
+            comp_sock.to_str().unwrap(),
+            "--control-socket",
+            ctrl_sock.to_str().unwrap(),
+            "--width",
+            "320",
+            "--height",
+            "240",
+            "--tick-ms",
+            "5",
+        ])
+        .spawn()
+        .expect("spawn compositord");
+    wait_for_socket(&ctrl_sock, Duration::from_secs(2));
+    wait_for_socket(&comp_sock, Duration::from_secs(2));
+
+    let mut broker = Command::new(env!("CARGO_BIN_EXE_aether-brokerd"))
+        .args([
+            "--broker-socket",
+            broker_sock.to_str().unwrap(),
+            "--control-socket",
+            ctrl_sock.to_str().unwrap(),
+            "--trusted-socket",
+            trusted_sock.to_str().unwrap(),
+        ])
+        .spawn()
+        .expect("spawn brokerd");
+    wait_for_socket(&broker_sock, Duration::from_secs(2));
+    wait_for_socket(&trusted_sock, Duration::from_secs(2));
+
+    let mut bc = BrokerClient::connect(&trusted_sock).unwrap();
+    let (_, tok) = bc.authenticate().unwrap();
+    let (_, _, cap_tok) = bc
+        .request_capability(CapabilityScope::CaptureOutput, 300)
+        .unwrap();
+    let mut cc = CompositorClient::connect(&comp_sock).unwrap();
+    cc.hello(tok).unwrap();
+    let cap_h = cc.activate_capability(cap_tok).unwrap();
+
+    let mut bridge = WaylandBridgeServer::bind(&wl_sock, &broker_sock, &comp_sock).unwrap();
+
+    let wl1 = UnixStreamFd::connect(&wl_sock).unwrap();
+    wl1.set_nonblocking(true).unwrap();
+
+    // Client A binds registry and terminal globals.
+    let mut a = Vec::new();
+    wl_put_u32(&mut a, 2);
+    wl1.send_bytes(&wl_encode_msg(WL_DISPLAY_ID, 1, &a), &[])
+        .unwrap();
+    for (global, iface, ver, new_id) in [
+        (GLOBAL_WL_COMPOSITOR, "wl_compositor", 4u32, 3u32),
+        (GLOBAL_WL_SEAT, "wl_seat", 5, 4),
+        (GLOBAL_ZWP_LINUX_DMABUF, "zwp_linux_dmabuf_v1", 4, 5),
+        (
+            GLOBAL_WP_FRACTIONAL_SCALE_MANAGER,
+            "wp_fractional_scale_manager_v1",
+            1,
+            6,
+        ),
+        (
+            GLOBAL_WP_CURSOR_SHAPE_MANAGER,
+            "wp_cursor_shape_manager_v1",
+            1,
+            7,
+        ),
+        (GLOBAL_XDG_ACTIVATION, "xdg_activation_v1", 1, 8),
+        (
+            GLOBAL_ZWP_PRIMARY_SELECTION_MANAGER,
+            "zwp_primary_selection_device_manager_v1",
+            1,
+            9,
+        ),
+        (
+            GLOBAL_XDG_TOPLEVEL_ICON_MANAGER,
+            "xdg_toplevel_icon_manager_v1",
+            1,
+            10,
+        ),
+        (GLOBAL_XDG_WM_BASE, "xdg_wm_base", 2, 11),
+    ] {
+        let mut b = Vec::new();
+        wl_put_u32(&mut b, global);
+        wl_put_str(&mut b, iface);
+        wl_put_u32(&mut b, ver);
+        wl_put_u32(&mut b, new_id);
+        wl1.send_bytes(&wl_encode_msg(2, 0, &b), &[]).unwrap();
+    }
+
+    // 1. Failed zwp_linux_buffer_params_v1::create(params=20, 0x0) must emit failed() and NOT consume WL_SERVER_ID_START.
+    let mut a = Vec::new();
+    wl_put_u32(&mut a, 20);
+    wl1.send_bytes(&wl_encode_msg(5, 1, &a), &[]).unwrap();
+    let mut a = Vec::new();
+    wl_put_i32(&mut a, 0);
+    wl_put_i32(&mut a, 0);
+    wl_put_u32(&mut a, fourcc::ARGB8888);
+    wl_put_u32(&mut a, 0);
+    wl1.send_bytes(&wl_encode_msg(20, 2, &a), &[]).unwrap();
+
+    // 2. Valid zwp_linux_buffer_params_v1::create(params=21) with ABGR8888 (R=0x11, G=0x22, B=0x33, A=0xFF) -> ARGB8888 0xFF11_2233!
+    let abgr_shm = ShmMemfd::create(64 * 64 * 4).unwrap();
+    {
+        let mut map = abgr_shm.map_mut().unwrap();
+        for px in map.as_mut_slice().chunks_exact_mut(4) {
+            px.copy_from_slice(&[0x11, 0x22, 0x33, 0xFF]); // ABGR8888 little-endian: R, G, B, A
+        }
+    }
+    let mut a = Vec::new();
+    wl_put_u32(&mut a, 21);
+    wl1.send_bytes(&wl_encode_msg(5, 1, &a), &[]).unwrap();
+    let mut a = Vec::new();
+    wl_put_u32(&mut a, 0); // plane_idx
+    wl_put_u32(&mut a, 0); // offset
+    wl_put_u32(&mut a, 64 * 4); // stride
+    wl_put_u32(&mut a, 0); // mod_hi (LINEAR)
+    wl_put_u32(&mut a, 0); // mod_lo
+    wl1.send_bytes(&wl_encode_msg(21, 1, &a), &[abgr_shm.as_fd()])
+        .unwrap();
+    let mut a = Vec::new();
+    wl_put_i32(&mut a, 64);
+    wl_put_i32(&mut a, 64);
+    wl_put_u32(&mut a, fourcc::ABGR8888);
+    wl_put_u32(&mut a, 0);
+    wl1.send_bytes(&wl_encode_msg(21, 2, &a), &[]).unwrap();
+
+    // Create surface(30), xdg_surface(31), xdg_toplevel(32), attach WL_SERVER_ID_START, commit.
+    let mut a = Vec::new();
+    wl_put_u32(&mut a, 30);
+    wl1.send_bytes(&wl_encode_msg(3, 0, &a), &[]).unwrap();
+    let mut a = Vec::new();
+    wl_put_u32(&mut a, 31);
+    wl_put_u32(&mut a, 30);
+    wl1.send_bytes(&wl_encode_msg(11, 2, &a), &[]).unwrap();
+    let mut a = Vec::new();
+    wl_put_u32(&mut a, 32);
+    wl1.send_bytes(&wl_encode_msg(31, 1, &a), &[]).unwrap();
+    let mut a = Vec::new();
+    wl_put_u32(&mut a, WL_SERVER_ID_START);
+    wl_put_i32(&mut a, 0);
+    wl_put_i32(&mut a, 0);
+    wl1.send_bytes(&wl_encode_msg(30, 1, &a), &[]).unwrap();
+    wl1.send_bytes(&wl_encode_msg(30, 6, &[]), &[]).unwrap();
+
+    // 3. Exercise fractional_scale(50), cursor_shape(51,52), xdg_activation(53), toplevel_icon(54).
+    let mut a = Vec::new();
+    wl_put_u32(&mut a, 50);
+    wl_put_u32(&mut a, 30);
+    wl1.send_bytes(&wl_encode_msg(6, 1, &a), &[]).unwrap();
+
+    let mut a = Vec::new();
+    wl_put_u32(&mut a, 51);
+    wl1.send_bytes(&wl_encode_msg(4, 0, &a), &[]).unwrap(); // wl_seat::get_pointer(51)
+    let mut a = Vec::new();
+    wl_put_u32(&mut a, 52);
+    wl_put_u32(&mut a, 51);
+    wl1.send_bytes(&wl_encode_msg(7, 1, &a), &[]).unwrap(); // get_pointer(52, 51)
+    let mut a = Vec::new();
+    wl_put_u32(&mut a, 1);
+    wl_put_u32(&mut a, 9); // text shape
+    wl1.send_bytes(&wl_encode_msg(52, 1, &a), &[]).unwrap(); // set_shape
+    wl1.send_bytes(&wl_encode_msg(52, 0, &[]), &[]).unwrap(); // destroy
+
+    let mut a = Vec::new();
+    wl_put_u32(&mut a, 53);
+    wl1.send_bytes(&wl_encode_msg(8, 1, &a), &[]).unwrap(); // get_activation_token(53)
+    wl1.send_bytes(&wl_encode_msg(53, 3, &[]), &[]).unwrap(); // commit -> done(token)
+
+    let mut a = Vec::new();
+    wl_put_u32(&mut a, 54);
+    wl1.send_bytes(&wl_encode_msg(10, 1, &a), &[]).unwrap(); // create_icon(54)
+    wl1.send_bytes(&wl_encode_msg(54, 0, &[]), &[]).unwrap(); // destroy
+
+    // Destroy server-allocated wl_buffer(WL_SERVER_ID_START), then create another buffer(params=22) -> must reuse WL_SERVER_ID_START without delete_id!
+    wl1.send_bytes(&wl_encode_msg(WL_SERVER_ID_START, 0, &[]), &[])
+        .unwrap();
+    let abgr_shm2 = ShmMemfd::create(64 * 64 * 4).unwrap();
+    let mut a = Vec::new();
+    wl_put_u32(&mut a, 22);
+    wl1.send_bytes(&wl_encode_msg(5, 1, &a), &[]).unwrap();
+    let mut a = Vec::new();
+    wl_put_u32(&mut a, 0);
+    wl_put_u32(&mut a, 0);
+    wl_put_u32(&mut a, 64 * 4);
+    wl_put_u32(&mut a, 0);
+    wl_put_u32(&mut a, 0);
+    wl1.send_bytes(&wl_encode_msg(22, 1, &a), &[abgr_shm2.as_fd()])
+        .unwrap();
+    let mut a = Vec::new();
+    wl_put_i32(&mut a, 64);
+    wl_put_i32(&mut a, 64);
+    wl_put_u32(&mut a, fourcc::XBGR8888);
+    wl_put_u32(&mut a, 0);
+    wl1.send_bytes(&wl_encode_msg(22, 2, &a), &[]).unwrap();
+
+    // Sync barrier(40)
+    let mut a = Vec::new();
+    wl_put_u32(&mut a, 40);
+    wl1.send_bytes(&wl_encode_msg(WL_DISPLAY_ID, 0, &a), &[])
+        .unwrap();
+
+    let mut sync_del_args = Vec::new();
+    wl_put_u32(&mut sync_del_args, 40);
+    let sync40_marker = wl_encode_msg(WL_DISPLAY_ID, 1, &sync_del_args);
+
+    let mut rx1 = Vec::new();
+    let mut fds1 = Vec::new();
+    let mut tmp = [0u8; 4096];
+    let mut fds_chunk = Vec::new();
+    let mut abgr_pixel_ok = false;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        bridge.poll_once().unwrap();
+        if let Ok(n) = wl1.recv_bytes(&mut tmp, &mut fds_chunk) {
+            if n > 0 {
+                rx1.extend_from_slice(&tmp[..n]);
+                fds1.extend(fds_chunk.drain(..));
+            }
+        }
+        if let Ok(Some(frame)) = cc.poll_capture(cap_h) {
+            if frame.pixel(10, 10).unwrap() == 0xFF11_2233 {
+                abgr_pixel_ok = true;
+            }
+        }
+        if abgr_pixel_ok && rx1.windows(sync40_marker.len()).any(|w| w == sync40_marker.as_slice()) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    assert!(abgr_pixel_ok, "ABGR8888 DMA-BUF must swap R/B to canonical ARGB8888 0xFF112233");
+
+    // Verify params(20)::failed()
+    let expected_failed = wl_encode_msg(20, 1, &[]);
+    assert!(
+        rx1.windows(expected_failed.len())
+            .any(|w| w == expected_failed.as_slice()),
+        "invalid dmabuf params must emit failed()"
+    );
+    // Verify params(21)::created(WL_SERVER_ID_START)
+    let mut created_args = Vec::new();
+    wl_put_u32(&mut created_args, WL_SERVER_ID_START);
+    let expected_created1 = wl_encode_msg(21, 0, &created_args);
+    assert!(
+        rx1.windows(expected_created1.len())
+            .any(|w| w == expected_created1.as_slice()),
+        "first valid dmabuf create must allocate WL_SERVER_ID_START (0xFF000000)"
+    );
+    // Verify wl_display::delete_id(WL_SERVER_ID_START) was NEVER emitted.
+    let mut bad_del_args = Vec::new();
+    wl_put_u32(&mut bad_del_args, WL_SERVER_ID_START);
+    let forbidden_del = wl_encode_msg(WL_DISPLAY_ID, 1, &bad_del_args);
+    assert!(
+        !rx1.windows(forbidden_del.len())
+            .any(|w| w == forbidden_del.as_slice()),
+        "server-allocated IDs must never receive wl_display::delete_id"
+    );
+    // Verify params(22)::created(WL_SERVER_ID_START) recycled destroyed server ID.
+    let expected_created2 = wl_encode_msg(22, 0, &created_args);
+    assert!(
+        rx1.windows(expected_created2.len())
+            .any(|w| w == expected_created2.as_slice()),
+        "destroyed server-allocated wl_buffer ID must be recycled"
+    );
+    // Verify wp_fractional_scale_v1(50)::preferred_scale(120)
+    let mut fs_args = Vec::new();
+    wl_put_u32(&mut fs_args, 120);
+    let expected_fs = wl_encode_msg(50, 0, &fs_args);
+    assert!(
+        rx1.windows(expected_fs.len())
+            .any(|w| w == expected_fs.as_slice()),
+        "wp_fractional_scale_v1 must emit preferred_scale(120)"
+    );
+    // Verify xdg_toplevel_icon_manager_v1(10)::done()
+    let expected_icon_done = wl_encode_msg(10, 1, &[]);
+    assert!(
+        rx1.windows(expected_icon_done.len())
+            .any(|w| w == expected_icon_done.as_slice()),
+        "xdg_toplevel_icon_manager_v1 must emit done() on bind"
+    );
+    // Verify xdg_activation_token_v1(53)::done("aether-act-...")
+    assert!(
+        rx1.windows(b"aether-act-".len()).any(|w| w == b"aether-act-"),
+        "xdg_activation_token_v1::commit must emit done(token)"
+    );
+
+    // 4. Cross-client zwp_primary_selection_device_manager_v1 pipe transfer (Client A -> Client B).
+    let mut a = Vec::new();
+    wl_put_u32(&mut a, 60);
+    wl1.send_bytes(&wl_encode_msg(9, 0, &a), &[]).unwrap(); // create_source(60)
+    let mut a = Vec::new();
+    wl_put_str(&mut a, "text/plain;charset=utf-8");
+    wl1.send_bytes(&wl_encode_msg(60, 0, &a), &[]).unwrap(); // offer(mime)
+    let mut a = Vec::new();
+    wl_put_u32(&mut a, 61);
+    wl_put_u32(&mut a, 4);
+    wl1.send_bytes(&wl_encode_msg(9, 1, &a), &[]).unwrap(); // get_device(61, seat=4)
+    let mut a = Vec::new();
+    wl_put_u32(&mut a, 60);
+    wl_put_u32(&mut a, 1);
+    wl1.send_bytes(&wl_encode_msg(61, 0, &a), &[]).unwrap(); // set_selection(60, 1)
+
+    for _ in 0..10 {
+        bridge.poll_once().unwrap();
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    let wl2 = UnixStreamFd::connect(&wl_sock).unwrap();
+    wl2.set_nonblocking(true).unwrap();
+    let mut a = Vec::new();
+    wl_put_u32(&mut a, 2);
+    wl2.send_bytes(&wl_encode_msg(WL_DISPLAY_ID, 1, &a), &[])
+        .unwrap();
+    for (global, iface, ver, new_id) in [
+        (GLOBAL_WL_SEAT, "wl_seat", 5u32, 4u32),
+        (
+            GLOBAL_ZWP_PRIMARY_SELECTION_MANAGER,
+            "zwp_primary_selection_device_manager_v1",
+            1,
+            5,
+        ),
+    ] {
+        let mut b = Vec::new();
+        wl_put_u32(&mut b, global);
+        wl_put_str(&mut b, iface);
+        wl_put_u32(&mut b, ver);
+        wl_put_u32(&mut b, new_id);
+        wl2.send_bytes(&wl_encode_msg(2, 0, &b), &[]).unwrap();
+    }
+    let mut a = Vec::new();
+    wl_put_u32(&mut a, 6);
+    wl_put_u32(&mut a, 4);
+    wl2.send_bytes(&wl_encode_msg(5, 1, &a), &[]).unwrap(); // get_device(6, seat=4) -> emits data_offer(WL_SERVER_ID_START) + selection
+
+    let mut sel_args = Vec::new();
+    wl_put_u32(&mut sel_args, WL_SERVER_ID_START);
+    let expected_prim_sel = wl_encode_msg(6, 1, &sel_args);
+
+    let mut rx2 = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        bridge.poll_once().unwrap();
+        if let Ok(n) = wl2.recv_bytes(&mut tmp, &mut fds_chunk) {
+            if n > 0 {
+                rx2.extend_from_slice(&tmp[..n]);
+                fds_chunk.clear();
+            }
+        }
+        if rx2
+            .windows(expected_prim_sel.len())
+            .any(|w| w == expected_prim_sel.as_slice())
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        rx2.windows(expected_prim_sel.len())
+            .any(|w| w == expected_prim_sel.as_slice()),
+        "Client B must receive zwp_primary_selection_device_v1::selection(WL_SERVER_ID_START)"
+    );
+
+    // Client B requests primary selection transfer over a socket pair; Client A receives the fd and writes text.
+    let (pipe_r, pipe_w) = UnixStreamFd::pair().unwrap();
+    let mut rargs = Vec::new();
+    wl_put_str(&mut rargs, "text/plain;charset=utf-8");
+    wl2.send_bytes(
+        &wl_encode_msg(WL_SERVER_ID_START, 0, &rargs),
+        &[pipe_w.as_fd()],
+    )
+    .unwrap();
+    drop(pipe_w);
+
+    fds1.clear();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline && fds1.is_empty() {
+        bridge.poll_once().unwrap();
+        if let Ok(n) = wl1.recv_bytes(&mut tmp, &mut fds_chunk) {
+            if n > 0 {
+                fds1.extend(fds_chunk.drain(..));
+            }
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!fds1.is_empty(), "Client A must receive primary selection send fd");
+    {
+        let mut f = std::fs::File::from(fds1.remove(0));
+        f.write_all(b"hello-primary-paste").unwrap();
+    }
+    let mut got = Vec::new();
+    let mut rbuf = [0u8; 64];
+    let mut rfds = Vec::new();
+    while let Ok(n) = pipe_r.recv_bytes(&mut rbuf, &mut rfds) {
+        if n == 0 {
+            break;
+        }
+        got.extend_from_slice(&rbuf[..n]);
+    }
+    assert_eq!(got, b"hello-primary-paste");
+
+    drop(wl2);
+    drop(wl1);
     drop(bridge);
     drop(cc);
     drop(bc);
