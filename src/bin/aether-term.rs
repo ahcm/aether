@@ -23,8 +23,8 @@ use aether_input::{MOD_CTRL, MOD_SHIFT};
 use aether_term::font::{GLYPH_H, GLYPH_W};
 use aether_term::{KeyboardLayout, PtyShell, TerminalGrid, evdev_key_to_ansi_layout};
 use aether_wire::{
-    CapabilityScope, ColorMeta, Epoll, ErrorCode, InputEvent, ProtectionFlags, Rect, ShmMemfd,
-    Stratum, Transform2D, install_termination_handler,
+    BufferFormatMeta, CapabilityScope, ColorMeta, Epoll, ErrorCode, InputEvent, ProtectionFlags,
+    Rect, ShmMemfd, Stratum, Transform2D, install_termination_handler,
 };
 
 const KEY_0: u32 = 11;
@@ -518,41 +518,53 @@ fn main() -> std::io::Result<()> {
             }
         }
 
-        // 4. Render & commit when dirty.
+        // 4. Render & commit incrementally when dirty (opaque XRGB8888 + exact cell damage rect).
         if dirty {
-            {
+            let dmg_opt = {
                 let mut map = shm.map_mut()?;
-                grid.render_argb8888(
+                grid.render_argb8888_incremental(
                     map.as_mut_slice(),
                     surf_w,
                     surf_h_px,
                     font_scale,
                     pad,
                     focused,
-                );
-            }
-            match cc.commit_surface(CommitParams {
-                surface_handle: surf_h,
-                width: surf_w,
-                height: surf_h_px,
-                stride: surf_w * 4,
-                pos_x: 0,
-                pos_y: 0,
-                damage: Rect {
-                    x: 0,
-                    y: 0,
+                )
+            };
+            let Some((dx, dy, dw, dh)) = dmg_opt else {
+                dirty = false;
+                continue;
+            };
+            match cc.commit_surface_with_format(
+                CommitParams {
+                    surface_handle: surf_h,
                     width: surf_w,
                     height: surf_h_px,
+                    stride: surf_w * 4,
+                    pos_x: 0,
+                    pos_y: 0,
+                    damage: Rect {
+                        x: dx,
+                        y: dy,
+                        width: dw,
+                        height: dh,
+                    },
+                    clip: None,
+                    transform: Transform2D::default(),
+                    color: ColorMeta::default(),
+                    protection: ProtectionFlags::default(),
+                    semantics: Vec::new(),
+                    buffer: Some(&shm),
+                    acquire_fence: None,
+                    release_fence: None,
                 },
-                clip: None,
-                transform: Transform2D::default(),
-                color: ColorMeta::default(),
-                protection: ProtectionFlags::default(),
-                semantics: Vec::new(),
-                buffer: Some(&shm),
-                acquire_fence: None,
-                release_fence: None,
-            }) {
+                BufferFormatMeta {
+                    // DRM_FORMAT_XRGB8888 ('X','R','2','4'), LINEAR
+                    fourcc: 0x3432_5258,
+                    modifier: 0,
+                    offset: 0,
+                },
+            ) {
                 Ok(_) => dirty = false,
                 Err(ClientError::Denied {
                     code: ErrorCode::NotFound,

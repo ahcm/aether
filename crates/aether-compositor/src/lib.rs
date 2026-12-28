@@ -15,7 +15,7 @@ use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::Path;
 
-use aether_gpu::{CompositeLayer, FrameRenderer, HybridRenderer, VulkanDevice};
+use aether_gpu::{CompositeLayer, FrameRenderer, HybridRenderer, VulkanDevice, dmabuf_is_ready};
 use aether_kms::{
     DisplayColorCaps, DmaBufDesc, DmaBufHeap, DmaBufPlane, FormatCaps, FormatModifierPair, fourcc,
     modifier, validate_dmabuf_import,
@@ -158,8 +158,10 @@ struct LatchedSurface {
     opaque: bool,
     /// ARGB8888 pixels copied from client ShmMemfd or Vulkan DMA-BUF readback.
     pixels: Vec<u32>,
-    /// False when CPU pixel readback was skipped for zero-copy KMS direct scanout.
+    /// False when CPU pixel readback was skipped for direct KMS scanout or off-screen parking.
     pixels_valid: bool,
+    /// Local surface damage rectangle when updated via linear partial copy, or `None` for full surface.
+    last_damage: Option<Rect>,
     /// Retained buffer fd for zero-copy KMS direct scanout or deferred fallback readback.
     scanout_buffer: Option<ShmMemfd>,
     /// Deferred release fence held until KMS finishes scanning out this DMA-BUF.
@@ -518,6 +520,10 @@ impl HeadlessCompositor {
             width: 9 * ui_scale + 4,
             height: 12 * ui_scale + 4,
         }
+    }
+
+    pub fn framebuffer_was_composited(&self) -> bool {
+        self.framebuffer_composited
     }
 
     /// Returns the damage rectangle composited in the last `step_frame()`, or `None` when the
@@ -1242,6 +1248,12 @@ impl HeadlessCompositor {
         let out_h = self.config.height;
 
         let mut newly_mapped_normal: Option<u64> = None;
+        let out_rect = Rect {
+            x: 0,
+            y: 0,
+            width: out_w,
+            height: out_h,
+        };
         let indep_ids: Vec<u64> = self
             .surfaces
             .values()
@@ -1249,13 +1261,23 @@ impl HeadlessCompositor {
             .map(|s| s.id)
             .collect();
         for sid in indep_ids {
-            let allow_direct_skip = self.config.kms_direct_scanout && !capture_active && {
+            let (allow_direct_skip, is_offscreen) = {
                 let s = &self.surfaces[&sid];
-                s.parent.is_none()
+                let direct = self.config.kms_direct_scanout
+                    && !capture_active
+                    && s.parent.is_none()
                     && s.stratum == Stratum::Normal
                     && !s.direct_scanout_rejected
-                    && s.layout_override
-                        .is_some_and(|r| r.x == 0 && r.y == 0 && r.width == out_w && r.height == out_h)
+                    && s.layout_override.is_some_and(|r| {
+                        r.x == 0 && r.y == 0 && r.width == out_w && r.height == out_h
+                    });
+                let offscreen = !capture_active
+                    && s.parent.is_none()
+                    && s.layout_override.is_some_and(|r| {
+                        let inter = intersect_rects(r, out_rect);
+                        inter.width == 0 || inter.height == 0
+                    });
+                (direct, offscreen)
             };
             let surf = self.surfaces.get_mut(&sid).unwrap();
             let was_unmapped = surf.committed.is_none();
@@ -1268,6 +1290,7 @@ impl HeadlessCompositor {
                 out_w,
                 out_h,
                 allow_direct_skip,
+                is_offscreen,
                 &mut self.dmabuf_importer,
                 &mut self.dmabuf_importer_probed,
             );
@@ -1325,6 +1348,7 @@ impl HeadlessCompositor {
                     out_w,
                     out_h,
                     false,
+                    false,
                     &mut self.dmabuf_importer,
                     &mut self.dmabuf_importer_probed,
                 );
@@ -1344,6 +1368,23 @@ impl HeadlessCompositor {
                 if let Some(s) = self.surfaces.get(&sid) {
                     if let Some(ref l) = s.committed {
                         let (ox, oy) = self.effective_origin(sid);
+                        let identity_xform = l.transform.rotation_deg == 0
+                            && l.transform.scale_x_fp16 == 65_536
+                            && l.transform.scale_y_fp16 == 65_536;
+                        if let (true, Some(local_dmg)) = (identity_xform, l.last_damage) {
+                            let clip = self.effective_clip(sid);
+                            let screen_dmg = intersect_rects(
+                                Rect {
+                                    x: ox.saturating_add(local_dmg.x),
+                                    y: oy.saturating_add(local_dmg.y),
+                                    width: local_dmg.width,
+                                    height: local_dmg.height,
+                                },
+                                clip,
+                            );
+                            self.damage_area(screen_dmg);
+                            continue;
+                        }
                         let (dw, dh) = transformed_dims(l.width, l.height, l.transform);
                         let mut rect = Rect {
                             x: ox.saturating_sub(margin),
@@ -1391,16 +1432,37 @@ impl HeadlessCompositor {
 
         if let Some(sid) = direct_candidate_sid {
             self.direct_scanout_sid = Some(sid);
-        } else {
-            // Materialize pixels for any surface whose readback was optimistically skipped.
+        } else if self.full_damage
+            || self.damage_rect.is_some()
+            || self.last_composited_damage.is_none()
+            || capture_active
+        {
+            // Materialize pixels only for visible surfaces whose readback was skipped (direct scanout
+            // or previously parked off-screen). Off-screen surfaces remain lazily undecoded.
             let need_decode: Vec<u64> = self
                 .surfaces
                 .iter()
                 .filter_map(|(&sid, s)| {
-                    s.committed
-                        .as_ref()
-                        .filter(|l| !l.pixels_valid && l.scanout_buffer.is_some())
-                        .map(|_| sid)
+                    let l = s.committed.as_ref()?;
+                    if l.pixels_valid || l.scanout_buffer.is_none() {
+                        return None;
+                    }
+                    let (ox, oy) = self.effective_origin(sid);
+                    let (dw, dh) = transformed_dims(l.width, l.height, l.transform);
+                    let inter = intersect_rects(
+                        Rect {
+                            x: ox,
+                            y: oy,
+                            width: dw,
+                            height: dh,
+                        },
+                        out_rect,
+                    );
+                    if inter.width > 0 && inter.height > 0 {
+                        Some(sid)
+                    } else {
+                        None
+                    }
                 })
                 .collect();
             for sid in need_decode {
@@ -3191,123 +3253,79 @@ fn latch_surface_pending(
     out_w: u32,
     out_h: u32,
     allow_direct_skip: bool,
+    is_offscreen: bool,
     dmabuf_importer: &mut Option<VulkanDevice>,
     dmabuf_importer_probed: &mut bool,
 ) -> (usize, usize) {
     let mut latched = 0usize;
     let mut dropped = 0usize;
+    let mut latest_ready: Option<PendingCommit> = None;
+    let mut coalesced_damage: Option<Rect> = None;
+    let mut coalesced_same_dims = true;
     while let Some(front) = surface.pending.front() {
-        let ready = match &front.acquire_fence {
+        let fence_ready = match &front.acquire_fence {
             None => true,
             Some(f) => f.is_signaled().unwrap_or(false),
         };
-        if ready {
+        // Non-blocking kernel dma_resv readiness check for GPU DMA-BUFs: defer up to 1 frame
+        // when the client GPU draw is still in flight so we never stall the compositor event loop.
+        let gpu_ready = if !fence_ready {
+            false
+        } else if !is_offscreen
+            && front.buffer_format.modifier != modifier::LINEAR
+            && frame_seq.saturating_sub(front.submitted_at_frame) < 2
+        {
+            front
+                .buffer
+                .as_ref()
+                .is_none_or(|shm| dmabuf_is_ready(shm.as_fd()))
+        } else {
+            true
+        };
+        if fence_ready && gpu_ready {
             let commit = surface.pending.pop_front().unwrap();
-            if surface.direct_scanout_rejected
-                && commit.buffer_format.modifier != surface.last_rejected_modifier
-            {
-                surface.direct_scanout_rejected = false;
-            }
-            let prev = surface.committed.take();
-            let (mut pixels, prev_same_dims, prev_opaque, prev_valid) = match prev {
-                Some(p) => {
-                    if let Some(rel) = p.pending_release_fence {
-                        let _ = rel.signal();
-                    }
-                    let same = p.width == commit.width && p.height == commit.height;
-                    (p.pixels, same, p.opaque, p.pixels_valid)
-                }
-                None => (Vec::new(), false, false, false),
-            };
-            let force_opaque = matches!(
-                commit.buffer_format.fourcc,
-                fourcc::XRGB8888 | fourcc::XBGR8888
-            );
-            let skip_cpu = allow_direct_skip
-                && commit.buffer.is_some()
-                && (commit.buffer_format.modifier >> 56) != 0x03
-                && commit.width == out_w
-                && commit.height == out_h
-                && commit.transform.scale_x_fp16 == 65_536
-                && commit.transform.scale_y_fp16 == 65_536
-                && commit.transform.rotation_deg == 0
-                && commit.clip.is_none();
-
-            let (opaque, pixels_valid) = if skip_cpu {
-                (force_opaque, false)
-            } else if let Some(ref shm) = commit.buffer {
-                let damage_opt = if prev_same_dims
-                    && prev_valid
-                    && commit.buffer_format.modifier == modifier::LINEAR
-                    && commit.damage.width > 0
-                    && commit.damage.height > 0
-                {
-                    Some(commit.damage)
-                } else {
-                    None
-                };
-                let region_opaque = decode_buffer_pixels(
-                    shm,
-                    commit.width,
-                    commit.height,
-                    commit.stride,
-                    commit.buffer_format,
-                    force_opaque,
-                    damage_opt,
-                    &mut pixels,
-                    dmabuf_importer,
-                    dmabuf_importer_probed,
-                );
-                let opq = if damage_opt.is_some() {
-                    prev_opaque && region_opaque
-                } else {
-                    region_opaque
-                };
-                (opq, true)
-            } else if prev_same_dims && prev_valid {
-                (prev_opaque, true)
-            } else {
-                pixels.clear();
-                pixels.resize((commit.width as usize) * (commit.height as usize), 0);
-                (false, true)
-            };
-
-            let pending_release_fence = if skip_cpu {
-                commit.release_fence
-            } else {
-                if let Some(ref rel) = commit.release_fence {
+            if let Some(prev_ready) = latest_ready.replace(commit) {
+                if let Some(ref rel) = prev_ready.release_fence {
                     let _ = rel.signal();
                 }
-                None
-            };
-
-            surface.committed = Some(LatchedSurface {
-                commit_seq: commit.commit_seq,
-                width: commit.width,
-                height: commit.height,
-                stride: commit.stride,
-                pos_x: commit.pos_x,
-                pos_y: commit.pos_y,
-                clip: commit.clip,
-                transform: commit.transform,
-                buffer_format: commit.buffer_format,
-                color: commit.color,
-                protection: commit.protection,
-                semantics: commit.semantics,
-                opaque,
-                pixels,
-                pixels_valid,
-                scanout_buffer: commit.buffer,
-                pending_release_fence,
-            });
-            surface.feedback.push_back(FeedbackEntry {
-                frame_seq,
-                timestamp_ns,
-                commit_seq: commit.commit_seq,
-                dropped: false,
-            });
-            latched += 1;
-        } else if frame_seq.saturating_sub(front.submitted_at_frame) >= max_wait {
+                surface.feedback.push_back(FeedbackEntry {
+                    frame_seq,
+                    timestamp_ns,
+                    commit_seq: prev_ready.commit_seq,
+                    dropped: false,
+                });
+                let cur = latest_ready.as_ref().unwrap();
+                if prev_ready.width != cur.width || prev_ready.height != cur.height {
+                    coalesced_same_dims = false;
+                }
+                if prev_ready.damage.width > 0 && prev_ready.damage.height > 0 {
+                    coalesced_damage = Some(match coalesced_damage {
+                        None => prev_ready.damage,
+                        Some(p) => {
+                            let x0 = p.x.min(prev_ready.damage.x);
+                            let y0 = p.y.min(prev_ready.damage.y);
+                            let x1 = p
+                                .x
+                                .saturating_add(p.width as i32)
+                                .max(prev_ready.damage.x.saturating_add(prev_ready.damage.width as i32));
+                            let y1 = p
+                                .y
+                                .saturating_add(p.height as i32)
+                                .max(prev_ready.damage.y.saturating_add(prev_ready.damage.height as i32));
+                            Rect {
+                                x: x0,
+                                y: y0,
+                                width: (x1 - x0).max(0) as u32,
+                                height: (y1 - y0).max(0) as u32,
+                            }
+                        }
+                    });
+                } else {
+                    coalesced_same_dims = false;
+                }
+                latched += 1;
+            }
+        } else if !fence_ready && frame_seq.saturating_sub(front.submitted_at_frame) >= max_wait {
             let hung = surface.pending.pop_front().unwrap();
             if let Some(ref rel) = hung.release_fence {
                 let _ = rel.signal();
@@ -3322,6 +3340,139 @@ fn latch_surface_pending(
         } else {
             break;
         }
+    }
+
+    if let Some(commit) = latest_ready {
+        if surface.direct_scanout_rejected
+            && commit.buffer_format.modifier != surface.last_rejected_modifier
+        {
+            surface.direct_scanout_rejected = false;
+        }
+        let prev = surface.committed.take();
+        let (mut pixels, prev_same_dims, prev_opaque, prev_valid) = match prev {
+            Some(p) => {
+                if let Some(rel) = p.pending_release_fence {
+                    let _ = rel.signal();
+                }
+                let same = p.width == commit.width && p.height == commit.height;
+                (p.pixels, same, p.opaque, p.pixels_valid)
+            }
+            None => (Vec::new(), false, false, false),
+        };
+        let force_opaque = matches!(
+            commit.buffer_format.fourcc,
+            fourcc::XRGB8888 | fourcc::XBGR8888
+        );
+        let skip_direct = allow_direct_skip
+            && commit.buffer.is_some()
+            && (commit.buffer_format.modifier >> 56) != 0x03
+            && commit.width == out_w
+            && commit.height == out_h
+            && commit.transform.scale_x_fp16 == 65_536
+            && commit.transform.scale_y_fp16 == 65_536
+            && commit.transform.rotation_deg == 0
+            && commit.clip.is_none();
+        let skip_cpu = skip_direct || (is_offscreen && commit.buffer.is_some());
+
+        let mut applied_damage = None;
+        let (opaque, pixels_valid) = if skip_cpu {
+            (force_opaque, false)
+        } else if let Some(ref shm) = commit.buffer {
+            let damage_opt = if coalesced_same_dims
+                && prev_same_dims
+                && prev_valid
+                && commit.buffer_format.modifier == modifier::LINEAR
+                && commit.damage.width > 0
+                && commit.damage.height > 0
+            {
+                let d = match coalesced_damage {
+                    None => commit.damage,
+                    Some(p) => {
+                        let x0 = p.x.min(commit.damage.x);
+                        let y0 = p.y.min(commit.damage.y);
+                        let x1 = p
+                            .x
+                            .saturating_add(p.width as i32)
+                            .max(commit.damage.x.saturating_add(commit.damage.width as i32));
+                        let y1 = p
+                            .y
+                            .saturating_add(p.height as i32)
+                            .max(commit.damage.y.saturating_add(commit.damage.height as i32));
+                        Rect {
+                            x: x0,
+                            y: y0,
+                            width: (x1 - x0).max(0) as u32,
+                            height: (y1 - y0).max(0) as u32,
+                        }
+                    }
+                };
+                Some(d)
+            } else {
+                None
+            };
+            applied_damage = damage_opt;
+            let region_opaque = decode_buffer_pixels(
+                shm,
+                commit.width,
+                commit.height,
+                commit.stride,
+                commit.buffer_format,
+                force_opaque,
+                damage_opt,
+                &mut pixels,
+                dmabuf_importer,
+                dmabuf_importer_probed,
+            );
+            let opq = if damage_opt.is_some() {
+                prev_opaque && region_opaque
+            } else {
+                region_opaque
+            };
+            (opq, true)
+        } else if prev_same_dims && prev_valid {
+            (prev_opaque, true)
+        } else {
+            pixels.clear();
+            pixels.resize((commit.width as usize) * (commit.height as usize), 0);
+            (false, true)
+        };
+
+        let pending_release_fence = if skip_direct {
+            commit.release_fence
+        } else {
+            if let Some(ref rel) = commit.release_fence {
+                let _ = rel.signal();
+            }
+            None
+        };
+
+        surface.committed = Some(LatchedSurface {
+            commit_seq: commit.commit_seq,
+            width: commit.width,
+            height: commit.height,
+            stride: commit.stride,
+            pos_x: commit.pos_x,
+            pos_y: commit.pos_y,
+            clip: commit.clip,
+            transform: commit.transform,
+            buffer_format: commit.buffer_format,
+            color: commit.color,
+            protection: commit.protection,
+            semantics: commit.semantics,
+            opaque,
+            pixels,
+            pixels_valid,
+            last_damage: applied_damage,
+            scanout_buffer: commit.buffer,
+            pending_release_fence,
+        });
+        surface.feedback.push_back(FeedbackEntry {
+            frame_seq,
+            timestamp_ns,
+            commit_seq: commit.commit_seq,
+            dropped: false,
+        });
+        latched += 1;
     }
     (latched, dropped)
 }

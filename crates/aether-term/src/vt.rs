@@ -108,6 +108,8 @@ pub struct TerminalGrid {
     utf8_len: usize,
     utf8_need: usize,
     replies: Vec<u8>,
+    last_render_geom: Option<(u32, u32, u32, u32)>,
+    last_render_cells: Vec<(Cell, bool, bool, bool)>,
 }
 
 impl TerminalGrid {
@@ -140,6 +142,8 @@ impl TerminalGrid {
             utf8_len: 0,
             utf8_need: 0,
             replies: Vec::new(),
+            last_render_geom: None,
+            last_render_cells: Vec::new(),
         }
     }
 
@@ -786,7 +790,7 @@ impl TerminalGrid {
         }
     }
 
-    /// Renders the terminal grid into an ARGB8888 byte buffer (`width * height * 4`).
+    /// Renders the terminal grid into an ARGB8888/XRGB8888 byte buffer (`width * height * 4`).
     pub fn render_argb8888(
         &self,
         out: &mut [u8],
@@ -803,7 +807,6 @@ impl TerminalGrid {
         let cell_h = (GLYPH_H as usize) * s;
         let pad_px = pad as usize;
 
-        // Clear background.
         let bg_bytes = DEFAULT_BG.to_le_bytes();
         for chunk in out[..w * h * 4].chunks_exact_mut(4) {
             chunk.copy_from_slice(&bg_bytes);
@@ -825,78 +828,204 @@ impl TerminalGrid {
                     && row == self.cur_row
                     && col == self.cur_col;
                 let selected = self.is_selected(col, row);
-                let (mut fg, mut bg) = if selected {
-                    (SELECTION_FG, SELECTION_BG)
-                } else if cell.reverse {
-                    (cell.bg, cell.fg)
-                } else {
-                    (cell.fg, cell.bg)
-                };
-                if is_cursor && focused && !selected {
-                    bg = CURSOR_COLOR;
-                    fg = DEFAULT_BG;
-                }
+                Self::draw_cell(
+                    out, w, h, s, x0, y0, cell_w, cell_h, cell, is_cursor, focused, selected,
+                    false,
+                );
+            }
+        }
+    }
 
-                let fg_px = fg.to_le_bytes();
-                let bg_px = bg.to_le_bytes();
+    /// Incrementally renders only changed cells since the previous frame and returns the exact
+    /// bounding damage rectangle `(x, y, width, height)`, or `None` if nothing changed.
+    pub fn render_argb8888_incremental(
+        &mut self,
+        out: &mut [u8],
+        width: u32,
+        height: u32,
+        scale: u32,
+        pad: u32,
+        focused: bool,
+    ) -> Option<(i32, i32, u32, u32)> {
+        let geom = (width, height, scale, pad);
+        let total = self.rows * self.cols;
+        let full_redraw = self.last_render_geom != Some(geom)
+            || self.last_render_cells.len() != total;
 
-                if bg != DEFAULT_BG {
-                    let y_end = (y0 + cell_h).min(h);
-                    let x_end = (x0 + cell_w).min(w);
-                    for py in y0..y_end {
-                        let row_off = py * w * 4;
-                        for px in x0..x_end {
-                            out[row_off + px * 4..row_off + px * 4 + 4].copy_from_slice(&bg_px);
-                        }
+        let w = width as usize;
+        let h = height as usize;
+        let s = scale.max(1) as usize;
+        let cell_w = (GLYPH_W as usize) * s;
+        let cell_h = (GLYPH_H as usize) * s;
+        let pad_px = pad as usize;
+
+        if full_redraw {
+            let bg_bytes = DEFAULT_BG.to_le_bytes();
+            for chunk in out[..w * h * 4].chunks_exact_mut(4) {
+                chunk.copy_from_slice(&bg_bytes);
+            }
+            self.last_render_geom = Some(geom);
+            self.last_render_cells.clear();
+            self.last_render_cells.reserve(total);
+            for row in 0..self.rows {
+                let y0 = pad_px + row * cell_h;
+                for col in 0..self.cols {
+                    let cell = self.visible_cell(col, row);
+                    let is_cursor = self.cursor_visible
+                        && self.scroll_offset == 0
+                        && row == self.cur_row
+                        && col == self.cur_col;
+                    let selected = self.is_selected(col, row);
+                    self.last_render_cells
+                        .push((cell, is_cursor, focused, selected));
+                    let x0 = pad_px + col * cell_w;
+                    if y0 < h && x0 < w {
+                        Self::draw_cell(
+                            out, w, h, s, x0, y0, cell_w, cell_h, cell, is_cursor, focused,
+                            selected, false,
+                        );
                     }
                 }
+            }
+            return Some((0, 0, width, height));
+        }
 
-                if cell.ch != ' ' {
-                    let glyph = glyph_8x12(cell.ch);
-                    for (gy, &bits) in glyph.iter().enumerate() {
-                        if bits == 0 {
-                            continue;
-                        }
-                        for sy in 0..s {
-                            let py = y0 + gy * s + sy;
-                            if py >= h {
-                                break;
-                            }
-                            let row_off = py * w * 4;
-                            for gx in 0..8usize {
-                                let set = (bits & (1 << (7 - gx))) != 0
-                                    || (cell.bold && gx > 0 && (bits & (1 << (8 - gx))) != 0);
-                                if set {
-                                    for sx in 0..s {
-                                        let px = x0 + gx * s + sx;
-                                        if px < w {
-                                            out[row_off + px * 4..row_off + px * 4 + 4]
-                                                .copy_from_slice(&fg_px);
-                                        }
-                                    }
+        let mut min_x = usize::MAX;
+        let mut min_y = usize::MAX;
+        let mut max_x = 0usize;
+        let mut max_y = 0usize;
+
+        for row in 0..self.rows {
+            let y0 = pad_px + row * cell_h;
+            if y0 >= h {
+                break;
+            }
+            let y_end = (y0 + cell_h).min(h);
+            for col in 0..self.cols {
+                let x0 = pad_px + col * cell_w;
+                if x0 >= w {
+                    break;
+                }
+                let cell = self.visible_cell(col, row);
+                let is_cursor = self.cursor_visible
+                    && self.scroll_offset == 0
+                    && row == self.cur_row
+                    && col == self.cur_col;
+                let selected = self.is_selected(col, row);
+                let snap = (cell, is_cursor, focused, selected);
+                let idx = row * self.cols + col;
+                if self.last_render_cells[idx] == snap {
+                    continue;
+                }
+                self.last_render_cells[idx] = snap;
+                Self::draw_cell(
+                    out, w, h, s, x0, y0, cell_w, cell_h, cell, is_cursor, focused, selected, true,
+                );
+                let x_end = (x0 + cell_w).min(w);
+                min_x = min_x.min(x0);
+                min_y = min_y.min(y0);
+                max_x = max_x.max(x_end);
+                max_y = max_y.max(y_end);
+            }
+        }
+
+        if min_x < max_x && min_y < max_y {
+            Some((
+                min_x as i32,
+                min_y as i32,
+                (max_x - min_x) as u32,
+                (max_y - min_y) as u32,
+            ))
+        } else {
+            None
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_cell(
+        out: &mut [u8],
+        w: usize,
+        h: usize,
+        s: usize,
+        x0: usize,
+        y0: usize,
+        cell_w: usize,
+        cell_h: usize,
+        cell: Cell,
+        is_cursor: bool,
+        focused: bool,
+        selected: bool,
+        clear_default_bg: bool,
+    ) {
+        let (mut fg, mut bg) = if selected {
+            (SELECTION_FG, SELECTION_BG)
+        } else if cell.reverse {
+            (cell.bg, cell.fg)
+        } else {
+            (cell.fg, cell.bg)
+        };
+        if is_cursor && focused && !selected {
+            bg = CURSOR_COLOR;
+            fg = DEFAULT_BG;
+        }
+
+        let fg_px = fg.to_le_bytes();
+        let bg_px = bg.to_le_bytes();
+
+        if clear_default_bg || bg != DEFAULT_BG {
+            let y_end = (y0 + cell_h).min(h);
+            let x_end = (x0 + cell_w).min(w);
+            for py in y0..y_end {
+                let row_off = py * w * 4;
+                for px in x0..x_end {
+                    out[row_off + px * 4..row_off + px * 4 + 4].copy_from_slice(&bg_px);
+                }
+            }
+        }
+
+        if cell.ch != ' ' {
+            let glyph = glyph_8x12(cell.ch);
+            for (gy, &bits) in glyph.iter().enumerate() {
+                if bits == 0 {
+                    continue;
+                }
+                for sy in 0..s {
+                    let py = y0 + gy * s + sy;
+                    if py >= h {
+                        break;
+                    }
+                    let row_off = py * w * 4;
+                    for gx in 0..8usize {
+                        let set = (bits & (1 << (7 - gx))) != 0
+                            || (cell.bold && gx > 0 && (bits & (1 << (8 - gx))) != 0);
+                        if set {
+                            for sx in 0..s {
+                                let px = x0 + gx * s + sx;
+                                if px < w {
+                                    out[row_off + px * 4..row_off + px * 4 + 4]
+                                        .copy_from_slice(&fg_px);
                                 }
                             }
                         }
                     }
                 }
+            }
+        }
 
-                // Unfocused hollow cursor box.
-                if is_cursor && !focused {
-                    let cur_px = CURSOR_COLOR.to_le_bytes();
-                    let y_end = (y0 + cell_h).min(h);
-                    let x_end = (x0 + cell_w).min(w);
-                    for py in y0..y_end {
-                        let row_off = py * w * 4;
-                        for px in x0..x_end {
-                            let edge = py < y0 + s
-                                || py + s >= y_end
-                                || px < x0 + s
-                                || px + s >= x_end;
-                            if edge {
-                                out[row_off + px * 4..row_off + px * 4 + 4]
-                                    .copy_from_slice(&cur_px);
-                            }
-                        }
+        // Unfocused hollow cursor box.
+        if is_cursor && !focused {
+            let cur_px = CURSOR_COLOR.to_le_bytes();
+            let y_end = (y0 + cell_h).min(h);
+            let x_end = (x0 + cell_w).min(w);
+            for py in y0..y_end {
+                let row_off = py * w * 4;
+                for px in x0..x_end {
+                    let edge = py < y0 + s
+                        || py + s >= y_end
+                        || px < x0 + s
+                        || px + s >= x_end;
+                    if edge {
+                        out[row_off + px * 4..row_off + px * 4 + 4].copy_from_slice(&cur_px);
                     }
                 }
             }

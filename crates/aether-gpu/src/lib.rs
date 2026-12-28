@@ -8,7 +8,7 @@ use std::io;
 use aether_kms::{ColorPipeline, DisplayColorCaps};
 use aether_wire::{ColorMeta, Rect};
 
-pub use vk_sys::{VulkanDevice, VulkanDeviceInfo, VulkanLayer};
+pub use vk_sys::{VulkanDevice, VulkanDeviceInfo, VulkanLayer, dmabuf_is_ready};
 
 #[derive(Debug, Clone)]
 pub struct RendererCaps {

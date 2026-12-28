@@ -419,10 +419,12 @@ fn main() -> std::io::Result<()> {
                             eprintln!("aether-compositord: direct-scanout inactive");
                         }
                         compositor.fallback_composite_framebuffer();
-                        let dmg = compositor.last_frame_damage();
-                        let (pixels, cursor) = compositor.present_framebuffer();
-                        let _ = sink.present_argb8888_damaged(pixels, dmg, cursor);
-                        compositor.release_scanout_fences();
+                        if compositor.framebuffer_was_composited() {
+                            let dmg = compositor.last_frame_damage();
+                            let (pixels, cursor) = compositor.present_framebuffer();
+                            let _ = sink.present_argb8888_damaged(pixels, dmg, cursor);
+                            compositor.release_scanout_fences();
+                        }
                     }
                 }
                 // Immediately service any client IPC (such as Wayland bridge poll_input/sync)
