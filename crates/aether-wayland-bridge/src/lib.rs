@@ -442,6 +442,8 @@ struct WaylandClientSession {
     primary_offers: HashMap<u32, DataOfferState>,
     color_creators: HashMap<u32, ColorCreatorParams>,
     image_descriptions: HashMap<u32, ColorMeta>,
+    color_outputs: Vec<u32>,
+    color_feedbacks: Vec<u32>,
     next_color_desc_identity: u32,
     regions: HashMap<u32, RegionState>,
     surfaces: HashMap<u32, WlSurfaceState>,
@@ -1129,9 +1131,30 @@ impl WaylandClientSession {
             }
         }
 
-        // Propagate compositor tiling resizes, focus transitions, and WM close requests at ~12.5Hz.
+        // Propagate compositor tiling resizes, focus transitions, HDR mode toggles, and WM close requests at ~12.5Hz.
         if self.last_layout_poll.elapsed() >= std::time::Duration::from_millis(80) {
             self.last_layout_poll = Instant::now();
+            if let Ok((hdr_on, hdr_nits)) = self.aether_cc.get_hdr_state() {
+                if hdr_on != self.hdr_preferred || (hdr_on && hdr_nits != self.hdr_max_nits) {
+                    self.hdr_preferred = hdr_on;
+                    self.hdr_max_nits = hdr_nits.clamp(400, 10_000);
+                    let outs = self.color_outputs.clone();
+                    for oid in outs {
+                        // wp_color_management_output_v1::image_description_changed()
+                        self.send_event(oid, 0, &[]);
+                    }
+                    let fbs = self.color_feedbacks.clone();
+                    for fid in fbs {
+                        let ident = self.next_color_desc_identity;
+                        self.next_color_desc_identity =
+                            self.next_color_desc_identity.wrapping_add(1).max(1);
+                        let mut a = Vec::new();
+                        wl_put_u32(&mut a, ident);
+                        // wp_color_management_surface_feedback_v1::preferred_changed(identity)
+                        self.send_event(fid, 0, &a);
+                    }
+                }
+            }
             if self.last_clip_poll.elapsed() >= std::time::Duration::from_millis(250) {
                 self.last_clip_poll = Instant::now();
                 if let Some(cr_h) = self.aether_clip_read {
@@ -2811,6 +2834,7 @@ impl WaylandClientSession {
                     (wl_get_u32(payload, &mut off), wl_get_u32(payload, &mut off))
                 {
                     self.objects.insert(out_cm_id, WlObject::ColorManagementOutput);
+                    self.color_outputs.push(out_cm_id);
                 }
             }
             // wp_color_manager_v1::get_surface(id, surface)
@@ -2837,6 +2861,7 @@ impl WaylandClientSession {
                             wl_surface_id: wl_sid,
                         },
                     );
+                    self.color_feedbacks.push(fb_id);
                 }
             }
             // wp_color_manager_v1::create_parametric_creator(obj)
@@ -2861,6 +2886,7 @@ impl WaylandClientSession {
             }
             // wp_color_management_output_v1::destroy()
             (WlObject::ColorManagementOutput, 0) => {
+                self.color_outputs.retain(|&id| id != obj_id);
                 self.objects.remove(&obj_id);
                 self.send_delete_id(obj_id);
             }
@@ -2902,6 +2928,7 @@ impl WaylandClientSession {
             }
             // wp_color_management_surface_feedback_v1::destroy()
             (WlObject::ColorManagementSurfaceFeedback { .. }, 0) => {
+                self.color_feedbacks.retain(|&id| id != obj_id);
                 self.objects.remove(&obj_id);
                 self.send_delete_id(obj_id);
             }
@@ -4100,6 +4127,10 @@ impl WaylandBridgeServer {
 
         let mut objects = HashMap::new();
         objects.insert(WL_DISPLAY_ID, WlObject::Display);
+        let (hdr_preferred, hdr_max_nits) = match cc.get_hdr_state() {
+            Ok((on, nits)) if on => (true, nits.clamp(400, 10_000)),
+            _ => (self.hdr_preferred, self.hdr_max_nits),
+        };
         Ok(WaylandClientSession {
             session_id,
             stream,
@@ -4116,6 +4147,8 @@ impl WaylandBridgeServer {
             primary_offers: HashMap::new(),
             color_creators: HashMap::new(),
             image_descriptions: HashMap::new(),
+            color_outputs: Vec::new(),
+            color_feedbacks: Vec::new(),
             next_color_desc_identity: 1,
             regions: HashMap::new(),
             surfaces: HashMap::new(),
@@ -4144,8 +4177,8 @@ impl WaylandBridgeServer {
             client_comm,
             xkb_keymap: self.xkb_keymap.clone(),
             altgr_is_mod5: self.altgr_is_mod5,
-            hdr_preferred: self.hdr_preferred,
-            hdr_max_nits: self.hdr_max_nits,
+            hdr_preferred,
+            hdr_max_nits,
             dmabuf_main_device: self.dmabuf_main_device,
             dmabuf_modifiers: self.dmabuf_modifiers.clone(),
             has_xwayland_shell: false,

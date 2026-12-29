@@ -250,6 +250,9 @@ pub struct HeadlessCompositor {
     active_scanout_release: Option<SyncFence>,
     retiring_scanout_release: Option<SyncFence>,
     framebuffer_composited: bool,
+    hdr_override: Option<bool>,
+    hdr_active: bool,
+    hdr_max_nits: u32,
     dirty: bool,
     full_damage: bool,
     damage_rect: Option<Rect>,
@@ -314,6 +317,9 @@ impl HeadlessCompositor {
             active_scanout_release: None,
             retiring_scanout_release: None,
             framebuffer_composited: false,
+            hdr_override: None,
+            hdr_active: false,
+            hdr_max_nits: 1000,
             dirty: true,
             full_damage: true,
             damage_rect: None,
@@ -397,7 +403,22 @@ impl HeadlessCompositor {
                 return None;
             }
             let (dst_x, dst_y) = self.effective_origin(sid);
-            let (dst_w, dst_h) = transformed_dims(l.width, l.height, l.transform);
+            let (mut dst_w, mut dst_h) = transformed_dims(l.width, l.height, l.transform);
+            let (mut src_w, mut src_h) = (l.width, l.height);
+            // Clip 1:1 root buffers to their WM tile bounds so an oversized frame during
+            // monocle/tile transitions cannot bleed across borders or status bar.
+            if let Some(tile) = s.layout_override {
+                if l.transform.scale_x_fp16 == 65_536 && l.transform.scale_y_fp16 == 65_536 {
+                    if dst_w > tile.width {
+                        dst_w = tile.width;
+                        src_w = src_w.min(tile.width);
+                    }
+                    if dst_h > tile.height {
+                        dst_h = tile.height;
+                        src_h = src_h.min(tile.height);
+                    }
+                }
+            }
             let inter = intersect_rects(
                 Rect {
                     x: dst_x,
@@ -438,15 +459,19 @@ impl HeadlessCompositor {
             } else {
                 return None;
             };
+            // Tiled root application windows (e.g. Vulkan/GL games using ARGB8888 swapchains
+            // with uninitialized/translucent alpha) are opaque on their tile; only floating
+            // overlays and child subsurfaces alpha-blend over underlying surfaces.
+            let layer_opaque = l.opaque || (s.parent.is_none() && stratum == Stratum::Normal);
             layers.push(GpuSceneLayer {
                 dst_x,
                 dst_y,
                 dst_w,
                 dst_h,
-                src_w: l.width,
-                src_h: l.height,
+                src_w,
+                src_h,
                 color: l.color,
-                opaque: l.opaque,
+                opaque: layer_opaque,
                 source,
             });
             if self.config.cursor_visible && s.parent.is_none() && stratum == Stratum::Normal {
@@ -496,6 +521,15 @@ impl HeadlessCompositor {
     /// Disables GPU-direct KMS mode at runtime (e.g. after a driver error) and falls back cleanly.
     pub fn disable_gpu_direct_kms(&mut self) {
         self.config.gpu_direct_kms = false;
+    }
+
+    pub fn hdr_override(&self) -> Option<bool> {
+        self.hdr_override
+    }
+
+    pub fn set_output_hdr_state(&mut self, enabled: bool, max_nits: u32) {
+        self.hdr_active = enabled;
+        self.hdr_max_nits = max_nits.clamp(400, 10_000);
     }
 
     /// Returns `(has_hdr, max_peak_nits)` across all currently visible surfaces on the output.
@@ -629,16 +663,18 @@ impl HeadlessCompositor {
             .collect();
         for sid in need_decode {
             if let Some(surf) = self.surfaces.get_mut(&sid) {
+                let root_normal = surf.parent.is_none() && surf.stratum == Stratum::Normal;
                 if let Some(ref mut l) = surf.committed {
                     if let Some(ref shm) = l.scanout_buffer {
-                        let force_opaque = matches!(
-                            l.buffer_format.fourcc,
-                            fourcc::XRGB8888
-                                | fourcc::XBGR8888
-                                | fourcc::XRGB2101010
-                                | fourcc::XBGR2101010
-                                | fourcc::XBGR16161616F
-                        );
+                        let force_opaque = root_normal
+                            || matches!(
+                                l.buffer_format.fourcc,
+                                fourcc::XRGB8888
+                                    | fourcc::XBGR8888
+                                    | fourcc::XRGB2101010
+                                    | fourcc::XBGR2101010
+                                    | fourcc::XBGR16161616F
+                            );
                         l.opaque = decode_buffer_pixels(
                             shm,
                             l.width,
@@ -3444,6 +3480,38 @@ impl HeadlessCompositor {
                 }
             }
 
+            CompositorMsg::SetHdrEnabled {
+                cap_handle,
+                enabled,
+            } => {
+                let scope = match self.validate_capability(conn_idx, cap_handle) {
+                    Ok(s) => s,
+                    Err((code, message)) => {
+                        return (CompositorMsg::Error { code, message }, Vec::new());
+                    }
+                };
+                if scope != CapabilityScope::LayoutControl {
+                    return (
+                        CompositorMsg::Error {
+                            code: ErrorCode::Unauthorized,
+                            message: "capability does not permit HDR control".to_owned(),
+                        },
+                        Vec::new(),
+                    );
+                }
+                self.hdr_override = Some(enabled);
+                self.damage_all();
+                (CompositorMsg::Ok, Vec::new())
+            }
+
+            CompositorMsg::GetHdrState => (
+                CompositorMsg::HdrState {
+                    enabled: self.hdr_active,
+                    max_nits: self.hdr_max_nits,
+                },
+                Vec::new(),
+            ),
+
             _ => (
                 CompositorMsg::Error {
                     code: ErrorCode::ProtocolError,
@@ -3770,14 +3838,15 @@ fn latch_surface_pending(
             }
             None => (Vec::new(), false, false, false),
         };
-        let force_opaque = matches!(
-            commit.buffer_format.fourcc,
-            fourcc::XRGB8888
-                | fourcc::XBGR8888
-                | fourcc::XRGB2101010
-                | fourcc::XBGR2101010
-                | fourcc::XBGR16161616F
-        );
+        let force_opaque = (surface.parent.is_none() && surface.stratum == Stratum::Normal)
+            || matches!(
+                commit.buffer_format.fourcc,
+                fourcc::XRGB8888
+                    | fourcc::XBGR8888
+                    | fourcc::XRGB2101010
+                    | fourcc::XBGR2101010
+                    | fourcc::XBGR16161616F
+            );
         let skip_direct = allow_direct_skip
             && commit.buffer.is_some()
             && (commit.buffer_format.modifier >> 56) != 0x03

@@ -793,6 +793,41 @@ impl CompositorClient {
             _ => Err(ClientError::UnexpectedReply("SetSurfaceFullscreen")),
         }
     }
+
+    pub fn set_hdr_enabled(
+        &mut self,
+        cap_handle: Handle,
+        enabled: bool,
+    ) -> Result<(), ClientError> {
+        match self
+            .roundtrip(
+                &CompositorMsg::SetHdrEnabled {
+                    cap_handle,
+                    enabled,
+                },
+                &[],
+            )?
+            .0
+        {
+            CompositorMsg::Ok => Ok(()),
+            CompositorMsg::Error { code, message } => Err(ClientError::Denied {
+                code,
+                reason: message,
+            }),
+            _ => Err(ClientError::UnexpectedReply("SetHdrEnabled")),
+        }
+    }
+
+    pub fn get_hdr_state(&mut self) -> Result<(bool, u32), ClientError> {
+        match self.roundtrip(&CompositorMsg::GetHdrState, &[])?.0 {
+            CompositorMsg::HdrState { enabled, max_nits } => Ok((enabled, max_nits)),
+            CompositorMsg::Error { code, message } => Err(ClientError::Denied {
+                code,
+                reason: message,
+            }),
+            _ => Err(ClientError::UnexpectedReply("GetHdrState")),
+        }
+    }
 }
 
 /// Allocates a `ShmMemfd` filled with a solid ARGB8888 color.

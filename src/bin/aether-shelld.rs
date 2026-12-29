@@ -274,7 +274,7 @@ fn main() -> std::io::Result<()> {
             }
         }
     }
-    for kc in [KEY_F, KEY_TAB] {
+    for kc in [KEY_F, KEY_H, KEY_TAB] {
         for mods in [MOD_ALT | MOD_SHIFT, MOD_SUPER | MOD_SHIFT] {
             if let Ok((_, _, tok)) = bc.request_capability(
                 CapabilityScope::RegisterHotkey {
@@ -396,8 +396,19 @@ fn main() -> std::io::Result<()> {
                         }
                     }
                     KEY_H => {
-                        tiler.adjust_master_ratio(-5);
-                        layout_dirty = true;
+                        if (modifiers & MOD_SHIFT) != 0 {
+                            let cur = cc.get_hdr_state().map(|(on, _)| on).unwrap_or(false);
+                            let next = !cur;
+                            if cc.set_hdr_enabled(lay_cap_h, next).is_ok() {
+                                status_notice = Some((
+                                    if next { "HDR ON" } else { "HDR OFF (SDR)" }.to_owned(),
+                                    Instant::now() + Duration::from_secs(3),
+                                ));
+                            }
+                        } else {
+                            tiler.adjust_master_ratio(-5);
+                            layout_dirty = true;
+                        }
                     }
                     KEY_L => {
                         tiler.adjust_master_ratio(5);
@@ -502,19 +513,22 @@ fn main() -> std::io::Result<()> {
                 Some((i, n)) => format!("{i}/{n}"),
                 None => "0/0".to_owned(),
             };
+            let hdr_on = cc.get_hdr_state().map(|(on, _)| on).unwrap_or(false);
+            let hdr_tag = if hdr_on { " | HDR" } else { "" };
             let bar_label = if let Some((ref msg, _)) = status_notice {
-                format!("| W:{} | {} | {}", pos_tag, mode, msg)
+                format!("| W:{}{} | {} | {}", pos_tag, hdr_tag, mode, msg)
             } else if out_w >= 1200 {
                 format!(
-                    "| W:{} | {} {}% | ALT+1-9:WS  SHFT+1-9:MOVE  RET:TERM  TAB/J/K:FOC  H/L:SIZE  M:SWAP  F:MONO  SHFT+F:FULL  Q:CLOSE  PRTSC:SHOT",
+                    "| W:{}{} | {} {}% | ALT+1-9:WS  RET:TERM  TAB/J/K:FOC  H/L:SIZE  M:SWAP  F:MONO  SHFT+F:FULL  SHFT+H:HDR  Q:CLOSE  PRTSC:SHOT",
                     pos_tag,
+                    hdr_tag,
                     mode,
                     tiler.master_ratio_pct
                 )
             } else if out_w >= 640 {
-                format!("| W:{} | {} {}%", pos_tag, mode, tiler.master_ratio_pct)
+                format!("| W:{}{} | {} {}%", pos_tag, hdr_tag, mode, tiler.master_ratio_pct)
             } else {
-                format!("W:{} {}", pos_tag, mode)
+                format!("W:{}{} {}", pos_tag, hdr_tag, mode)
             };
 
             let ws_counts = tiler.workspace_window_counts();

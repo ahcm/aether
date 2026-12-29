@@ -569,10 +569,13 @@ fn main() -> std::io::Result<()> {
                         );
                     }
                     let (has_hdr_surf, surf_max_nits) = compositor.visible_hdr_state();
-                    let want_hdr = match args.hdr_mode {
-                        HdrMode::On => true,
-                        HdrMode::Off => false,
-                        HdrMode::Auto => has_hdr_surf,
+                    let want_hdr = match compositor.hdr_override() {
+                        Some(v) => v,
+                        None => match args.hdr_mode {
+                            HdrMode::On => true,
+                            HdrMode::Off => false,
+                            HdrMode::Auto => has_hdr_surf,
+                        },
                     };
                     let target_nits = if surf_max_nits >= 400 {
                         surf_max_nits.min(args.hdr_max_nits.max(1000))
@@ -589,6 +592,7 @@ fn main() -> std::io::Result<()> {
                             }
                         );
                     }
+                    compositor.set_output_hdr_state(sink.hdr_enabled(), target_nits);
                     let dst_caps = if sink.hdr_enabled() {
                         DisplayColorCaps {
                             color_space: ColorSpace::Bt2020Pq,

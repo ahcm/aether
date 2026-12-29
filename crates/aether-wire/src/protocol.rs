@@ -881,6 +881,15 @@ pub enum CompositorMsg {
         surface_handle: Handle,
         fullscreen: bool,
     },
+    SetHdrEnabled {
+        cap_handle: Handle,
+        enabled: bool,
+    },
+    GetHdrState,
+    HdrState {
+        enabled: bool,
+        max_nits: u32,
+    },
     Error {
         code: ErrorCode,
         message: String,
@@ -1213,6 +1222,20 @@ impl CompositorMsg {
                 enc.put_bool(*fullscreen);
                 137u16
             }
+            Self::SetHdrEnabled {
+                cap_handle,
+                enabled,
+            } => {
+                enc.put_u32(cap_handle.0);
+                enc.put_bool(*enabled);
+                138u16
+            }
+            Self::GetHdrState => 139u16,
+            Self::HdrState { enabled, max_nits } => {
+                enc.put_bool(*enabled);
+                enc.put_u32(*max_nits);
+                140u16
+            }
             Self::Error { code, message } => {
                 enc.put_u16(*code as u16);
                 enc.put_str(message)?;
@@ -1493,6 +1516,15 @@ impl CompositorMsg {
             137 => Self::SetSurfaceFullscreen {
                 surface_handle: Handle(dec.get_u32()?),
                 fullscreen: dec.get_bool()?,
+            },
+            138 => Self::SetHdrEnabled {
+                cap_handle: Handle(dec.get_u32()?),
+                enabled: dec.get_bool()?,
+            },
+            139 => Self::GetHdrState,
+            140 => Self::HdrState {
+                enabled: dec.get_bool()?,
+                max_nits: dec.get_u32()?,
             },
             other => {
                 return Err(WireError::InvalidDiscriminant(
