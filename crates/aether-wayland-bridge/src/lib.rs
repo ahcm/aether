@@ -473,6 +473,8 @@ struct WaylandClientSession {
     client_comm: String,
     xkb_keymap: Vec<u8>,
     altgr_is_mod5: bool,
+    hdr_preferred: bool,
+    hdr_max_nits: u32,
     dmabuf_main_device: u64,
     dmabuf_modifiers: Vec<u64>,
     has_xwayland_shell: bool,
@@ -2863,15 +2865,11 @@ impl WaylandClientSession {
                 self.send_delete_id(obj_id);
             }
             // wp_color_management_output_v1::get_image_description(image_description)
-            // Report SDR container with HDR10 target volume so SDR apps stay in SDR (avoiding
-            // unneeded HDMI mode switches) while HDR apps still see 1000-nit BT.2020 capability.
+            // Report honest SDR (80 nits) unless the desktop is running in persistent HDR10 mode
+            // (--hdr on), so SDR clients stay in SDR without triggering unneeded HDR mode switches.
             (WlObject::ColorManagementOutput, 1) => {
                 if let Some(desc_id) = wl_get_u32(payload, &mut off) {
-                    let meta = ColorMeta {
-                        color_space: ColorSpace::Srgb,
-                        max_luminance_nits: 1000,
-                        sdr_white_nits: 203,
-                    };
+                    let meta = self.preferred_color_meta();
                     self.emit_image_description_ready(desc_id, meta);
                 }
             }
@@ -2910,11 +2908,7 @@ impl WaylandClientSession {
             // wp_color_management_surface_feedback_v1::get_preferred / get_preferred_parametric
             (WlObject::ColorManagementSurfaceFeedback { .. }, 1 | 2) => {
                 if let Some(desc_id) = wl_get_u32(payload, &mut off) {
-                    let meta = ColorMeta {
-                        color_space: ColorSpace::Srgb,
-                        max_luminance_nits: 1000,
-                        sdr_white_nits: 203,
-                    };
+                    let meta = self.preferred_color_meta();
                     self.emit_image_description_ready(desc_id, meta);
                 }
             }
@@ -2997,6 +2991,22 @@ impl WaylandClientSession {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn preferred_color_meta(&self) -> ColorMeta {
+        if self.hdr_preferred {
+            ColorMeta {
+                color_space: ColorSpace::Bt2020Pq,
+                max_luminance_nits: self.hdr_max_nits.clamp(400, 10_000),
+                sdr_white_nits: 203,
+            }
+        } else {
+            ColorMeta {
+                color_space: ColorSpace::Srgb,
+                max_luminance_nits: 80,
+                sdr_white_nits: 80,
+            }
         }
     }
 
@@ -3505,6 +3515,8 @@ pub struct WaylandBridgeServer {
     xkb_keymap: Vec<u8>,
     altgr_is_mod5: bool,
     wl_scale_override: Option<u32>,
+    hdr_preferred: bool,
+    hdr_max_nits: u32,
     dmabuf_main_device: u64,
     dmabuf_modifiers: Vec<u64>,
     xwayland_child: Option<Child>,
@@ -3591,6 +3603,8 @@ impl WaylandBridgeServer {
             xkb_keymap,
             altgr_is_mod5,
             wl_scale_override: wl_scale_override.map(|s| s.clamp(1, 2)),
+            hdr_preferred: false,
+            hdr_max_nits: 1000,
             dmabuf_main_device,
             dmabuf_modifiers,
             xwayland_child: None,
@@ -3602,6 +3616,13 @@ impl WaylandBridgeServer {
             active_primary: None,
             sessions: Vec::new(),
         })
+    }
+
+    /// Configures whether `wp_color_manager_v1` preferred/output descriptions advertise HDR10
+    /// (`--hdr on`) or SDR (`--hdr auto|off`).
+    pub fn set_hdr_preferred(&mut self, enabled: bool, max_nits: u32) {
+        self.hdr_preferred = enabled;
+        self.hdr_max_nits = max_nits.clamp(400, 10_000);
     }
 
     /// Attaches an external X11 WM socket stream (used by `spawn_rootless_xwayland` and tests).
@@ -4123,6 +4144,8 @@ impl WaylandBridgeServer {
             client_comm,
             xkb_keymap: self.xkb_keymap.clone(),
             altgr_is_mod5: self.altgr_is_mod5,
+            hdr_preferred: self.hdr_preferred,
+            hdr_max_nits: self.hdr_max_nits,
             dmabuf_main_device: self.dmabuf_main_device,
             dmabuf_modifiers: self.dmabuf_modifiers.clone(),
             has_xwayland_shell: false,

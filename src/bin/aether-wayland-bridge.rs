@@ -25,6 +25,8 @@ struct BridgeArgs {
     kb_options: String,
     wl_scale: Option<u32>,
     x11_display: Option<String>,
+    hdr_preferred: bool,
+    hdr_max_nits: u32,
 }
 
 fn parse_args() -> BridgeArgs {
@@ -36,6 +38,8 @@ fn parse_args() -> BridgeArgs {
     let mut kb_options = env::var("XKB_DEFAULT_OPTIONS").unwrap_or_default();
     let mut wl_scale: Option<u32> = None;
     let mut x11_display: Option<String> = None;
+    let mut hdr_preferred = false;
+    let mut hdr_max_nits = 1000u32;
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -77,6 +81,14 @@ fn parse_args() -> BridgeArgs {
             "--x11-display" => {
                 x11_display = args.next();
             }
+            "--hdr-preferred" => {
+                hdr_preferred = true;
+            }
+            "--hdr-max-nits" => {
+                if let Some(v) = args.next().and_then(|s| s.parse::<u32>().ok()) {
+                    hdr_max_nits = v.clamp(400, 10_000);
+                }
+            }
             _ => {}
         }
     }
@@ -89,6 +101,8 @@ fn parse_args() -> BridgeArgs {
         kb_options,
         wl_scale,
         x11_display,
+        hdr_preferred,
+        hdr_max_nits,
     }
 }
 
@@ -113,6 +127,7 @@ fn main() -> std::io::Result<()> {
             Err(_) => thread::sleep(Duration::from_millis(15)),
         }
     };
+    server.set_hdr_preferred(args.hdr_preferred, args.hdr_max_nits);
 
     if let Some(ref disp) = args.x11_display {
         if let Err(e) = server.spawn_rootless_xwayland(disp) {

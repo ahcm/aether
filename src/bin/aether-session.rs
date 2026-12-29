@@ -326,6 +326,12 @@ fn main() -> std::io::Result<()> {
     if let Some(ref disp) = x11_display {
         bridge_cmd.args(["--x11-display", disp]);
     }
+    if hdr_mode.as_deref().is_some_and(|m| matches!(m, "on" | "1" | "true")) {
+        bridge_cmd.arg("--hdr-preferred");
+        if let Some(ref nits) = hdr_max_nits {
+            bridge_cmd.args(["--hdr-max-nits", nits]);
+        }
+    }
     children.push(bridge_cmd.spawn()?);
     wait_for_socket(&wayland_sock, Duration::from_secs(3))?;
 
