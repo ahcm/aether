@@ -4,7 +4,7 @@
 //! Verified against `/usr/include/vulkan/vulkan_core.h` (Vulkan 1.4 x86_64 ABI).
 
 use std::collections::HashMap;
-use std::ffi::{CStr, CString, c_char, c_void};
+use std::ffi::{CStr, CString, c_char, c_int, c_ulong, c_void};
 use std::io;
 use std::mem::{transmute, zeroed};
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd};
@@ -147,7 +147,10 @@ struct VkMemoryBarrier {
 
 unsafe extern "C" {
     fn poll(fds: *mut PollFd, nfds: usize, timeout: i32) -> i32;
+    fn ioctl(fd: c_int, req: c_ulong, ...) -> c_int;
 }
+
+const DMA_BUF_IOCTL_SYNC: c_ulong = (1u64 << 30) | (8u64 << 16) | ((b'b' as u64) << 8);
 
 /// Non-blocking check whether all kernel `dma_resv` exclusive write fences on a DMA-BUF
 /// have signaled (`poll(fd, POLLIN, 0) != 0`).
@@ -159,6 +162,15 @@ pub fn dmabuf_is_ready(fd: BorrowedFd<'_>) -> bool {
     };
     let rc = unsafe { poll(&mut pfd, 1, 0) };
     rc != 0
+}
+
+/// Returns true iff `fd` is a Linux kernel DMA-BUF (distinguishing linear DMA-BUFs from `memfd`).
+/// Uses a zero-flag `DMA_BUF_IOCTL_SYNC` probe: DMA-BUFs reject invalid flags with `EINVAL`
+/// without side effects, while `memfd`/tmpfs/regular fds return `ENOTTY`.
+pub fn is_dmabuf_fd(fd: BorrowedFd<'_>) -> bool {
+    let mut flags: u64 = 0;
+    let rc = unsafe { ioctl(fd.as_raw_fd(), DMA_BUF_IOCTL_SYNC, &mut flags as *mut u64) };
+    rc < 0 && io::Error::last_os_error().raw_os_error() == Some(22)
 }
 const VK_FILTER_NEAREST: i32 = 0;
 const VK_FILTER_LINEAR: i32 = 1;

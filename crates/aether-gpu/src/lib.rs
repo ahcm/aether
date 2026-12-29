@@ -11,7 +11,7 @@ use aether_wire::{ColorMeta, Rect};
 
 pub use vk_sys::{
     ExportedGpuTarget, GpuBorderRect, GpuKmsCompositor, GpuLayerSource, GpuSceneLayer,
-    VulkanDevice, VulkanDeviceInfo, VulkanLayer, dmabuf_is_ready,
+    VulkanDevice, VulkanDeviceInfo, VulkanLayer, dmabuf_is_ready, is_dmabuf_fd,
 };
 
 #[derive(Debug, Clone)]

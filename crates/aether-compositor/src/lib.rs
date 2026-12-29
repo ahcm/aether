@@ -17,7 +17,7 @@ use std::path::Path;
 
 use aether_gpu::{
     CompositeLayer, FrameRenderer, GpuBorderRect, GpuLayerSource, GpuSceneLayer, HybridRenderer,
-    VulkanDevice, dmabuf_is_ready,
+    VulkanDevice, dmabuf_is_ready, is_dmabuf_fd,
 };
 use aether_kms::{
     DisplayColorCaps, DmaBufDesc, DmaBufHeap, DmaBufPlane, FormatCaps, FormatModifierPair, fourcc,
@@ -174,6 +174,8 @@ struct LatchedSurface {
     last_damage: Option<Rect>,
     /// Retained buffer fd for zero-copy KMS direct scanout or deferred fallback readback.
     scanout_buffer: Option<ShmMemfd>,
+    /// True when `scanout_buffer` is a kernel DMA-BUF (including `modifier::LINEAR` GPU buffers).
+    is_dmabuf: bool,
     /// Deferred release fence held until KMS finishes scanning out this DMA-BUF.
     pending_release_fence: Option<SyncFence>,
 }
@@ -431,7 +433,7 @@ impl HeadlessCompositor {
             if inter.width == 0 || inter.height == 0 {
                 continue;
             }
-            let source = if l.buffer_format.modifier != modifier::LINEAR {
+            let source = if l.is_dmabuf {
                 let shm = l.scanout_buffer.as_ref()?;
                 GpuLayerSource::DmaBuf {
                     fd: shm.as_fd(),
@@ -596,10 +598,10 @@ impl HeadlessCompositor {
             if l.transform.rotation_deg != 0 || l.clip.is_some() {
                 return false;
             }
-            if l.buffer_format.modifier != modifier::LINEAR && l.scanout_buffer.is_none() {
+            if l.is_dmabuf && l.scanout_buffer.is_none() {
                 return false;
             }
-            if l.buffer_format.modifier == modifier::LINEAR && !l.pixels_valid {
+            if !l.is_dmabuf && !l.pixels_valid {
                 return false;
             }
         }
@@ -3856,9 +3858,11 @@ fn latch_surface_pending(
             && commit.transform.scale_y_fp16 == 65_536
             && commit.transform.rotation_deg == 0
             && commit.clip.is_none();
+        let is_dmabuf = commit.buffer.as_ref().is_some_and(|shm| {
+            commit.buffer_format.modifier != modifier::LINEAR || is_dmabuf_fd(shm.as_fd())
+        });
         let skip_gpu_direct = allow_gpu_direct_skip
-            && commit.buffer.is_some()
-            && commit.buffer_format.modifier != modifier::LINEAR
+            && is_dmabuf
             && commit.transform.rotation_deg == 0
             && commit.clip.is_none();
         let skip_cpu = skip_direct || skip_gpu_direct || (is_offscreen && commit.buffer.is_some());
@@ -3952,6 +3956,7 @@ fn latch_surface_pending(
             pixels_valid,
             last_damage: applied_damage,
             scanout_buffer: commit.buffer,
+            is_dmabuf,
             pending_release_fence,
         });
         surface.feedback.push_back(FeedbackEntry {
