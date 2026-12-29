@@ -953,7 +953,17 @@ impl WaylandClientSession {
         }
     }
 
-    fn maybe_send_enter_events(&mut self, wl_sid: u32) {
+    fn is_wl_surface_focused(&mut self, wl_sid: u32) -> bool {
+        let Some(h) = self.surfaces.get(&wl_sid).and_then(|s| s.aether_handle) else {
+            return false;
+        };
+        self.aether_cc
+            .get_surface_layout(h)
+            .map(|(_, focused)| focused)
+            .unwrap_or(false)
+    }
+
+    fn maybe_send_enter_events(&mut self, wl_sid: u32, check_keyboard_focus: bool) {
         if !self.outputs.is_empty() {
             let need_out = self
                 .surfaces
@@ -971,12 +981,18 @@ impl WaylandClientSession {
                 }
             }
         }
+        if !check_keyboard_focus {
+            return;
+        }
         let is_mapped_toplevel = self
             .surfaces
             .get(&wl_sid)
             .is_some_and(|s| s.mapped && s.is_managed_toplevel());
-        if is_mapped_toplevel {
+        if is_mapped_toplevel && self.is_wl_surface_focused(wl_sid) {
             self.ensure_keyboard_entered(wl_sid);
+            if let Some(x11_win) = self.surfaces.get(&wl_sid).and_then(|s| s.x11_window_id) {
+                self.xwm_out_cmds.push(XwmOutCmd::Focus(x11_win));
+            }
         }
     }
 
@@ -1394,42 +1410,49 @@ impl WaylandClientSession {
                         self.resolve_toplevel_wl_surface(deliv.target_surface_id)
                     {
                         if pressed || self.keyboard_entered_surface.is_none() {
-                            self.ensure_keyboard_entered(wl_sid);
+                            if self.keyboard_entered_surface != Some(wl_sid) {
+                                self.ensure_keyboard_entered(wl_sid);
+                                if let Some(x11_win) =
+                                    self.surfaces.get(&wl_sid).and_then(|s| s.x11_window_id)
+                                {
+                                    self.xwm_out_cmds.push(XwmOutCmd::Focus(x11_win));
+                                }
+                            }
                         }
                         if !pressed && self.keyboard_entered_surface != Some(wl_sid) {
                             // Surface already received wl_keyboard::leave which released its keys.
                             continue;
                         }
+                        let kbds = self.keyboards.clone();
+                        let serial = self.next_serial();
+                        let mut args = Vec::new();
+                        wl_put_u32(&mut args, serial);
+                        wl_put_u32(&mut args, now_ms);
+                        wl_put_u32(&mut args, keycode);
+                        wl_put_u32(&mut args, u32::from(pressed));
+                        for &(kid, _) in &kbds {
+                            self.send_event(kid, 3, &args);
+                        }
                         // Translate Aether modifier bits -> XKB mask (Shift=1, Ctrl=4, Mod1=8, Mod4=64, Mod5/AltGr=128).
-                            let altgr_bit = if self.altgr_is_mod5 { 128 } else { 8 };
-                            let xkb_mods = (if (modifiers & 1) != 0 { 1 } else { 0 })
-                                | (if (modifiers & 2) != 0 { 4 } else { 0 })
-                                | (if (modifiers & 4) != 0 { 8 } else { 0 })
-                                | (if (modifiers & 8) != 0 { 64 } else { 0 })
-                                | (if (modifiers & 16) != 0 { altgr_bit } else { 0 });
-                            let kbds = self.keyboards.clone();
-                            if xkb_mods != self.last_xkb_mods {
-                                self.last_xkb_mods = xkb_mods;
-                                let mser = self.next_serial();
-                                let mut m = Vec::new();
-                                wl_put_u32(&mut m, mser);
-                                wl_put_u32(&mut m, xkb_mods);
-                                wl_put_u32(&mut m, 0);
-                                wl_put_u32(&mut m, 0);
-                                wl_put_u32(&mut m, 0);
-                                for &(kid, _) in &kbds {
-                                    self.send_event(kid, 4, &m);
-                                }
-                            }
-                            let serial = self.next_serial();
-                            let mut args = Vec::new();
-                            wl_put_u32(&mut args, serial);
-                            wl_put_u32(&mut args, now_ms);
-                            wl_put_u32(&mut args, keycode);
-                            wl_put_u32(&mut args, u32::from(pressed));
+                        let altgr_bit = if self.altgr_is_mod5 { 128 } else { 8 };
+                        let xkb_mods = (if (modifiers & 1) != 0 { 1 } else { 0 })
+                            | (if (modifiers & 2) != 0 { 4 } else { 0 })
+                            | (if (modifiers & 4) != 0 { 8 } else { 0 })
+                            | (if (modifiers & 8) != 0 { 64 } else { 0 })
+                            | (if (modifiers & 16) != 0 { altgr_bit } else { 0 });
+                        if xkb_mods != self.last_xkb_mods {
+                            self.last_xkb_mods = xkb_mods;
+                            let mser = self.next_serial();
+                            let mut m = Vec::new();
+                            wl_put_u32(&mut m, mser);
+                            wl_put_u32(&mut m, xkb_mods);
+                            wl_put_u32(&mut m, 0);
+                            wl_put_u32(&mut m, 0);
+                            wl_put_u32(&mut m, 0);
                             for &(kid, _) in &kbds {
-                                self.send_event(kid, 3, &args);
+                                self.send_event(kid, 4, &m);
                             }
+                        }
                     }
                 }
             }
@@ -2141,7 +2164,7 @@ impl WaylandClientSession {
             // xdg_surface::ack_configure(serial)
             (WlObject::XdgSurface { wl_surface_id }, 4) => {
                 let _serial = wl_get_u32(payload, &mut off);
-                self.maybe_send_enter_events(wl_surface_id);
+                self.maybe_send_enter_events(wl_surface_id, false);
             }
             // xdg_toplevel::destroy()
             (WlObject::XdgToplevel { wl_surface_id, .. }, 0) => {
@@ -2355,13 +2378,19 @@ impl WaylandClientSession {
                         if self.surfaces.contains_key(&entered_wl) {
                             self.send_keyboard_enter_to(kid, entered_wl);
                         }
-                    } else if let Some(top_wl) = self
-                        .surfaces
-                        .iter()
-                        .find(|(_, s)| s.mapped && s.is_managed_toplevel() && !s.is_cursor)
-                        .map(|(&id, _)| id)
-                    {
-                        self.ensure_keyboard_entered(top_wl);
+                    } else {
+                        let candidates: Vec<u32> = self
+                            .surfaces
+                            .iter()
+                            .filter(|(_, s)| s.mapped && s.is_managed_toplevel() && !s.is_cursor)
+                            .map(|(&id, _)| id)
+                            .collect();
+                        for top_wl in candidates {
+                            if self.is_wl_surface_focused(top_wl) {
+                                self.ensure_keyboard_entered(top_wl);
+                                break;
+                            }
+                        }
                     }
                 }
             }
@@ -2686,6 +2715,7 @@ impl WaylandClientSession {
                         .surfaces
                         .get(&wl_sid)
                         .is_some_and(|s| s.mapped && s.is_managed_toplevel())
+                        && self.is_wl_surface_focused(wl_sid)
                     {
                         self.ensure_keyboard_entered(wl_sid);
                     }
@@ -3493,24 +3523,29 @@ impl WaylandClientSession {
             fmt_meta,
         );
 
-        let parent_wl = if let Some(s) = self.surfaces.get_mut(&wl_sid) {
+        let (was_mapped, parent_wl) = if let Some(s) = self.surfaces.get_mut(&wl_sid) {
+            let prev_mapped = s.mapped;
             s.mapped = true;
             // wl_buffer::release waits on release_fence (held while KMS scans out the buffer);
             // wl_surface::frame fires on compositor latch via poll_feedback.
             s.inflight_releases.push((buf_id, rel));
             s.inflight_frame_cbs.extend(frame_cbs);
-            s.parent_wl_surface
+            (prev_mapped, s.parent_wl_surface)
         } else {
-            None
+            (true, None)
         };
         if let Some(pid) = parent_wl {
-            if let Some(p) = self.surfaces.get_mut(&pid) {
+            let parent_was_mapped = if let Some(p) = self.surfaces.get_mut(&pid) {
+                let pm = p.mapped;
                 p.mapped = true;
-            }
-            self.maybe_send_enter_events(pid);
+                pm
+            } else {
+                true
+            };
+            self.maybe_send_enter_events(pid, !parent_was_mapped);
         }
 
-        self.maybe_send_enter_events(wl_sid);
+        self.maybe_send_enter_events(wl_sid, !was_mapped);
     }
 }
 

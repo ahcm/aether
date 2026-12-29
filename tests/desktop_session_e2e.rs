@@ -3087,3 +3087,245 @@ fn wayland_color_manager_v1_hdr10_metadata_and_10bit_dmabuf() {
     bg.join().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn wayland_background_commit_preserves_keyboard_focus() {
+    let pid = std::process::id();
+    let dir = std::env::temp_dir().join(format!("aether-bg-kbd-focus-{pid}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let comp_sock = dir.join("compositor.sock");
+    let broker_sock = dir.join("broker.sock");
+    let wl_sock = dir.join("wayland-0");
+
+    let (comp_ctrl, broker_ctrl) = SeqPacketStream::pair().unwrap();
+    let comp_listener = SeqPacketListener::bind(&comp_sock).unwrap();
+    let broker_listener = SeqPacketListener::bind(&broker_sock).unwrap();
+
+    let cfg = CompositorConfig::headless(640, 480);
+    let mut comp = HeadlessCompositor::new(cfg, Some(comp_listener), Some(comp_ctrl)).unwrap();
+    let mut broker = PolicyBroker::new(
+        Some(broker_listener),
+        Some(broker_ctrl),
+        PolicyConfig::default(),
+    )
+    .unwrap();
+
+    let (inj_tx, inj_rx) = std::sync::mpsc::channel::<aether_wire::InputEvent>();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_bg = stop.clone();
+    let bg = thread::spawn(move || {
+        while !stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
+            let _ = broker.poll_once();
+            let _ = comp.poll_once();
+            while let Ok(ev) = inj_rx.try_recv() {
+                comp.inject_hardware_input(ev);
+            }
+            if comp.has_pending_commits() || comp.is_dirty() {
+                comp.step_frame();
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+    });
+
+    let mut bridge = WaylandBridgeServer::bind(&wl_sock, &broker_sock, &comp_sock).unwrap();
+    let wl = UnixStreamFd::connect(&wl_sock).unwrap();
+    wl.set_nonblocking(true).unwrap();
+
+    // Bind wl_registry(2), wl_compositor(3), wl_shm(4), xdg_wm_base(5), wl_seat(6), wl_keyboard(7).
+    let mut a = Vec::new();
+    wl_put_u32(&mut a, 2);
+    wl.send_bytes(&wl_encode_msg(WL_DISPLAY_ID, 1, &a), &[]).unwrap();
+    let bind = |name: u32, iface: &str, ver: u32, id: u32| {
+        let mut p = Vec::new();
+        wl_put_u32(&mut p, name);
+        wl_put_str(&mut p, iface);
+        wl_put_u32(&mut p, ver);
+        wl_put_u32(&mut p, id);
+        wl.send_bytes(&wl_encode_msg(2, 0, &p), &[]).unwrap();
+    };
+    bind(1, "wl_compositor", 4, 3);
+    bind(2, "wl_shm", 1, 4);
+    bind(3, "xdg_wm_base", 2, 5);
+    bind(4, "wl_seat", 5, 6);
+    let mut a = Vec::new();
+    wl_put_u32(&mut a, 7);
+    wl.send_bytes(&wl_encode_msg(6, 1, &a), &[]).unwrap(); // wl_seat::get_keyboard(7)
+
+    // Shared 16x16 ARGB8888 SHM buffer (id=10).
+    let shm = ShmMemfd::create(16 * 16 * 4).unwrap();
+    let mut a = Vec::new();
+    wl_put_u32(&mut a, 9);
+    wl_put_i32(&mut a, (16 * 16 * 4) as i32);
+    wl.send_bytes(&wl_encode_msg(4, 0, &a), &[shm.as_fd()])
+        .unwrap();
+    let mut a = Vec::new();
+    wl_put_u32(&mut a, 10);
+    wl_put_i32(&mut a, 0);
+    wl_put_i32(&mut a, 16);
+    wl_put_i32(&mut a, 16);
+    wl_put_i32(&mut a, 64);
+    wl_put_u32(&mut a, 0);
+    wl.send_bytes(&wl_encode_msg(9, 0, &a), &[]).unwrap();
+
+    // Helper to create and map a managed toplevel (simulating two Xwayland windows in one session).
+    let create_toplevel = |surf_id: u32, xdg_id: u32, top_id: u32| {
+        let mut p = Vec::new();
+        wl_put_u32(&mut p, surf_id);
+        wl.send_bytes(&wl_encode_msg(3, 0, &p), &[]).unwrap(); // create_surface
+        let mut p = Vec::new();
+        wl_put_u32(&mut p, xdg_id);
+        wl_put_u32(&mut p, surf_id);
+        wl.send_bytes(&wl_encode_msg(5, 2, &p), &[]).unwrap(); // get_xdg_surface
+        let mut p = Vec::new();
+        wl_put_u32(&mut p, top_id);
+        wl.send_bytes(&wl_encode_msg(xdg_id, 1, &p), &[]).unwrap(); // get_toplevel
+        let mut p = Vec::new();
+        wl_put_u32(&mut p, 10);
+        wl_put_i32(&mut p, 0);
+        wl_put_i32(&mut p, 0);
+        wl.send_bytes(&wl_encode_msg(surf_id, 1, &p), &[]).unwrap(); // attach
+        wl.send_bytes(&wl_encode_msg(surf_id, 6, &[]), &[]).unwrap(); // commit
+    };
+
+    // Map background window A (surf=20), then foreground window B (surf=30).
+    create_toplevel(20, 21, 22);
+    for _ in 0..30 {
+        bridge.poll_once().unwrap();
+        thread::sleep(Duration::from_millis(5));
+    }
+    create_toplevel(30, 31, 32);
+
+    // Wait until compositor focuses surface B (30) and bridge emits wl_keyboard::enter(30).
+    let mut rx = Vec::new();
+    let mut tmp = [0u8; 4096];
+    let mut fds = Vec::new();
+    let mut entered_b = false;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        bridge.poll_once().unwrap();
+        if let Ok(n) = wl.recv_bytes(&mut tmp, &mut fds) {
+            if n > 0 {
+                rx.extend_from_slice(&tmp[..n]);
+                fds.clear();
+            }
+        }
+        while rx.len() >= 8 {
+            let oid = u32::from_le_bytes(rx[0..4].try_into().unwrap());
+            let w1 = u32::from_le_bytes(rx[4..8].try_into().unwrap());
+            let op = (w1 & 0xFFFF) as u16;
+            let sz = (w1 >> 16) as usize;
+            if rx.len() < sz {
+                break;
+            }
+            if oid == 7 && op == 1 && sz >= 16 {
+                let surf = u32::from_le_bytes(rx[12..16].try_into().unwrap());
+                if surf == 30 {
+                    entered_b = true;
+                }
+            }
+            rx.drain(..sz);
+        }
+        if entered_b {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(entered_b, "focused surface B (30) must receive wl_keyboard::enter");
+
+    // Hold key W (17) down on B, commit 3 background frames on A (20), then release W.
+    inj_tx
+        .send(aether_wire::InputEvent::Key {
+            keycode: 17,
+            modifiers: 0,
+            pressed: true,
+        })
+        .unwrap();
+    for _ in 0..3 {
+        let mut p = Vec::new();
+        wl_put_u32(&mut p, 10);
+        wl_put_i32(&mut p, 0);
+        wl_put_i32(&mut p, 0);
+        wl.send_bytes(&wl_encode_msg(20, 1, &p), &[]).unwrap();
+        wl.send_bytes(&wl_encode_msg(20, 6, &[]), &[]).unwrap();
+        for _ in 0..10 {
+            bridge.poll_once().unwrap();
+            thread::sleep(Duration::from_millis(3));
+        }
+    }
+    inj_tx
+        .send(aether_wire::InputEvent::Key {
+            keycode: 17,
+            modifiers: 0,
+            pressed: false,
+        })
+        .unwrap();
+
+    let mut kbd_events: Vec<(u16, Vec<u8>)> = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        bridge.poll_once().unwrap();
+        if let Ok(n) = wl.recv_bytes(&mut tmp, &mut fds) {
+            if n > 0 {
+                rx.extend_from_slice(&tmp[..n]);
+                fds.clear();
+            }
+        }
+        while rx.len() >= 8 {
+            let oid = u32::from_le_bytes(rx[0..4].try_into().unwrap());
+            let w1 = u32::from_le_bytes(rx[4..8].try_into().unwrap());
+            let op = (w1 & 0xFFFF) as u16;
+            let sz = (w1 >> 16) as usize;
+            if rx.len() < sz {
+                break;
+            }
+            if oid == 7 {
+                kbd_events.push((op, rx[8..sz].to_vec()));
+            }
+            rx.drain(..sz);
+        }
+        let saw_release = kbd_events.iter().any(|(op, p)| {
+            *op == 3
+                && p.len() >= 16
+                && u32::from_le_bytes(p[8..12].try_into().unwrap()) == 17
+                && u32::from_le_bytes(p[12..16].try_into().unwrap()) == 0
+        });
+        if saw_release {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    let spurious_leave = kbd_events.iter().any(|(op, _)| *op == 2);
+    let spurious_enter_a = kbd_events.iter().any(|(op, p)| {
+        *op == 1 && p.len() >= 8 && u32::from_le_bytes(p[4..8].try_into().unwrap()) == 20
+    });
+    let saw_press = kbd_events.iter().any(|(op, p)| {
+        *op == 3
+            && p.len() >= 16
+            && u32::from_le_bytes(p[8..12].try_into().unwrap()) == 17
+            && u32::from_le_bytes(p[12..16].try_into().unwrap()) == 1
+    });
+    let saw_release = kbd_events.iter().any(|(op, p)| {
+        *op == 3
+            && p.len() >= 16
+            && u32::from_le_bytes(p[8..12].try_into().unwrap()) == 17
+            && u32::from_le_bytes(p[12..16].try_into().unwrap()) == 0
+    });
+    assert!(
+        !spurious_leave,
+        "background surface commit must never trigger wl_keyboard::leave on focused surface"
+    );
+    assert!(
+        !spurious_enter_a,
+        "background surface commit must never steal wl_keyboard::enter"
+    );
+    assert!(saw_press && saw_release, "focused surface must receive press and release cleanly");
+
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    drop(wl);
+    drop(bridge);
+    bg.join().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
