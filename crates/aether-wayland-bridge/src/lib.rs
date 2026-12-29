@@ -411,7 +411,7 @@ struct WlSurfaceState {
     pending_buffer: Option<u32>,
     pending_buffer_changed: bool,
     pending_damage: Option<Rect>,
-    pending_frame_cb: Option<u32>,
+    pending_frame_cbs: Vec<u32>,
     color_meta: ColorMeta,
     /// In-flight buffer releases awaiting compositor release_fence (held across KMS direct scanout).
     inflight_releases: Vec<(u32, SyncFence)>,
@@ -876,11 +876,17 @@ impl WaylandClientSession {
             Stratum::Normal
         };
         if let Ok((h, sid)) = self.aether_cc.create_surface(self.aether_surf_cap, stratum) {
-            if let Some(s) = self.surfaces.get_mut(&wl_sid) {
+            let want_fs = if let Some(s) = self.surfaces.get_mut(&wl_sid) {
                 s.aether_handle = Some(h);
                 s.aether_surface_id = Some(sid);
-            }
+                s.fullscreen
+            } else {
+                false
+            };
             self.aether_to_wl_surface.insert(sid, wl_sid);
+            if want_fs {
+                let _ = self.aether_cc.set_surface_fullscreen(h, true);
+            }
             return Some(h);
         }
         None
@@ -1672,8 +1678,8 @@ impl WaylandClientSession {
                             wl_put_u32(&mut a, feat);
                             self.send_event(new_id, 1, &a);
                         }
-                        // opcode 2: supported_tf_named (2=gamma22, 5=ext_linear, 9=srgb, 11=st2084_pq, 13=hlg)
-                        for tf in [2u32, 5, 9, 11, 13] {
+                        // opcode 2: supported_tf_named (1=bt1886, 2=gamma22, 5=ext_linear, 9=srgb, 11=st2084_pq, 13=hlg)
+                        for tf in [1u32, 2, 5, 9, 11, 13] {
                             let mut a = Vec::new();
                             wl_put_u32(&mut a, tf);
                             self.send_event(new_id, 2, &a);
@@ -1729,7 +1735,7 @@ impl WaylandClientSession {
                             pending_buffer: None,
                             pending_buffer_changed: false,
                             pending_damage: None,
-                            pending_frame_cb: None,
+                            pending_frame_cbs: Vec::new(),
                             color_meta: ColorMeta::default(),
                             inflight_releases: Vec::new(),
                             inflight_frame_cbs: Vec::new(),
@@ -1991,7 +1997,7 @@ impl WaylandClientSession {
             (WlObject::Surface, 3) => {
                 if let Some(cb_id) = wl_get_u32(payload, &mut off) {
                     if let Some(surf) = self.surfaces.get_mut(&obj_id) {
-                        surf.pending_frame_cb = Some(cb_id);
+                        surf.pending_frame_cbs.push(cb_id);
                     }
                 }
             }
@@ -2124,21 +2130,31 @@ impl WaylandClientSession {
             // xdg_toplevel::set_fullscreen(output)
             (WlObject::XdgToplevel { wl_surface_id, .. }, 11) => {
                 let _out = wl_get_u32(payload, &mut off);
-                let cur_tile = self.surfaces.get_mut(&wl_surface_id).and_then(|s| {
+                let aether_h = self.surfaces.get_mut(&wl_surface_id).and_then(|s| {
                     s.fullscreen = true;
-                    s.last_tile_size
+                    s.aether_handle
                 });
-                // Use the actual WM tile size when tiled so set_fullscreen never fights aether-shelld
-                // in a 20Hz resize loop; fall back to full output only before tiling assigns a rect.
-                let cfg_size = cur_tile.unwrap_or((self.output_width, self.output_height));
-                self.send_toplevel_configure(wl_surface_id, Some(cfg_size));
+                if let Some(h) = aether_h {
+                    let _ = self.aether_cc.set_surface_fullscreen(h, true);
+                }
+                self.send_toplevel_configure(
+                    wl_surface_id,
+                    Some((self.output_width, self.output_height)),
+                );
             }
             // xdg_toplevel::unset_fullscreen()
             (WlObject::XdgToplevel { wl_surface_id, .. }, 12) => {
-                let prev_tile = self.surfaces.get_mut(&wl_surface_id).and_then(|s| {
-                    s.fullscreen = false;
-                    s.last_tile_size
-                });
+                let (prev_tile, aether_h) = self
+                    .surfaces
+                    .get_mut(&wl_surface_id)
+                    .map(|s| {
+                        s.fullscreen = false;
+                        (s.last_tile_size, s.aether_handle)
+                    })
+                    .unwrap_or((None, None));
+                if let Some(h) = aether_h {
+                    let _ = self.aether_cc.set_surface_fullscreen(h, false);
+                }
                 self.send_toplevel_configure(wl_surface_id, prev_tile);
             }
             // zxdg_toplevel_decoration_v1::destroy()
@@ -2847,10 +2863,12 @@ impl WaylandClientSession {
                 self.send_delete_id(obj_id);
             }
             // wp_color_management_output_v1::get_image_description(image_description)
+            // Report SDR container with HDR10 target volume so SDR apps stay in SDR (avoiding
+            // unneeded HDMI mode switches) while HDR apps still see 1000-nit BT.2020 capability.
             (WlObject::ColorManagementOutput, 1) => {
                 if let Some(desc_id) = wl_get_u32(payload, &mut off) {
                     let meta = ColorMeta {
-                        color_space: ColorSpace::Bt2020Pq,
+                        color_space: ColorSpace::Srgb,
                         max_luminance_nits: 1000,
                         sdr_white_nits: 203,
                     };
@@ -2893,7 +2911,7 @@ impl WaylandClientSession {
             (WlObject::ColorManagementSurfaceFeedback { .. }, 1 | 2) => {
                 if let Some(desc_id) = wl_get_u32(payload, &mut off) {
                     let meta = ColorMeta {
-                        color_space: ColorSpace::Bt2020Pq,
+                        color_space: ColorSpace::Srgb,
                         max_luminance_nits: 1000,
                         sdr_white_nits: 203,
                     };
@@ -3047,8 +3065,17 @@ impl WaylandClientSession {
         wl_put_u32(&mut lum, max_lum);
         wl_put_u32(&mut lum, ref_lum);
         self.send_event(info_id, 6, &lum);
-        // opcode 7: target_primaries(8 ints)
-        self.send_event(info_id, 7, &p_args);
+        // opcode 7: target_primaries(8 ints) — advertise BT.2020 wide target gamut for HDR capability.
+        let target_primaries = if meta.max_luminance_nits >= 400 {
+            [708_000i32, 292_000, 170_000, 797_000, 131_000, 46_000, 312_700, 329_000]
+        } else {
+            primaries
+        };
+        let mut tp_args = Vec::with_capacity(32);
+        for v in target_primaries {
+            wl_put_i32(&mut tp_args, v);
+        }
+        self.send_event(info_id, 7, &tp_args);
         // opcode 8: target_luminance(min_lum, max_lum)
         let mut tlum = Vec::new();
         wl_put_u32(&mut tlum, min_lum);
@@ -3137,16 +3164,19 @@ impl WaylandClientSession {
             return;
         };
         if is_cursor {
-            let (buf_id, frame_cb) = {
+            let (buf_id, frame_cbs) = {
                 let s = self.surfaces.get_mut(&wl_sid).unwrap();
-                (s.pending_buffer.take(), s.pending_frame_cb.take())
+                (
+                    s.pending_buffer.take(),
+                    std::mem::take(&mut s.pending_frame_cbs),
+                )
             };
             if let Some(bid) = buf_id {
                 if self.objects.contains_key(&bid) {
                     self.send_event(bid, 0, &[]); // wl_buffer::release
                 }
             }
-            if let Some(cb_id) = frame_cb {
+            for cb_id in frame_cbs {
                 let mut args = Vec::new();
                 wl_put_u32(&mut args, self.time_ms());
                 self.send_event(cb_id, 0, &args);
@@ -3187,18 +3217,18 @@ impl WaylandClientSession {
                     }
                 }
             }
-            // Buffer-less commit: send xdg_surface configure while unmapped and fire any frame callback.
-            let (need_cfg, frame_cb) = {
+            // Buffer-less commit: send xdg_surface configure while unmapped and fire any frame callbacks.
+            let (need_cfg, frame_cbs) = {
                 let s = self.surfaces.get_mut(&wl_sid).unwrap();
                 (
                     s.xdg_toplevel_id.is_some() && !s.mapped,
-                    s.pending_frame_cb.take(),
+                    std::mem::take(&mut s.pending_frame_cbs),
                 )
             };
             if need_cfg {
                 self.send_toplevel_configure(wl_sid, None);
             }
-            if let Some(cb_id) = frame_cb {
+            for cb_id in frame_cbs {
                 let mut args = Vec::new();
                 wl_put_u32(&mut args, self.time_ms());
                 self.send_event(cb_id, 0, &args);
@@ -3286,7 +3316,7 @@ impl WaylandClientSession {
             pos_x,
             pos_y,
             damage,
-            frame_cb,
+            frame_cbs,
             buf_scale,
             tile_bounds,
             vp_src,
@@ -3313,7 +3343,7 @@ impl WaylandClientSession {
                 px,
                 py,
                 dmg,
-                s.pending_frame_cb.take(),
+                std::mem::take(&mut s.pending_frame_cbs),
                 s.buffer_scale.max(1),
                 s.last_tile_size,
                 s.viewport_src,
@@ -3431,9 +3461,7 @@ impl WaylandClientSession {
             // wl_buffer::release waits on release_fence (held while KMS scans out the buffer);
             // wl_surface::frame fires on compositor latch via poll_feedback.
             s.inflight_releases.push((buf_id, rel));
-            if let Some(cb_id) = frame_cb {
-                s.inflight_frame_cbs.push(cb_id);
-            }
+            s.inflight_frame_cbs.extend(frame_cbs);
             s.parent_wl_surface
         } else {
             None

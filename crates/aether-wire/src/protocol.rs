@@ -128,6 +128,7 @@ pub struct SurfaceInfo {
     pub pos_x: i32,
     pub pos_y: i32,
     pub focused: bool,
+    pub fullscreen_requested: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -876,6 +877,10 @@ pub enum CompositorMsg {
         rect: Option<Rect>,
         focused: bool,
     },
+    SetSurfaceFullscreen {
+        surface_handle: Handle,
+        fullscreen: bool,
+    },
     Error {
         code: ErrorCode,
         message: String,
@@ -1136,6 +1141,7 @@ impl CompositorMsg {
                     enc.put_i32(s.pos_x);
                     enc.put_i32(s.pos_y);
                     enc.put_bool(s.focused);
+                    enc.put_bool(s.fullscreen_requested);
                 }
                 128u16
             }
@@ -1198,6 +1204,14 @@ impl CompositorMsg {
                 }
                 enc.put_bool(*focused);
                 136u16
+            }
+            Self::SetSurfaceFullscreen {
+                surface_handle,
+                fullscreen,
+            } => {
+                enc.put_u32(surface_handle.0);
+                enc.put_bool(*fullscreen);
+                137u16
             }
             Self::Error { code, message } => {
                 enc.put_u16(*code as u16);
@@ -1407,6 +1421,7 @@ impl CompositorMsg {
                     let pos_x = dec.get_i32()?;
                     let pos_y = dec.get_i32()?;
                     let focused = dec.get_bool()?;
+                    let fullscreen_requested = dec.get_bool()?;
                     surfaces.push(SurfaceInfo {
                         surface_id,
                         stratum,
@@ -1416,6 +1431,7 @@ impl CompositorMsg {
                         pos_x,
                         pos_y,
                         focused,
+                        fullscreen_requested,
                     });
                 }
                 Self::SurfaceList { surfaces }
@@ -1474,6 +1490,10 @@ impl CompositorMsg {
                 let focused = dec.get_bool()?;
                 Self::SurfaceLayout { rect, focused }
             }
+            137 => Self::SetSurfaceFullscreen {
+                surface_handle: Handle(dec.get_u32()?),
+                fullscreen: dec.get_bool()?,
+            },
             other => {
                 return Err(WireError::InvalidDiscriminant(
                     "CompositorMsg",

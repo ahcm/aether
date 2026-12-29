@@ -193,6 +193,7 @@ struct SurfaceState {
     parent: Option<u64>,
     z_index: i32,
     sync_with_parent: bool,
+    fullscreen_requested: bool,
     layout_override: Option<Rect>,
     direct_scanout_rejected: bool,
     last_rejected_modifier: u64,
@@ -2477,6 +2478,7 @@ impl HeadlessCompositor {
                         parent: None,
                         z_index: 0,
                         sync_with_parent: false,
+                        fullscreen_requested: false,
                         layout_override: None,
                         direct_scanout_rejected: false,
                         last_rejected_modifier: modifier::INVALID,
@@ -2590,6 +2592,7 @@ impl HeadlessCompositor {
                         parent: Some(parent_id),
                         z_index,
                         sync_with_parent,
+                        fullscreen_requested: false,
                         layout_override: None,
                         direct_scanout_rejected: false,
                         last_rejected_modifier: modifier::INVALID,
@@ -3175,6 +3178,7 @@ impl HeadlessCompositor {
                             pos_x,
                             pos_y,
                             focused: self.focused_surface_id == Some(self.root_surface_id(s.id)),
+                            fullscreen_requested: s.fullscreen_requested,
                         }
                     })
                     .collect();
@@ -3409,6 +3413,35 @@ impl HeadlessCompositor {
                     },
                     Vec::new(),
                 )
+            }
+
+            CompositorMsg::SetSurfaceFullscreen {
+                surface_handle,
+                fullscreen,
+            } => {
+                let Some(&ClientObject::Surface { surface_id }) =
+                    self.conns[conn_idx].handles.get(surface_handle)
+                else {
+                    return (
+                        CompositorMsg::Error {
+                            code: ErrorCode::Unauthorized,
+                            message: "invalid surface handle".to_owned(),
+                        },
+                        Vec::new(),
+                    );
+                };
+                if let Some(surf) = self.surfaces.get_mut(&surface_id) {
+                    surf.fullscreen_requested = fullscreen;
+                    (CompositorMsg::Ok, Vec::new())
+                } else {
+                    (
+                        CompositorMsg::Error {
+                            code: ErrorCode::NotFound,
+                            message: "surface not found".to_owned(),
+                        },
+                        Vec::new(),
+                    )
+                }
             }
 
             _ => (
@@ -4173,6 +4206,7 @@ mod tests {
             parent: None,
             z_index: 0,
             sync_with_parent: false,
+            fullscreen_requested: false,
             layout_override: None,
             direct_scanout_rejected: false,
             last_rejected_modifier: 0,

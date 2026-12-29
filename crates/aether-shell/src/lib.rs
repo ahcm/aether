@@ -62,6 +62,7 @@ pub struct MasterStackTiler {
     pub workspaces: [WorkspaceState; WORKSPACE_COUNT],
     window_ws: HashMap<u64, usize>,
     last_window_dims: HashMap<u64, (u32, u32)>,
+    window_fs_req: HashMap<u64, bool>,
     pub master_ratio_pct: u32,
     pub monocle: bool,
     pub fullscreen: bool,
@@ -82,6 +83,7 @@ impl MasterStackTiler {
             workspaces: std::array::from_fn(|_| WorkspaceState::default()),
             window_ws: HashMap::new(),
             last_window_dims: HashMap::new(),
+            window_fs_req: HashMap::new(),
             master_ratio_pct: 50,
             monocle: false,
             fullscreen: false,
@@ -121,8 +123,18 @@ impl MasterStackTiler {
             .map(|s| s.surface_id);
 
         // Remove closed windows from all workspaces and metadata maps.
+        let closed_fs_ws: Vec<usize> = self
+            .window_fs_req
+            .iter()
+            .filter(|&(id, &was_fs)| was_fs && !live.contains(id))
+            .filter_map(|(id, _)| self.window_ws.get(id).copied())
+            .collect();
         self.window_ws.retain(|id, _| live.contains(id));
         self.last_window_dims.retain(|id, _| live.contains(id));
+        self.window_fs_req.retain(|id, _| live.contains(id));
+        for ws_idx in closed_fs_ws {
+            self.workspaces[ws_idx].fullscreen = false;
+        }
         for ws in &mut self.workspaces {
             ws.order.retain(|id| live.contains(id));
             if ws.focused.is_some_and(|f| !ws.order.contains(&f)) {
@@ -156,6 +168,27 @@ impl MasterStackTiler {
         }
         if ws.order.is_empty() {
             ws.fullscreen = false;
+        }
+
+        // Honor client fullscreen requests (e.g., `mpv --fullscreen`, `xdg_toplevel::set_fullscreen`).
+        for s in surfaces {
+            if s.stratum != Stratum::Normal || s.parent_id.is_some() {
+                continue;
+            }
+            let prev = self.window_fs_req.insert(s.surface_id, s.fullscreen_requested);
+            let was_fs = prev.unwrap_or(false);
+            if s.fullscreen_requested && !was_fs {
+                if let Some(&ws_idx) = self.window_ws.get(&s.surface_id) {
+                    self.workspaces[ws_idx].focused = Some(s.surface_id);
+                    self.workspaces[ws_idx].fullscreen = true;
+                }
+            } else if !s.fullscreen_requested && was_fs {
+                if let Some(&ws_idx) = self.window_ws.get(&s.surface_id) {
+                    if self.workspaces[ws_idx].focused == Some(s.surface_id) {
+                        self.workspaces[ws_idx].fullscreen = false;
+                    }
+                }
+            }
         }
         self.sync_active_fields();
     }
@@ -720,6 +753,7 @@ mod tests {
                 pos_x: 0,
                 pos_y: 0,
                 focused: false,
+                fullscreen_requested: false,
             },
             SurfaceInfo {
                 surface_id: 2,
@@ -730,6 +764,7 @@ mod tests {
                 pos_x: 0,
                 pos_y: 0,
                 focused: true,
+                fullscreen_requested: false,
             },
             SurfaceInfo {
                 surface_id: 3,
@@ -740,6 +775,7 @@ mod tests {
                 pos_x: 0,
                 pos_y: 0,
                 focused: false,
+                fullscreen_requested: false,
             },
             SurfaceInfo {
                 surface_id: 4,
@@ -750,6 +786,7 @@ mod tests {
                 pos_x: 0,
                 pos_y: 0,
                 focused: false,
+                fullscreen_requested: false,
             },
         ];
 
@@ -783,6 +820,7 @@ mod tests {
                 pos_x: 0,
                 pos_y: 0,
                 focused: false,
+                fullscreen_requested: false,
             },
             SurfaceInfo {
                 surface_id: 20,
@@ -793,6 +831,7 @@ mod tests {
                 pos_x: 0,
                 pos_y: 0,
                 focused: true,
+                fullscreen_requested: false,
             },
             SurfaceInfo {
                 surface_id: 30,
@@ -803,6 +842,7 @@ mod tests {
                 pos_x: 0,
                 pos_y: 0,
                 focused: false,
+                fullscreen_requested: false,
             },
         ];
         tiler.sync_windows(&surfaces);
@@ -870,6 +910,7 @@ mod tests {
             pos_x: 0,
             pos_y: 0,
             focused: false,
+            fullscreen_requested: false,
         };
 
         // Map two windows on Workspace 1 (index 0).
@@ -942,5 +983,20 @@ mod tests {
         );
         let corner_px = u32::from_le_bytes(bar[(2 * 1280 + 2) * 4..(2 * 1280 + 2) * 4 + 4].try_into().unwrap());
         assert_eq!(corner_px, STATUS_BAR_BG);
+
+        // Client fullscreen request (e.g. mpv --fullscreen) automatically activates fullscreen and
+        // unsetting or closing restores tiled mode.
+        let mut fs_surfs = vec![mk(1, 1908, 2096), SurfaceInfo { fullscreen_requested: true, ..mk(4, 3840, 2160) }];
+        tiler.sync_windows(&fs_surfs);
+        assert!(tiler.fullscreen);
+        assert_eq!(tiler.focused, Some(4));
+        let fs_plan = tiler.compute_layout(&fs_surfs);
+        assert_eq!(
+            fs_plan.iter().find(|(id, _)| *id == 4).unwrap().1,
+            Rect { x: 0, y: 0, width: 3840, height: 2160 }
+        );
+        fs_surfs[1].fullscreen_requested = false;
+        tiler.sync_windows(&fs_surfs);
+        assert!(!tiler.fullscreen);
     }
 }

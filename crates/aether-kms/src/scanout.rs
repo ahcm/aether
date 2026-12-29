@@ -9,8 +9,9 @@ use aether_wire::Rect;
 
 use crate::dmabuf::fourcc;
 use crate::drm_sys::{
-    DRM_CAP_CURSOR_HEIGHT, DRM_CAP_CURSOR_WIDTH, DRM_CLIENT_CAP_UNIVERSAL_PLANES,
-    DRM_MODE_CONNECTED, DRM_MODE_OBJECT_CONNECTOR, DRM_MODE_OBJECT_CRTC, DRM_MODE_TYPE_PREFERRED,
+    DRM_CAP_CURSOR_HEIGHT, DRM_CAP_CURSOR_WIDTH, DRM_CLIENT_CAP_ATOMIC,
+    DRM_CLIENT_CAP_UNIVERSAL_PLANES, DRM_MODE_ATOMIC_ALLOW_MODESET, DRM_MODE_CONNECTED,
+    DRM_MODE_OBJECT_CONNECTOR, DRM_MODE_OBJECT_CRTC, DRM_MODE_TYPE_PREFERRED,
     DrmHdrOutputMetadata, DrmModeCrtc, DrmModeModeInfo, DrmNode, DumbBufferMap,
 };
 
@@ -78,6 +79,7 @@ pub struct KmsScanoutSink {
     gpu_fbs: Option<[ImportedFb; 2]>,
     gpu_front_slot: Option<usize>,
     hw_cursor: Option<HwCursor>,
+    atomic_capable: bool,
     modeset_done: bool,
     connector_disconnected: bool,
     hotplug_pending: bool,
@@ -173,6 +175,7 @@ impl KmsScanoutSink {
     pub fn open_with_refresh(card_path: &Path, preferred_hz: Option<u32>) -> io::Result<Self> {
         let node = DrmNode::open(card_path)?;
         let _ = node.set_client_cap(DRM_CLIENT_CAP_UNIVERSAL_PLANES, 1);
+        let atomic_capable = node.set_client_cap(DRM_CLIENT_CAP_ATOMIC, 1).is_ok();
 
         let (crtcs, conns, _encs) = node.get_resources()?;
         let mut selected: Option<(u32, u32, DrmModeModeInfo, u32, u32, Vec<u32>)> = None;
@@ -327,6 +330,7 @@ impl KmsScanoutSink {
             gpu_fbs: None,
             gpu_front_slot: None,
             hw_cursor,
+            atomic_capable,
             modeset_done: false,
             connector_disconnected: false,
             hotplug_pending: false,
@@ -415,6 +419,8 @@ impl KmsScanoutSink {
     }
 
     /// Toggles HDMI/DP HDR10 (BT.2020 + SMPTE ST.2084 PQ) output metadata on the connector.
+    /// Commits `Colorspace` and `HDR_OUTPUT_METADATA` in a single atomic KMS transaction when
+    /// supported so the display executes one HDMI InfoFrame transition instead of blanking twice.
     /// Returns `Ok(true)` if the state changed, `Ok(false)` if unchanged or unsupported.
     pub fn set_hdr_enabled(&mut self, enable: bool, max_nits: u32) -> io::Result<bool> {
         let Some(meta_pid) = self.hdr_meta_prop_id else {
@@ -428,62 +434,87 @@ impl KmsScanoutSink {
             return Ok(false);
         }
         if enable {
-            if let Some(pid) = self.max_bpc_prop_id {
-                let _ = self.node.set_object_property(
-                    self.connector_id,
-                    DRM_MODE_OBJECT_CONNECTOR,
-                    pid,
-                    10,
-                );
-            }
+            let meta = DrmHdrOutputMetadata::hdr10_bt2020(target_nits).to_bytes();
+            let blob_id = self.node.create_property_blob(&meta)?;
+            let mut props = Vec::with_capacity(2);
+            let mut vals = Vec::with_capacity(2);
             if let (Some(cs_pid), Some(bt2020)) =
                 (self.colorspace_prop_id, self.colorspace_bt2020_rgb)
             {
-                self.node.set_object_property(
-                    self.connector_id,
-                    DRM_MODE_OBJECT_CONNECTOR,
-                    cs_pid,
-                    bt2020,
-                )?;
+                props.push(cs_pid);
+                vals.push(bt2020);
             }
-            let meta = DrmHdrOutputMetadata::hdr10_bt2020(target_nits).to_bytes();
-            let blob_id = self.node.create_property_blob(&meta)?;
-            if let Err(e) = self.node.set_object_property(
-                self.connector_id,
-                DRM_MODE_OBJECT_CONNECTOR,
-                meta_pid,
-                u64::from(blob_id),
-            ) {
-                let _ = self.node.destroy_property_blob(blob_id);
-                return Err(e);
+            props.push(meta_pid);
+            vals.push(u64::from(blob_id));
+
+            let atomic_ok = self.atomic_capable
+                && self
+                    .node
+                    .mode_atomic(
+                        DRM_MODE_ATOMIC_ALLOW_MODESET,
+                        &[self.connector_id],
+                        &[props.len() as u32],
+                        &props,
+                        &vals,
+                    )
+                    .is_ok();
+            if !atomic_ok {
+                for (&pid, &val) in props.iter().zip(vals.iter()) {
+                    if let Err(e) = self.node.set_object_property(
+                        self.connector_id,
+                        DRM_MODE_OBJECT_CONNECTOR,
+                        pid,
+                        val,
+                    ) {
+                        let _ = self.node.destroy_property_blob(blob_id);
+                        return Err(e);
+                    }
+                }
             }
             if let Some(old) = self.hdr_blob_id.replace(blob_id) {
                 let _ = self.node.destroy_property_blob(old);
             }
             self.hdr_enabled = true;
             self.hdr_max_nits = target_nits;
+            self.last_modeset_at = Instant::now();
             Ok(true)
         } else {
-            let _ = self.node.set_object_property(
-                self.connector_id,
-                DRM_MODE_OBJECT_CONNECTOR,
-                meta_pid,
-                0,
-            );
+            let mut props = Vec::with_capacity(2);
+            let mut vals = Vec::with_capacity(2);
+            props.push(meta_pid);
+            vals.push(0);
             if let (Some(cs_pid), Some(def_val)) =
                 (self.colorspace_prop_id, self.colorspace_default)
             {
-                let _ = self.node.set_object_property(
-                    self.connector_id,
-                    DRM_MODE_OBJECT_CONNECTOR,
-                    cs_pid,
-                    def_val,
-                );
+                props.push(cs_pid);
+                vals.push(def_val);
+            }
+            let atomic_ok = self.atomic_capable
+                && self
+                    .node
+                    .mode_atomic(
+                        DRM_MODE_ATOMIC_ALLOW_MODESET,
+                        &[self.connector_id],
+                        &[props.len() as u32],
+                        &props,
+                        &vals,
+                    )
+                    .is_ok();
+            if !atomic_ok {
+                for (&pid, &val) in props.iter().zip(vals.iter()) {
+                    let _ = self.node.set_object_property(
+                        self.connector_id,
+                        DRM_MODE_OBJECT_CONNECTOR,
+                        pid,
+                        val,
+                    );
+                }
             }
             if let Some(old) = self.hdr_blob_id.take() {
                 let _ = self.node.destroy_property_blob(old);
             }
             self.hdr_enabled = false;
+            self.last_modeset_at = Instant::now();
             Ok(true)
         }
     }

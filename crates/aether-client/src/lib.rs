@@ -769,6 +769,30 @@ impl CompositorClient {
             _ => Err(ClientError::UnexpectedReply("GetSurfaceLayout")),
         }
     }
+
+    pub fn set_surface_fullscreen(
+        &mut self,
+        surface_handle: Handle,
+        fullscreen: bool,
+    ) -> Result<(), ClientError> {
+        match self
+            .roundtrip(
+                &CompositorMsg::SetSurfaceFullscreen {
+                    surface_handle,
+                    fullscreen,
+                },
+                &[],
+            )?
+            .0
+        {
+            CompositorMsg::Ok => Ok(()),
+            CompositorMsg::Error { code, message } => Err(ClientError::Denied {
+                code,
+                reason: message,
+            }),
+            _ => Err(ClientError::UnexpectedReply("SetSurfaceFullscreen")),
+        }
+    }
 }
 
 /// Allocates a `ShmMemfd` filled with a solid ARGB8888 color.
