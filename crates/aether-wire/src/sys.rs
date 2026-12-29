@@ -883,10 +883,16 @@ impl UeventMonitor {
                 break;
             }
             let pkt = &buf[..n as usize];
-            if pkt
-                .split(|&b| b == 0)
-                .any(|field| field == b"SUBSYSTEM=drm" || field == b"HOTPLUG=1")
-            {
+            let mut is_drm = false;
+            let mut is_hotplug = false;
+            for field in pkt.split(|&b| b == 0) {
+                if field == b"SUBSYSTEM=drm" {
+                    is_drm = true;
+                } else if field == b"HOTPLUG=1" {
+                    is_hotplug = true;
+                }
+            }
+            if is_drm && is_hotplug {
                 saw_drm = true;
             }
         }

@@ -3,6 +3,7 @@
 use std::io;
 use std::os::fd::BorrowedFd;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use aether_wire::Rect;
 
@@ -80,6 +81,7 @@ pub struct KmsScanoutSink {
     modeset_done: bool,
     connector_disconnected: bool,
     hotplug_pending: bool,
+    last_modeset_at: Instant,
 }
 
 fn union_rect(a: Option<Rect>, b: Rect) -> Option<Rect> {
@@ -328,6 +330,7 @@ impl KmsScanoutSink {
             modeset_done: false,
             connector_disconnected: false,
             hotplug_pending: false,
+            last_modeset_at: Instant::now(),
         })
     }
 
@@ -526,7 +529,7 @@ impl KmsScanoutSink {
         self.probe_and_recover(self.hotplug_pending)
     }
 
-    fn probe_and_recover(&mut self, force_retrain: bool) -> bool {
+    fn probe_and_recover(&mut self, from_uevent: bool) -> bool {
         let Ok((conn, modes, _)) = self.node.get_connector(self.connector_id) else {
             return false;
         };
@@ -538,9 +541,22 @@ impl KmsScanoutSink {
             self.buf_dirty = [None, None];
             return false;
         }
-        if !force_retrain && !self.connector_disconnected && self.modeset_done {
-            return false;
+        let link_bad = self
+            .node
+            .find_object_property(self.connector_id, DRM_MODE_OBJECT_CONNECTOR, "link-status")
+            .ok()
+            .flatten()
+            .is_some_and(|(_, v)| v != 0);
+        let was_down = self.connector_disconnected || !self.modeset_done;
+        if !was_down && !link_bad {
+            // Suppress self-triggered HOTPLUG=1 uevents emitted by NVIDIA DRM right after our own
+            // SetCrtc modeset (preventing an infinite blank/re-enable loop).
+            if !from_uevent || self.last_modeset_at.elapsed() < Duration::from_secs(2) {
+                self.hotplug_pending = false;
+                return false;
+            }
         }
+        let force_retrain = from_uevent && self.modeset_done;
         // Re-check vrr_capable after EDID refresh (e.g. user toggled VRR in TV OSD).
         self.vrr_capable = self
             .node
@@ -572,9 +588,9 @@ impl KmsScanoutSink {
             (Some(s), Some(fbs)) => fbs[s & 1].fb_id,
             _ => self.buffers[self.front_idx].fb_id,
         };
-        // Briefly blank CRTC on hotplug retrain so NVIDIA DRM executes a full HDMI FRL / DP
+        // Briefly blank CRTC on external hotplug retrain so NVIDIA DRM executes a full HDMI FRL / DP
         // link retrain rather than eliding an identical (fb_id, mode) SetCrtc call.
-        if force_retrain && self.modeset_done {
+        if force_retrain {
             let _ = self.node.set_crtc(self.crtc_id, 0, &[], None);
         }
         if let Some(pid) = self.dpms_prop_id {
@@ -629,6 +645,7 @@ impl KmsScanoutSink {
             self.connector_disconnected = false;
             self.modeset_done = true;
             self.hotplug_pending = false;
+            self.last_modeset_at = Instant::now();
             self.buf_needs_full = [true, true];
             self.buf_dirty = [None, None];
             self.apply_hardware_cursor_state();
@@ -706,6 +723,7 @@ impl KmsScanoutSink {
                 Ok(()) => {
                     self.modeset_done = true;
                     self.connector_disconnected = false;
+                    self.last_modeset_at = Instant::now();
                     self.front_idx = back_idx;
                     self.rotate_dmabuf_fb(None);
                     self.apply_hardware_cursor_state();
@@ -837,6 +855,7 @@ impl KmsScanoutSink {
                 Ok(()) => {
                     self.modeset_done = true;
                     self.connector_disconnected = false;
+                    self.last_modeset_at = Instant::now();
                     self.gpu_front_slot = Some(idx);
                     self.rotate_dmabuf_fb(None);
                     self.apply_hardware_cursor_state();
