@@ -447,6 +447,10 @@ struct WlSurfaceState {
     xdg_surface_id: Option<u32>,
     xdg_toplevel_id: Option<u32>,
     xdg_popup_id: Option<u32>,
+    /// Logical `(x, y, width, height)` from `xdg_surface::set_window_geometry` (CSD shadow crop).
+    window_geom: Option<(i32, i32, i32, i32)>,
+    /// Physical `(cx, cy)` origin cropped off this surface's buffer on the last commit.
+    applied_crop_origin: (i32, i32),
     pending_xwayland_serial: Option<u64>,
     xwayland_serial: Option<u64>,
     x11_window_id: Option<u32>,
@@ -649,6 +653,7 @@ impl WaylandClientSession {
         let mut wl_sid = self.resolve_wl_surface(aether_sid)?;
         let mut sx = phys_x;
         let mut sy = phys_y;
+        let mut forwarded = false;
         for _ in 0..8 {
             let surf = self.surfaces.get(&wl_sid)?;
             if surf.input_region_empty {
@@ -658,11 +663,18 @@ impl WaylandClientSession {
                         sx = sx.saturating_add(surf.sub_pos_x.saturating_mul(pscale));
                         sy = sy.saturating_add(surf.sub_pos_y.saturating_mul(pscale));
                         wl_sid = parent;
+                        forwarded = true;
                         continue;
                     }
                 }
             }
             break;
+        }
+        if !forwarded {
+            if let Some(surf) = self.surfaces.get(&wl_sid) {
+                sx = sx.saturating_add(surf.applied_crop_origin.0);
+                sy = sy.saturating_add(surf.applied_crop_origin.1);
+            }
         }
         // Invert the exact applied display transform into Wayland 24.8 logical surface coords.
         let (has_vp_dst, scale_x_fp16, scale_y_fp16, buf_scale) = self
@@ -1044,7 +1056,8 @@ impl WaylandClientSession {
         let mut states = Vec::with_capacity(24);
         if is_fs || full_output {
             states.extend_from_slice(&2u32.to_le_bytes());
-        } else if size_override.is_some() {
+        } else {
+            // Advertise tiled state from the initial configure so GTK3/Firefox omit CSD shadows.
             for st in [5u32, 6, 7, 8] {
                 states.extend_from_slice(&st.to_le_bytes());
             }
@@ -1882,6 +1895,8 @@ impl WaylandClientSession {
                             xdg_surface_id: None,
                             xdg_toplevel_id: None,
                             xdg_popup_id: None,
+                            window_geom: None,
+                            applied_crop_origin: (0, 0),
                             pending_xwayland_serial: None,
                             xwayland_serial: None,
                             x11_window_id: None,
@@ -2403,6 +2418,21 @@ impl WaylandClientSession {
                     let mut scfg = Vec::new();
                     wl_put_u32(&mut scfg, serial);
                     self.send_event(xdg_surface_id, 0, &scfg); // xdg_surface::configure
+                }
+            }
+            // xdg_surface::set_window_geometry(x, y, width, height)
+            (WlObject::XdgSurface { wl_surface_id }, 3) => {
+                if let (Some(x), Some(y), Some(w), Some(h)) = (
+                    wl_get_i32(payload, &mut off),
+                    wl_get_i32(payload, &mut off),
+                    wl_get_i32(payload, &mut off),
+                    wl_get_i32(payload, &mut off),
+                ) {
+                    if w > 0 && h > 0 {
+                        if let Some(s) = self.surfaces.get_mut(&wl_surface_id) {
+                            s.window_geom = Some((x, y, w, h));
+                        }
+                    }
                 }
             }
             // xdg_surface::ack_configure(serial)
@@ -3555,7 +3585,16 @@ impl WaylandClientSession {
             return;
         };
 
-        let (aether_shm, width, height, stride, fmt_meta) = match self.buffers.get(&buf_id) {
+        let surf_bscale = self
+            .surfaces
+            .get(&wl_sid)
+            .map(|s| s.buffer_scale.max(1))
+            .unwrap_or(1);
+        let surf_wgeom = self
+            .surfaces
+            .get(&wl_sid)
+            .and_then(|s| s.window_geom);
+        let (aether_shm, width, height, stride, fmt_meta, crop_origin) = match self.buffers.get(&buf_id) {
             Some(BufferBacking::Shm {
                 shm,
                 offset,
@@ -3568,12 +3607,36 @@ impl WaylandClientSession {
                 if offset.saturating_add(total_bytes) > shm.len() {
                     return;
                 }
+                // Apply xdg_surface::set_window_geometry CSD shadow crop zero-copy on SHM buffers.
+                let (cx, cy, eff_w, eff_h) = match surf_wgeom {
+                    Some((gx, gy, gw, gh)) if gx >= 0 && gy >= 0 && gw > 0 && gh > 0 => {
+                        let px = (gx as u32).saturating_mul(surf_bscale);
+                        let py = (gy as u32).saturating_mul(surf_bscale);
+                        let pw = (gw as u32).saturating_mul(surf_bscale);
+                        let ph = (gh as u32).saturating_mul(surf_bscale);
+                        if px < *width && py < *height {
+                            (px, py, pw.min(*width - px).max(1), ph.min(*height - py).max(1))
+                        } else {
+                            (0, 0, *width, *height)
+                        }
+                    }
+                    _ => (0, 0, *width, *height),
+                };
+                let eff_off = offset
+                    .saturating_add((cy as usize).saturating_mul(*stride as usize))
+                    .saturating_add((cx as usize).saturating_mul(4));
+                let eff_bytes = (eff_h.saturating_sub(1) as usize)
+                    .saturating_mul(*stride as usize)
+                    .saturating_add((eff_w as usize).saturating_mul(4));
+                if eff_off.saturating_add(eff_bytes) > shm.len() {
+                    return;
+                }
                 // Zero-copy fd forwarding: dup the client's wl_shm_pool memfd directly and
                 // pass the exact buffer offset; wl_buffer::release waits for release_fence.
                 let Ok(dup_fd) = shm.as_fd().try_clone_to_owned() else {
                     return;
                 };
-                let Ok(dup_shm) = ShmMemfd::from_owned_fd(dup_fd, offset + total_bytes) else {
+                let Ok(dup_shm) = ShmMemfd::from_owned_fd(dup_fd, eff_off + eff_bytes) else {
                     return;
                 };
                 let fourcc_code = if *format == WL_SHM_FORMAT_XRGB8888 {
@@ -3583,14 +3646,15 @@ impl WaylandClientSession {
                 };
                 (
                     dup_shm,
-                    *width,
-                    *height,
+                    eff_w,
+                    eff_h,
                     *stride,
                     BufferFormatMeta {
                         fourcc: fourcc_code,
                         modifier: modifier::LINEAR,
-                        offset: *offset as u32,
+                        offset: eff_off as u32,
                     },
+                    (cx as i32, cy as i32),
                 )
             }
             Some(BufferBacking::DmaBuf { shm, desc }) => {
@@ -3616,6 +3680,7 @@ impl WaylandClientSession {
                         modifier: desc.modifier,
                         offset: plane0.offset as u32,
                     },
+                    (0, 0),
                 )
             }
             None => return,
@@ -3626,6 +3691,17 @@ impl WaylandClientSession {
         let _ = acq.signal();
 
         let out_scale = self.output_scale().max(1);
+        // Shift wl_subsurface children (e.g. Firefox MozContainer) by the parent's xdg
+        // window_geometry origin so the visible viewport sits flush at (0, 0) of the tile.
+        let parent_geom_origin = self
+            .surfaces
+            .get(&wl_sid)
+            .filter(|s| s.xdg_popup_id.is_none())
+            .and_then(|s| s.parent_wl_surface)
+            .and_then(|pid| self.surfaces.get(&pid))
+            .and_then(|p| p.window_geom)
+            .map(|(gx, gy, _, _)| (gx.max(0), gy.max(0)))
+            .unwrap_or((0, 0));
         let (
             pos_x,
             pos_y,
@@ -3639,18 +3715,32 @@ impl WaylandClientSession {
             color_meta,
         ) = {
             let s = self.surfaces.get_mut(&wl_sid).unwrap();
-            let dmg = s.pending_damage.take().unwrap_or(Rect {
-                x: 0,
-                y: 0,
-                width,
-                height,
-            });
+            s.applied_crop_origin = crop_origin;
+            let dmg = if crop_origin != (0, 0) {
+                Rect {
+                    x: 0,
+                    y: 0,
+                    width,
+                    height,
+                }
+            } else {
+                s.pending_damage.take().unwrap_or(Rect {
+                    x: 0,
+                    y: 0,
+                    width,
+                    height,
+                })
+            };
             let (px, py) = if s.x11_override_redirect {
                 s.x11_pos
             } else {
                 (
-                    s.sub_pos_x.saturating_mul(out_scale as i32),
-                    s.sub_pos_y.saturating_mul(out_scale as i32),
+                    s.sub_pos_x
+                        .saturating_sub(parent_geom_origin.0)
+                        .saturating_mul(out_scale as i32),
+                    s.sub_pos_y
+                        .saturating_sub(parent_geom_origin.1)
+                        .saturating_mul(out_scale as i32),
                 )
             };
             (

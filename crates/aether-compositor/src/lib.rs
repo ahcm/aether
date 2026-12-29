@@ -407,18 +407,43 @@ impl HeadlessCompositor {
             let (dst_x, dst_y) = self.effective_origin(sid);
             let (mut dst_w, mut dst_h) = transformed_dims(l.width, l.height, l.transform);
             let (mut src_w, mut src_h) = (l.width, l.height);
-            // Clip 1:1 root buffers to their WM tile bounds so an oversized frame during
-            // monocle/tile transitions cannot bleed across borders or status bar.
-            if let Some(tile) = s.layout_override {
-                if l.transform.scale_x_fp16 == 65_536 && l.transform.scale_y_fp16 == 65_536 {
-                    if dst_w > tile.width {
-                        dst_w = tile.width;
-                        src_w = src_w.min(tile.width);
+            // Clip root surfaces and non-popup child subsurfaces (e.g. Firefox MozContainer)
+            // to the root WM tile bounds so CSD margins or resize transitions never bleed over borders.
+            let clip_tile = if s.parent.is_none() {
+                s.layout_override
+            } else if s.z_index < 10 {
+                self.surfaces
+                    .get(&self.root_surface_id(sid))
+                    .and_then(|r| r.layout_override)
+            } else {
+                None
+            };
+            if let Some(tile) = clip_tile {
+                let max_w = tile
+                    .x
+                    .saturating_add(tile.width as i32)
+                    .saturating_sub(dst_x)
+                    .max(0) as u32;
+                let max_h = tile
+                    .y
+                    .saturating_add(tile.height as i32)
+                    .saturating_sub(dst_y)
+                    .max(0) as u32;
+                if dst_w > max_w {
+                    if l.transform.scale_x_fp16 == 65_536 {
+                        src_w = src_w.min(max_w);
+                    } else if dst_w > 0 {
+                        src_w = (((src_w as u64) * (max_w as u64)) / (dst_w as u64)).max(1) as u32;
                     }
-                    if dst_h > tile.height {
-                        dst_h = tile.height;
-                        src_h = src_h.min(tile.height);
+                    dst_w = max_w;
+                }
+                if dst_h > max_h {
+                    if l.transform.scale_y_fp16 == 65_536 {
+                        src_h = src_h.min(max_h);
+                    } else if dst_h > 0 {
+                        src_h = (((src_h as u64) * (max_h as u64)) / (dst_h as u64)).max(1) as u32;
                     }
+                    dst_h = max_h;
                 }
             }
             let inter = intersect_rects(
@@ -2760,8 +2785,13 @@ impl HeadlessCompositor {
                         Vec::new(),
                     );
                 }
+                let bpp: usize = match buffer_format.fourcc {
+                    fourcc::ABGR16161616F | fourcc::XBGR16161616F => 8,
+                    _ => 4,
+                };
                 let expected_bytes = (buffer_format.offset as usize)
-                    .saturating_add((stride as usize).saturating_mul(height as usize));
+                    .saturating_add((stride as usize).saturating_mul(height.saturating_sub(1) as usize))
+                    .saturating_add((width as usize).saturating_mul(bpp));
                 // Validate DMA-BUF / buffer format descriptor through aether-kms.
                 // Accept ARGB8888/XRGB8888/ABGR8888/XBGR8888 with LINEAR or GPU hardware modifiers (single-plane).
                 let mut supported_pairs = vec![

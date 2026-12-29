@@ -3629,3 +3629,174 @@ fn wayland_xdg_popup_and_roleless_surface_do_not_open_tiles() {
     bg.join().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn wayland_xdg_window_geometry_aligns_csd_parent_and_subsurface_flush() {
+    let pid = std::process::id();
+    let dir = std::env::temp_dir().join(format!("aether-wgeom-align-{pid}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let comp_sock = dir.join("compositor.sock");
+    let broker_sock = dir.join("broker.sock");
+    let wl_sock = dir.join("wayland-0");
+
+    let (comp_ctrl, broker_ctrl) = SeqPacketStream::pair().unwrap();
+    let comp_listener = SeqPacketListener::bind(&comp_sock).unwrap();
+    let broker_listener = SeqPacketListener::bind(&broker_sock).unwrap();
+
+    let cfg = CompositorConfig::headless(640, 480);
+    let mut comp = HeadlessCompositor::new(cfg, Some(comp_listener), Some(comp_ctrl)).unwrap();
+    let mut broker = PolicyBroker::new(
+        Some(broker_listener),
+        Some(broker_ctrl),
+        PolicyConfig::default(),
+    )
+    .unwrap();
+
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_bg = stop.clone();
+    let bg = thread::spawn(move || {
+        while !stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
+            let _ = broker.poll_once();
+            let _ = comp.poll_once();
+            if comp.has_pending_commits() || comp.is_dirty() {
+                comp.step_frame();
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+    });
+
+    let mut bridge = WaylandBridgeServer::bind(&wl_sock, &broker_sock, &comp_sock).unwrap();
+    let wl = UnixStreamFd::connect(&wl_sock).unwrap();
+    wl.set_nonblocking(true).unwrap();
+
+    let mut a = Vec::new();
+    wl_put_u32(&mut a, 2);
+    wl.send_bytes(&wl_encode_msg(WL_DISPLAY_ID, 1, &a), &[]).unwrap();
+    let bind = |name: u32, iface: &str, ver: u32, id: u32| {
+        let mut p = Vec::new();
+        wl_put_u32(&mut p, name);
+        wl_put_str(&mut p, iface);
+        wl_put_u32(&mut p, ver);
+        wl_put_u32(&mut p, id);
+        wl.send_bytes(&wl_encode_msg(2, 0, &p), &[]).unwrap();
+    };
+    bind(GLOBAL_WL_COMPOSITOR, "wl_compositor", 4, 3);
+    bind(GLOBAL_WL_SHM, "wl_shm", 1, 4);
+    bind(GLOBAL_XDG_WM_BASE, "xdg_wm_base", 2, 5);
+    bind(GLOBAL_WL_SUBCOMPOSITOR, "wl_subcompositor", 1, 6);
+
+    // Parent 120x100 buffer with 10px left/top CSD shadow margin; window_geometry = (10, 10, 100, 80).
+    let parent_shm = solid_shm_buffer(120, 100, 0xFF22_4466).unwrap();
+    let mut a = Vec::new();
+    wl_put_u32(&mut a, 9);
+    wl_put_i32(&mut a, 120 * 100 * 4);
+    wl.send_bytes(&wl_encode_msg(4, 0, &a), &[parent_shm.as_fd()])
+        .unwrap();
+    let mut a = Vec::new();
+    wl_put_u32(&mut a, 10);
+    wl_put_i32(&mut a, 0);
+    wl_put_i32(&mut a, 120);
+    wl_put_i32(&mut a, 100);
+    wl_put_i32(&mut a, 120 * 4);
+    wl_put_u32(&mut a, WL_SHM_FORMAT_ARGB8888);
+    wl.send_bytes(&wl_encode_msg(9, 0, &a), &[]).unwrap();
+
+    // Child 100x80 subsurface positioned at (10, 10) inside parent (Firefox MozContainer pattern).
+    let sub_shm = solid_shm_buffer(100, 80, 0xFFAA_BBCC).unwrap();
+    let mut a = Vec::new();
+    wl_put_u32(&mut a, 11);
+    wl_put_i32(&mut a, 100 * 80 * 4);
+    wl.send_bytes(&wl_encode_msg(4, 0, &a), &[sub_shm.as_fd()])
+        .unwrap();
+    let mut a = Vec::new();
+    wl_put_u32(&mut a, 12);
+    wl_put_i32(&mut a, 0);
+    wl_put_i32(&mut a, 100);
+    wl_put_i32(&mut a, 80);
+    wl_put_i32(&mut a, 100 * 4);
+    wl_put_u32(&mut a, WL_SHM_FORMAT_ARGB8888);
+    wl.send_bytes(&wl_encode_msg(11, 0, &a), &[]).unwrap();
+
+    // Parent wl_surface(20), xdg_surface(21), xdg_toplevel(22), set_window_geometry(10, 10, 100, 80).
+    let mut a = Vec::new();
+    wl_put_u32(&mut a, 20);
+    wl.send_bytes(&wl_encode_msg(3, 0, &a), &[]).unwrap();
+    let mut a = Vec::new();
+    wl_put_u32(&mut a, 21);
+    wl_put_u32(&mut a, 20);
+    wl.send_bytes(&wl_encode_msg(5, 2, &a), &[]).unwrap();
+    let mut a = Vec::new();
+    wl_put_u32(&mut a, 22);
+    wl.send_bytes(&wl_encode_msg(21, 1, &a), &[]).unwrap();
+    let mut a = Vec::new();
+    wl_put_i32(&mut a, 10);
+    wl_put_i32(&mut a, 10);
+    wl_put_i32(&mut a, 100);
+    wl_put_i32(&mut a, 80);
+    wl.send_bytes(&wl_encode_msg(21, 3, &a), &[]).unwrap(); // set_window_geometry
+    let mut a = Vec::new();
+    wl_put_u32(&mut a, 10);
+    wl_put_i32(&mut a, 0);
+    wl_put_i32(&mut a, 0);
+    wl.send_bytes(&wl_encode_msg(20, 1, &a), &[]).unwrap();
+    wl.send_bytes(&wl_encode_msg(20, 6, &[]), &[]).unwrap();
+
+    // Child subsurface(30, sub=31) at (10, 10) inside parent -> must align at (0, 0) relative to tile!
+    let mut a = Vec::new();
+    wl_put_u32(&mut a, 30);
+    wl.send_bytes(&wl_encode_msg(3, 0, &a), &[]).unwrap();
+    let mut a = Vec::new();
+    wl_put_u32(&mut a, 31);
+    wl_put_u32(&mut a, 30);
+    wl_put_u32(&mut a, 20);
+    wl.send_bytes(&wl_encode_msg(6, 1, &a), &[]).unwrap();
+    let mut a = Vec::new();
+    wl_put_i32(&mut a, 10);
+    wl_put_i32(&mut a, 10);
+    wl.send_bytes(&wl_encode_msg(31, 1, &a), &[]).unwrap(); // set_position(10, 10)
+    let mut a = Vec::new();
+    wl_put_u32(&mut a, 12);
+    wl_put_i32(&mut a, 0);
+    wl_put_i32(&mut a, 0);
+    wl.send_bytes(&wl_encode_msg(30, 1, &a), &[]).unwrap();
+    wl.send_bytes(&wl_encode_msg(30, 6, &[]), &[]).unwrap();
+
+    let mut lbc = BrokerClient::connect(&broker_sock).unwrap();
+    let mut lcc = CompositorClient::connect(&comp_sock).unwrap();
+    let (_, ltok) = lbc.authenticate().unwrap();
+    let (_, _, lay_tok) = lbc
+        .request_capability(CapabilityScope::LayoutControl, 0)
+        .unwrap();
+    thread::sleep(Duration::from_millis(20));
+    lcc.hello(ltok).unwrap();
+    let lay_h = lcc.activate_capability(lay_tok).unwrap();
+
+    let mut list = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        bridge.poll_once().unwrap();
+        list = lcc.list_surfaces(lay_h).unwrap();
+        if list.len() == 2 && list.iter().all(|s| s.width > 0) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    let root = list.iter().find(|s| s.parent_id.is_none()).expect("root surface");
+    let child = list.iter().find(|s| s.parent_id.is_some()).expect("child subsurface");
+    assert_eq!((root.width, root.height), (100, 80), "parent SHM must crop to window_geometry");
+    assert_eq!(
+        (child.pos_x, child.pos_y),
+        (root.pos_x, root.pos_y),
+        "child MozContainer subsurface at (geom_x, geom_y) must sit flush at parent origin"
+    );
+
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    drop(lcc);
+    drop(lbc);
+    drop(wl);
+    drop(bridge);
+    bg.join().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
