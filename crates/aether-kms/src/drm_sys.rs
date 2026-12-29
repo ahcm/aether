@@ -20,6 +20,17 @@ const O_CLOEXEC: i32 = 0o2000000;
 const PROT_READ: i32 = 0x1;
 const PROT_WRITE: i32 = 0x2;
 const MAP_SHARED: i32 = 0x01;
+const POLLIN: i16 = 0x0001;
+
+pub const DRM_EVENT_VBLANK: u32 = 0x01;
+pub const DRM_EVENT_FLIP_COMPLETE: u32 = 0x02;
+
+#[repr(C)]
+struct PollFd {
+    fd: i32,
+    events: i16,
+    revents: i16,
+}
 
 const DRM_IOCTL_BASE: u32 = b'd' as u32;
 const IOC_WRITE: u32 = 1;
@@ -537,6 +548,8 @@ pub const DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL: u64 = drm_iowr::<DrmSyncobjTimeline
 unsafe extern "C" {
     fn open(path: *const i8, oflag: i32, ...) -> i32;
     fn ioctl(fd: i32, request: u64, ...) -> i32;
+    fn poll(fds: *mut PollFd, nfds: usize, timeout: i32) -> i32;
+    fn read(fd: i32, buf: *mut std::ffi::c_void, count: usize) -> isize;
     fn mmap(
         addr: *mut std::ffi::c_void,
         length: usize,
@@ -1042,6 +1055,48 @@ impl DrmNode {
         self.do_ioctl(DRM_IOCTL_MODE_PAGE_FLIP, &mut flip)
     }
 
+    /// Non-blocking drain of pending DRM events (`drm_event` packets) from the device fd.
+    /// Returns the number of `DRM_EVENT_FLIP_COMPLETE` events consumed.
+    pub fn drain_flip_events(&self) -> usize {
+        let mut flips = 0usize;
+        let mut buf = [0u8; 1024];
+        loop {
+            let mut pfd = PollFd {
+                fd: self.fd.as_raw_fd(),
+                events: POLLIN,
+                revents: 0,
+            };
+            let ready = unsafe { poll(&mut pfd, 1, 0) };
+            if ready < 0 {
+                if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+            if ready == 0 || (pfd.revents & POLLIN) == 0 {
+                break;
+            }
+            let n = unsafe {
+                read(
+                    self.fd.as_raw_fd(),
+                    buf.as_mut_ptr().cast::<std::ffi::c_void>(),
+                    buf.len(),
+                )
+            };
+            if n < 0 {
+                if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+            if n == 0 {
+                break;
+            }
+            flips += count_flip_complete_events(&buf[..n as usize]);
+        }
+        flips
+    }
+
     pub fn create_dumb(&self, width: u32, height: u32, bpp: u32) -> io::Result<DrmModeCreateDumb> {
         let mut arg = DrmModeCreateDumb {
             height,
@@ -1285,6 +1340,29 @@ pub fn default_render_node_dev_t() -> Option<u64> {
     None
 }
 
+/// Parses concatenated kernel `struct drm_event { u32 type; u32 length; }` packets.
+pub(crate) fn count_flip_complete_events(bytes: &[u8]) -> usize {
+    let mut off = 0usize;
+    let mut count = 0usize;
+    while off + 8 <= bytes.len() {
+        let ty = u32::from_ne_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]);
+        let len = u32::from_ne_bytes([
+            bytes[off + 4],
+            bytes[off + 5],
+            bytes[off + 6],
+            bytes[off + 7],
+        ]) as usize;
+        if len < 8 || off + len > bytes.len() {
+            break;
+        }
+        if ty == DRM_EVENT_FLIP_COMPLETE {
+            count += 1;
+        }
+        off += len;
+    }
+    count
+}
+
 impl AsFd for DrmNode {
     fn as_fd(&self) -> BorrowedFd<'_> {
         self.fd.as_fd()
@@ -1294,6 +1372,31 @@ impl AsFd for DrmNode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drm_event_parser_counts_flip_complete_packets() {
+        let mut buf = Vec::new();
+        // Packet 1: DRM_EVENT_VBLANK, 32 bytes
+        buf.extend_from_slice(&DRM_EVENT_VBLANK.to_ne_bytes());
+        buf.extend_from_slice(&32u32.to_ne_bytes());
+        buf.extend_from_slice(&[0u8; 24]);
+        // Packet 2: DRM_EVENT_FLIP_COMPLETE, 32 bytes
+        buf.extend_from_slice(&DRM_EVENT_FLIP_COMPLETE.to_ne_bytes());
+        buf.extend_from_slice(&32u32.to_ne_bytes());
+        buf.extend_from_slice(&[0u8; 24]);
+        // Packet 3: DRM_EVENT_FLIP_COMPLETE, 32 bytes
+        buf.extend_from_slice(&DRM_EVENT_FLIP_COMPLETE.to_ne_bytes());
+        buf.extend_from_slice(&32u32.to_ne_bytes());
+        buf.extend_from_slice(&[0u8; 24]);
+        assert_eq!(count_flip_complete_events(&buf), 2);
+        // Truncated trailing packet is ignored safely.
+        buf.extend_from_slice(&DRM_EVENT_FLIP_COMPLETE.to_ne_bytes());
+        buf.extend_from_slice(&32u32.to_ne_bytes());
+        buf.extend_from_slice(&[0u8; 4]);
+        assert_eq!(count_flip_complete_events(&buf), 2);
+        // Zero-length header terminates without infinite loop.
+        assert_eq!(count_flip_complete_events(&[0u8; 16]), 0);
+    }
 
     #[test]
     fn prime_and_gem_close_abi_matches_linux_headers() {

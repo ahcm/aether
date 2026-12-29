@@ -1,7 +1,7 @@
 //! Live DRM/KMS double-buffered scanout sink (`KmsScanoutSink`) and testable `DisplaySink` trait.
 
 use std::io;
-use std::os::fd::BorrowedFd;
+use std::os::fd::{AsFd, BorrowedFd};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -11,8 +11,9 @@ use crate::dmabuf::fourcc;
 use crate::drm_sys::{
     DRM_CAP_CURSOR_HEIGHT, DRM_CAP_CURSOR_WIDTH, DRM_CLIENT_CAP_ATOMIC,
     DRM_CLIENT_CAP_UNIVERSAL_PLANES, DRM_MODE_ATOMIC_ALLOW_MODESET, DRM_MODE_CONNECTED,
-    DRM_MODE_OBJECT_CONNECTOR, DRM_MODE_OBJECT_CRTC, DRM_MODE_TYPE_PREFERRED,
-    DrmHdrOutputMetadata, DrmModeCrtc, DrmModeModeInfo, DrmNode, DumbBufferMap,
+    DRM_MODE_OBJECT_CONNECTOR, DRM_MODE_OBJECT_CRTC, DRM_MODE_PAGE_FLIP_EVENT,
+    DRM_MODE_TYPE_PREFERRED, DrmHdrOutputMetadata, DrmModeCrtc, DrmModeModeInfo, DrmNode,
+    DumbBufferMap,
 };
 
 pub trait DisplaySink {
@@ -84,6 +85,8 @@ pub struct KmsScanoutSink {
     connector_disconnected: bool,
     hotplug_pending: bool,
     last_modeset_at: Instant,
+    flip_pending: bool,
+    flip_submitted_at: Instant,
 }
 
 fn union_rect(a: Option<Rect>, b: Rect) -> Option<Rect> {
@@ -335,7 +338,33 @@ impl KmsScanoutSink {
             connector_disconnected: false,
             hotplug_pending: false,
             last_modeset_at: Instant::now(),
+            flip_pending: false,
+            flip_submitted_at: Instant::now(),
         })
+    }
+
+    pub fn drm_fd(&self) -> BorrowedFd<'_> {
+        self.node.as_fd()
+    }
+
+    pub fn is_flip_pending(&self) -> bool {
+        self.flip_pending
+    }
+
+    /// Drains `DRM_EVENT_FLIP_COMPLETE` events from the DRM fd without blocking.
+    /// Returns `true` when an in-flight flip completed (or exceeded the 50 ms safety timeout).
+    pub fn poll_flip_events(&mut self) -> bool {
+        let completed = self.node.drain_flip_events();
+        if completed > 0 {
+            let was_pending = self.flip_pending;
+            self.flip_pending = false;
+            return was_pending;
+        }
+        if self.flip_pending && self.flip_submitted_at.elapsed() >= Duration::from_millis(50) {
+            self.flip_pending = false;
+            return true;
+        }
+        false
     }
 
     pub fn has_hardware_cursor(&self) -> bool {
@@ -565,6 +594,8 @@ impl KmsScanoutSink {
             return false;
         };
         if conn.connection != DRM_MODE_CONNECTED || modes.is_empty() {
+            let _ = self.node.drain_flip_events();
+            self.flip_pending = false;
             self.connector_disconnected = true;
             self.modeset_done = false;
             self.hotplug_pending = false;
@@ -673,6 +704,8 @@ impl KmsScanoutSink {
             .set_crtc(self.crtc_id, fb_id, &[self.connector_id], Some(self.mode))
             .is_ok()
         {
+            let _ = self.node.drain_flip_events();
+            self.flip_pending = false;
             self.connector_disconnected = false;
             self.modeset_done = true;
             self.hotplug_pending = false;
@@ -682,6 +715,8 @@ impl KmsScanoutSink {
             self.apply_hardware_cursor_state();
             return true;
         }
+        let _ = self.node.drain_flip_events();
+        self.flip_pending = false;
         self.modeset_done = false;
         self.connector_disconnected = true;
         false
@@ -729,6 +764,11 @@ impl KmsScanoutSink {
             self.buf_needs_full[back_idx] = true;
         }
 
+        self.poll_flip_events();
+        if self.modeset_done && self.flip_pending {
+            return Ok(());
+        }
+
         let back = &mut self.buffers[back_idx];
         let pitch = back.pitch as usize;
         if self.buf_needs_full[back_idx] {
@@ -752,6 +792,7 @@ impl KmsScanoutSink {
                 .set_crtc(self.crtc_id, fb_id, &[self.connector_id], Some(self.mode))
             {
                 Ok(()) => {
+                    self.flip_pending = false;
                     self.modeset_done = true;
                     self.connector_disconnected = false;
                     self.last_modeset_at = Instant::now();
@@ -760,20 +801,31 @@ impl KmsScanoutSink {
                     self.apply_hardware_cursor_state();
                 }
                 Err(_) => {
+                    self.flip_pending = false;
                     self.connector_disconnected = true;
                     self.buf_needs_full = [true, true];
                     self.buf_dirty = [None, None];
                 }
             }
         } else {
-            match self.node.page_flip(self.crtc_id, fb_id, 0) {
+            match self
+                .node
+                .page_flip(self.crtc_id, fb_id, DRM_MODE_PAGE_FLIP_EVENT)
+            {
                 Ok(()) => {
+                    self.flip_pending = true;
+                    self.flip_submitted_at = Instant::now();
                     self.front_idx = back_idx;
                     self.rotate_dmabuf_fb(None);
                 }
                 // EBUSY (16): previous page flip still pending vblank; avoid blocking SETCRTC stutter.
-                Err(e) if e.raw_os_error() == Some(16) => {}
+                Err(e) if e.raw_os_error() == Some(16) => {
+                    self.flip_pending = true;
+                    self.flip_submitted_at = Instant::now();
+                }
                 Err(_) => {
+                    let _ = self.node.drain_flip_events();
+                    self.flip_pending = false;
                     match self.node.set_crtc(
                         self.crtc_id,
                         fb_id,
@@ -876,6 +928,10 @@ impl KmsScanoutSink {
             .as_ref()
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no gpu scanout buffers"))?[idx]
             .fb_id;
+        self.poll_flip_events();
+        if self.modeset_done && self.flip_pending {
+            return Ok(false);
+        }
         self.buf_needs_full = [true, true];
         self.buf_dirty = [None, None];
         if !self.modeset_done {
@@ -884,6 +940,7 @@ impl KmsScanoutSink {
                 .set_crtc(self.crtc_id, fb_id, &[self.connector_id], Some(self.mode))
             {
                 Ok(()) => {
+                    self.flip_pending = false;
                     self.modeset_done = true;
                     self.connector_disconnected = false;
                     self.last_modeset_at = Instant::now();
@@ -893,36 +950,50 @@ impl KmsScanoutSink {
                     Ok(true)
                 }
                 Err(e) => {
+                    self.flip_pending = false;
                     self.connector_disconnected = true;
                     Err(e)
                 }
             }
         } else {
-            match self.node.page_flip(self.crtc_id, fb_id, 0) {
+            match self
+                .node
+                .page_flip(self.crtc_id, fb_id, DRM_MODE_PAGE_FLIP_EVENT)
+            {
                 Ok(()) => {
+                    self.flip_pending = true;
+                    self.flip_submitted_at = Instant::now();
                     self.gpu_front_slot = Some(idx);
                     self.rotate_dmabuf_fb(None);
                     Ok(true)
                 }
-                Err(e) if e.raw_os_error() == Some(16) => Ok(false),
-                Err(_) => match self.node.set_crtc(
-                    self.crtc_id,
-                    fb_id,
-                    &[self.connector_id],
-                    Some(self.mode),
-                ) {
-                    Ok(()) => {
-                        self.gpu_front_slot = Some(idx);
-                        self.rotate_dmabuf_fb(None);
-                        self.apply_hardware_cursor_state();
-                        Ok(true)
+                Err(e) if e.raw_os_error() == Some(16) => {
+                    self.flip_pending = true;
+                    self.flip_submitted_at = Instant::now();
+                    Ok(false)
+                }
+                Err(_) => {
+                    let _ = self.node.drain_flip_events();
+                    self.flip_pending = false;
+                    match self.node.set_crtc(
+                        self.crtc_id,
+                        fb_id,
+                        &[self.connector_id],
+                        Some(self.mode),
+                    ) {
+                        Ok(()) => {
+                            self.gpu_front_slot = Some(idx);
+                            self.rotate_dmabuf_fb(None);
+                            self.apply_hardware_cursor_state();
+                            Ok(true)
+                        }
+                        Err(e) => {
+                            self.modeset_done = false;
+                            self.connector_disconnected = true;
+                            Err(e)
+                        }
                     }
-                    Err(e) => {
-                        self.modeset_done = false;
-                        self.connector_disconnected = true;
-                        Err(e)
-                    }
-                },
+                }
             }
         }
     }
@@ -948,6 +1019,10 @@ impl KmsScanoutSink {
                 io::ErrorKind::InvalidInput,
                 "dmabuf dimensions do not match KMS mode",
             ));
+        }
+        self.poll_flip_events();
+        if self.modeset_done && self.flip_pending {
+            return Ok(false);
         }
         let handle = self.node.prime_fd_to_handle(dmabuf_fd)?;
         let fb_res = self
@@ -983,47 +1058,62 @@ impl KmsScanoutSink {
                 .set_crtc(self.crtc_id, fb_id, &[self.connector_id], Some(self.mode))
             {
                 Ok(()) => {
+                    self.flip_pending = false;
                     self.modeset_done = true;
                     self.rotate_dmabuf_fb(Some(imported));
                     Ok(true)
                 }
                 Err(e) => {
+                    self.flip_pending = false;
                     self.destroy_imported_fb(imported);
                     Err(e)
                 }
             }
         } else {
-            match self.node.page_flip(self.crtc_id, fb_id, 0) {
+            match self
+                .node
+                .page_flip(self.crtc_id, fb_id, DRM_MODE_PAGE_FLIP_EVENT)
+            {
                 Ok(()) => {
+                    self.flip_pending = true;
+                    self.flip_submitted_at = Instant::now();
                     self.rotate_dmabuf_fb(Some(imported));
                     Ok(true)
                 }
                 // EBUSY (16): previous flip pending vblank; drop new FB cleanly without stalling.
                 Err(e) if e.raw_os_error() == Some(16) => {
+                    self.flip_pending = true;
+                    self.flip_submitted_at = Instant::now();
                     self.destroy_imported_fb(imported);
                     Ok(false)
                 }
-                Err(_) => match self.node.set_crtc(
-                    self.crtc_id,
-                    fb_id,
-                    &[self.connector_id],
-                    Some(self.mode),
-                ) {
-                    Ok(()) => {
-                        self.rotate_dmabuf_fb(Some(imported));
-                        Ok(true)
+                Err(_) => {
+                    let _ = self.node.drain_flip_events();
+                    self.flip_pending = false;
+                    match self.node.set_crtc(
+                        self.crtc_id,
+                        fb_id,
+                        &[self.connector_id],
+                        Some(self.mode),
+                    ) {
+                        Ok(()) => {
+                            self.rotate_dmabuf_fb(Some(imported));
+                            Ok(true)
+                        }
+                        Err(e) => {
+                            self.destroy_imported_fb(imported);
+                            Err(e)
+                        }
                     }
-                    Err(e) => {
-                        self.destroy_imported_fb(imported);
-                        Err(e)
-                    }
-                },
+                }
             }
         }
     }
 
     /// Restores the saved console CRTC and drops DRM master so another VT can take over display.
     pub fn suspend_for_vt_switch(&mut self) {
+        let _ = self.node.drain_flip_events();
+        self.flip_pending = false;
         if self.hdr_enabled {
             let _ = self.set_hdr_enabled(false, self.hdr_max_nits);
         }
@@ -1053,6 +1143,8 @@ impl KmsScanoutSink {
     /// Re-acquires DRM master and marks modeset pending when switching back to this VT.
     pub fn resume_from_vt_switch(&mut self) -> io::Result<()> {
         self.node.set_master()?;
+        let _ = self.node.drain_flip_events();
+        self.flip_pending = false;
         self.modeset_done = false;
         self.buf_needs_full = [true, true];
         self.buf_dirty = [None, None];
@@ -1147,6 +1239,8 @@ impl DisplaySink for KmsScanoutSink {
 
 impl Drop for KmsScanoutSink {
     fn drop(&mut self) {
+        let _ = self.node.drain_flip_events();
+        self.flip_pending = false;
         if self.hdr_enabled || self.hdr_blob_id.is_some() {
             let _ = self.set_hdr_enabled(false, self.hdr_max_nits);
         }

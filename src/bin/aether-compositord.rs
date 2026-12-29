@@ -417,6 +417,9 @@ fn main() -> std::io::Result<()> {
         {
             let mut watched = compositor.watched_fds();
             watched.push(evdev.wake_fd());
+            if let Some(ref sink) = kms_sink {
+                watched.push(sink.drm_fd());
+            }
             if let Some(ref u) = uevent {
                 watched.push(u.as_fd());
             }
@@ -435,6 +438,7 @@ fn main() -> std::io::Result<()> {
             || compositor.is_dirty()
             || compositor.has_pending_commits()
             || compositor.has_expiring_grants();
+        let flip_pending = kms_sink.as_ref().is_some_and(|s| s.is_flip_pending());
         // Poll shorter timeout when clients have active zero-syscall shm rings.
         let wait_ms = if vt_state != VtState::Active {
             50
@@ -442,6 +446,9 @@ fn main() -> std::io::Result<()> {
             1
         } else if !needs_frame {
             50
+        } else if flip_pending {
+            // Wake immediately on DRM_EVENT_FLIP_COMPLETE via drm_fd; bound for safety timeout.
+            16
         } else {
             next_frame
                 .saturating_duration_since(Instant::now())
@@ -451,6 +458,9 @@ fn main() -> std::io::Result<()> {
         let _ = epoll.wait(wait_ms)?;
 
         if vt_state != VtState::Active {
+            if let Some(ref mut sink) = kms_sink {
+                let _ = sink.poll_flip_events();
+            }
             evdev.set_paused(true);
             let _ = evdev.drain_actions();
             let _ = compositor.poll_once()?;
@@ -558,6 +568,7 @@ fn main() -> std::io::Result<()> {
         }
         let _ = compositor.poll_once()?;
 
+        let flip_completed = kms_sink.as_mut().is_some_and(|sink| sink.poll_flip_events());
         let now = Instant::now();
         if uevent.as_ref().is_some_and(|u| u.poll_drm_hotplug()) {
             last_hotplug_check = now;
@@ -582,7 +593,8 @@ fn main() -> std::io::Result<()> {
                 }
             }
         }
-        if now >= next_frame {
+        let flip_blocked = kms_sink.as_ref().is_some_and(|sink| sink.is_flip_pending());
+        if (now >= next_frame || flip_completed) && !flip_blocked {
             if compositor.frame_seq() == 0
                 || compositor.is_dirty()
                 || compositor.has_pending_commits()
@@ -753,10 +765,9 @@ fn main() -> std::io::Result<()> {
                     }
                 }
                 let _ = compositor.poll_once()?;
-            }
-            next_frame += frame_period;
-            if next_frame <= now {
-                next_frame = now + frame_period;
+                next_frame = Instant::now() + frame_period;
+            } else if now >= next_frame {
+                next_frame = now;
             }
         }
     }
