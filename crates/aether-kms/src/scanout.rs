@@ -63,6 +63,8 @@ pub struct KmsScanoutSink {
     colorspace_bt2020_rgb: Option<u64>,
     colorspace_default: Option<u64>,
     max_bpc_prop_id: Option<u32>,
+    dpms_prop_id: Option<u32>,
+    link_status_prop_id: Option<u32>,
     hdr_blob_id: Option<u32>,
     hdr_enabled: bool,
     hdr_max_nits: u32,
@@ -77,6 +79,7 @@ pub struct KmsScanoutSink {
     hw_cursor: Option<HwCursor>,
     modeset_done: bool,
     connector_disconnected: bool,
+    hotplug_pending: bool,
 }
 
 fn union_rect(a: Option<Rect>, b: Rect) -> Option<Rect> {
@@ -272,6 +275,16 @@ impl KmsScanoutSink {
             .ok()
             .flatten()
             .map(|(pid, _)| pid);
+        let dpms_prop_id = node
+            .find_object_property(connector_id, DRM_MODE_OBJECT_CONNECTOR, "DPMS")
+            .ok()
+            .flatten()
+            .map(|(pid, _)| pid);
+        let link_status_prop_id = node
+            .find_object_property(connector_id, DRM_MODE_OBJECT_CONNECTOR, "link-status")
+            .ok()
+            .flatten()
+            .map(|(pid, _)| pid);
         if let Some(pid) = max_bpc_prop_id {
             let _ = node.set_object_property(connector_id, DRM_MODE_OBJECT_CONNECTOR, pid, 10);
         }
@@ -298,6 +311,8 @@ impl KmsScanoutSink {
             colorspace_bt2020_rgb,
             colorspace_default,
             max_bpc_prop_id,
+            dpms_prop_id,
+            link_status_prop_id,
             hdr_blob_id: None,
             hdr_enabled: false,
             hdr_max_nits: 1000,
@@ -312,6 +327,7 @@ impl KmsScanoutSink {
             hw_cursor,
             modeset_done: false,
             connector_disconnected: false,
+            hotplug_pending: false,
         })
     }
 
@@ -487,29 +503,42 @@ impl KmsScanoutSink {
         Ok(true)
     }
 
+    pub fn is_connector_disconnected(&self) -> bool {
+        self.connector_disconnected
+    }
+
+    /// Handles a kernel `NETLINK_KOBJECT_UEVENT` DRM hotplug event (monitor power-cycle,
+    /// cable reconnect, or OSD VRR/HDR toggle) and forces link retraining when connected.
+    pub fn handle_hotplug_event(&mut self) -> bool {
+        self.hotplug_pending = true;
+        self.probe_and_recover(true)
+    }
+
     /// Probes connector HPD status and automatically re-applies CRTC modeset after monitor
-    /// OSD toggles (e.g. VRR/HDR switch) or HDMI cable reconnects. Returns `true` when recovered.
+    /// power cycles, OSD toggles (e.g. VRR/HDR switch), or HDMI cable reconnects.
     ///
     /// Fast no-op while healthy: avoids `DRM_IOCTL_MODE_GETCONNECTOR` DDC/I2C EDID probes
     /// (50–150 ms blocking kernel stalls on NVIDIA/HDMI) during normal connected operation.
     pub fn check_hotplug_and_recover(&mut self) -> bool {
-        if self.modeset_done && !self.connector_disconnected {
+        if self.modeset_done && !self.connector_disconnected && !self.hotplug_pending {
             return false;
         }
+        self.probe_and_recover(self.hotplug_pending)
+    }
+
+    fn probe_and_recover(&mut self, force_retrain: bool) -> bool {
         let Ok((conn, modes, _)) = self.node.get_connector(self.connector_id) else {
             return false;
         };
         if conn.connection != DRM_MODE_CONNECTED || modes.is_empty() {
-            if !self.connector_disconnected {
-                self.connector_disconnected = true;
-                self.modeset_done = false;
-                self.buf_needs_full = [true, true];
-                self.buf_dirty = [None, None];
-            }
+            self.connector_disconnected = true;
+            self.modeset_done = false;
+            self.hotplug_pending = false;
+            self.buf_needs_full = [true, true];
+            self.buf_dirty = [None, None];
             return false;
         }
-        let was_down = self.connector_disconnected || !self.modeset_done;
-        if !was_down {
+        if !force_retrain && !self.connector_disconnected && self.modeset_done {
             return false;
         }
         // Re-check vrr_capable after EDID refresh (e.g. user toggled VRR in TV OSD).
@@ -519,7 +548,16 @@ impl KmsScanoutSink {
             .ok()
             .flatten()
             .is_some_and(|(_, v)| v != 0);
-        // Pick matching resolution mode (preserving dumb buffer geometry).
+        // Reset link-status to GOOD (0) if kernel marked the HDMI/DP link BAD during power-off.
+        if let Some(pid) = self.link_status_prop_id {
+            let _ = self.node.set_object_property(
+                self.connector_id,
+                DRM_MODE_OBJECT_CONNECTOR,
+                pid,
+                0,
+            );
+        }
+        // Pick matching resolution mode (preserving dumb/GPU buffer geometry).
         let cur_w = self.mode.hdisplay;
         let cur_h = self.mode.vdisplay;
         let same_res: Vec<DrmModeModeInfo> = modes
@@ -534,6 +572,55 @@ impl KmsScanoutSink {
             (Some(s), Some(fbs)) => fbs[s & 1].fb_id,
             _ => self.buffers[self.front_idx].fb_id,
         };
+        // Briefly blank CRTC on hotplug retrain so NVIDIA DRM executes a full HDMI FRL / DP
+        // link retrain rather than eliding an identical (fb_id, mode) SetCrtc call.
+        if force_retrain && self.modeset_done {
+            let _ = self.node.set_crtc(self.crtc_id, 0, &[], None);
+        }
+        if let Some(pid) = self.dpms_prop_id {
+            let _ = self.node.set_object_property(
+                self.connector_id,
+                DRM_MODE_OBJECT_CONNECTOR,
+                pid,
+                0, // DRM_MODE_DPMS_ON
+            );
+        }
+        if let Some(pid) = self.max_bpc_prop_id {
+            let _ = self.node.set_object_property(
+                self.connector_id,
+                DRM_MODE_OBJECT_CONNECTOR,
+                pid,
+                10,
+            );
+        }
+        if let (Some(pid), Some(vrr)) = (self.vrr_prop_id, self.vrr_enabled) {
+            let _ = self.node.set_object_property(
+                self.crtc_id,
+                DRM_MODE_OBJECT_CRTC,
+                pid,
+                u64::from(vrr && self.vrr_capable),
+            );
+        }
+        if self.hdr_enabled {
+            if let (Some(cs_pid), Some(bt2020)) =
+                (self.colorspace_prop_id, self.colorspace_bt2020_rgb)
+            {
+                let _ = self.node.set_object_property(
+                    self.connector_id,
+                    DRM_MODE_OBJECT_CONNECTOR,
+                    cs_pid,
+                    bt2020,
+                );
+            }
+            if let (Some(meta_pid), Some(blob_id)) = (self.hdr_meta_prop_id, self.hdr_blob_id) {
+                let _ = self.node.set_object_property(
+                    self.connector_id,
+                    DRM_MODE_OBJECT_CONNECTOR,
+                    meta_pid,
+                    u64::from(blob_id),
+                );
+            }
+        }
         if self
             .node
             .set_crtc(self.crtc_id, fb_id, &[self.connector_id], Some(self.mode))
@@ -541,11 +628,14 @@ impl KmsScanoutSink {
         {
             self.connector_disconnected = false;
             self.modeset_done = true;
+            self.hotplug_pending = false;
             self.buf_needs_full = [true, true];
             self.buf_dirty = [None, None];
             self.apply_hardware_cursor_state();
             return true;
         }
+        self.modeset_done = false;
+        self.connector_disconnected = true;
         false
     }
 

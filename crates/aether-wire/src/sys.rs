@@ -12,9 +12,13 @@ use std::ptr;
 use std::slice;
 
 const AF_UNIX: i32 = 1;
+const AF_NETLINK: i32 = 16;
 const SOCK_STREAM: i32 = 1;
+const SOCK_DGRAM: i32 = 2;
 const SOCK_SEQPACKET: i32 = 5;
+const SOCK_NONBLOCK: i32 = 0o4000;
 const SOCK_CLOEXEC: i32 = 0o2000000;
+const NETLINK_KOBJECT_UEVENT: i32 = 15;
 const SOL_SOCKET: i32 = 1;
 const SO_PEERCRED: i32 = 17;
 const SCM_RIGHTS: i32 = 1;
@@ -111,10 +115,18 @@ struct EpollEvent {
     data: u64,
 }
 
+#[repr(C)]
+struct SockAddrNl {
+    nl_family: u16,
+    nl_pad: u16,
+    nl_pid: u32,
+    nl_groups: u32,
+}
+
 unsafe extern "C" {
     fn socket(domain: i32, ty: i32, protocol: i32) -> i32;
     fn socketpair(domain: i32, ty: i32, protocol: i32, sv: *mut i32) -> i32;
-    fn bind(sockfd: i32, addr: *const SockAddrUn, addrlen: u32) -> i32;
+    fn bind(sockfd: i32, addr: *const c_void, addrlen: u32) -> i32;
     fn listen(sockfd: i32, backlog: i32) -> i32;
     fn accept4(sockfd: i32, addr: *mut SockAddrUn, addrlen: *mut u32, flags: i32) -> i32;
     fn connect(sockfd: i32, addr: *const SockAddrUn, addrlen: u32) -> i32;
@@ -221,7 +233,7 @@ impl SeqPacketListener {
         }
         let fd = unsafe { OwnedFd::from_raw_fd(raw) };
         let (addr, len) = make_sockaddr_un(path)?;
-        if unsafe { bind(fd.as_raw_fd(), &addr, len) } < 0 {
+        if unsafe { bind(fd.as_raw_fd(), (&addr as *const SockAddrUn).cast::<c_void>(), len) } < 0 {
             return Err(io::Error::last_os_error());
         }
         if unsafe { listen(fd.as_raw_fd(), 128) } < 0 {
@@ -816,6 +828,78 @@ pub fn send_sigterm(pid: u32) -> io::Result<()> {
     Ok(())
 }
 
+/// Event-driven Linux kernel uevent monitor (`NETLINK_KOBJECT_UEVENT`, multicast group 1)
+/// for zero-overhead DRM display hotplug / power-cycle detection via `epoll`.
+pub struct UeventMonitor {
+    fd: OwnedFd,
+}
+
+impl UeventMonitor {
+    pub fn open() -> io::Result<Self> {
+        let raw = unsafe {
+            socket(
+                AF_NETLINK,
+                SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK,
+                NETLINK_KOBJECT_UEVENT,
+            )
+        };
+        if raw < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+        let addr = SockAddrNl {
+            nl_family: AF_NETLINK as u16,
+            nl_pad: 0,
+            nl_pid: 0,
+            nl_groups: 1,
+        };
+        let rc = unsafe {
+            bind(
+                fd.as_raw_fd(),
+                (&addr as *const SockAddrNl).cast::<c_void>(),
+                size_of::<SockAddrNl>() as u32,
+            )
+        };
+        if rc < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self { fd })
+    }
+
+    /// Drains all pending kernel uevents and returns `true` if any `SUBSYSTEM=drm` hotplug
+    /// or connector-change event was observed.
+    pub fn poll_drm_hotplug(&self) -> bool {
+        let mut buf = [0u8; 4096];
+        let mut saw_drm = false;
+        loop {
+            let n = unsafe {
+                read(
+                    self.fd.as_raw_fd(),
+                    buf.as_mut_ptr().cast::<c_void>(),
+                    buf.len(),
+                )
+            };
+            if n <= 0 {
+                break;
+            }
+            let pkt = &buf[..n as usize];
+            if pkt
+                .split(|&b| b == 0)
+                .any(|field| field == b"SUBSYSTEM=drm" || field == b"HOTPLUG=1")
+            {
+                saw_drm = true;
+            }
+        }
+        saw_drm
+    }
+}
+
+impl AsFd for UeventMonitor {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.fd.as_fd()
+    }
+}
+
 /// Acquires or releases exclusive Linux `evdev` grab (`EVIOCGRAB`) on an input device fd.
 ///
 /// While grabbed, kernel VT line disciplines do not receive keystrokes (preventing Ctrl+C
@@ -943,7 +1027,7 @@ impl UnixStreamListener {
         }
         let fd = unsafe { OwnedFd::from_raw_fd(raw) };
         let (addr, len) = make_sockaddr_un(path)?;
-        if unsafe { bind(fd.as_raw_fd(), &addr, len) } < 0 {
+        if unsafe { bind(fd.as_raw_fd(), (&addr as *const SockAddrUn).cast::<c_void>(), len) } < 0 {
             return Err(io::Error::last_os_error());
         }
         if unsafe { listen(fd.as_raw_fd(), 64) } < 0 {
@@ -1217,5 +1301,11 @@ mod tests {
         assert_eq!(ep.wait(0).unwrap(), 0);
         a.send_packet(b"wake", &[]).unwrap();
         assert_eq!(ep.wait(50).unwrap(), 1);
+    }
+
+    #[test]
+    fn uevent_monitor_opens_and_polls_nonblocking() {
+        let mon = UeventMonitor::open().unwrap();
+        let _ = mon.poll_drm_hotplug();
     }
 }

@@ -17,7 +17,7 @@ use aether_compositor::{CompositorConfig, HeadlessCompositor};
 use aether_gpu::GpuKmsCompositor;
 use aether_input::{EvdevHub, InputAction, ThreadedEvdevHub};
 use aether_kms::{DisplayColorCaps, DisplaySink, KmsScanoutSink};
-use aether_wire::{ColorSpace, Epoll, install_termination_handler};
+use aether_wire::{ColorSpace, Epoll, UeventMonitor, install_termination_handler};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum VrrMode {
@@ -354,6 +354,11 @@ fn main() -> std::io::Result<()> {
     let mut compositor =
         HeadlessCompositor::bind_daemons(cfg, &args.comp_sock, &args.control_sock)?;
     let mut epoll = Epoll::create()?;
+    let uevent = if kms_sink.is_some() {
+        UeventMonitor::open().ok()
+    } else {
+        None
+    };
     let frame_period = if kms_sink.is_some() || args.refresh_hz.is_some() {
         Duration::from_micros((1_000_000_000u64 / u64::from(refresh_mhz.max(1_000))).max(1_000))
     } else {
@@ -375,6 +380,9 @@ fn main() -> std::io::Result<()> {
         {
             let mut watched = compositor.watched_fds();
             watched.push(evdev.wake_fd());
+            if let Some(ref u) = uevent {
+                watched.push(u.as_fd());
+            }
             let raw_changed = watched.len() != last_watched_fds.len()
                 || watched
                     .iter()
@@ -514,7 +522,17 @@ fn main() -> std::io::Result<()> {
         let _ = compositor.poll_once()?;
 
         let now = Instant::now();
-        if last_hotplug_check.elapsed() >= Duration::from_millis(500) {
+        if uevent.as_ref().is_some_and(|u| u.poll_drm_hotplug()) {
+            last_hotplug_check = now;
+            if let Some(ref mut sink) = kms_sink {
+                if sink.handle_hotplug_event() {
+                    eprintln!("aether-compositord: kms connector recovered after hotplug uevent");
+                    compositor.mark_dirty();
+                } else if sink.is_connector_disconnected() {
+                    eprintln!("aether-compositord: kms connector disconnected (awaiting display reconnect)");
+                }
+            }
+        } else if last_hotplug_check.elapsed() >= Duration::from_millis(500) {
             last_hotplug_check = now;
             if let Some(ref mut sink) = kms_sink {
                 if sink.check_hotplug_and_recover() {
@@ -531,6 +549,10 @@ fn main() -> std::io::Result<()> {
             {
                 let _ = compositor.step_frame();
                 if let Some(ref mut sink) = kms_sink {
+                    if sink.is_connector_disconnected() {
+                        compositor.finish_gpu_direct_frame();
+                        compositor.release_scanout_fences();
+                    } else {
                     let want_vrr = match args.vrr_mode {
                         VrrMode::On => true,
                         VrrMode::Off => false,
@@ -631,10 +653,18 @@ fn main() -> std::io::Result<()> {
                                             scanned_out = true;
                                         }
                                         Err(e) => {
-                                            eprintln!(
-                                                "aether-compositord: gpu-direct-kms flip error ({e}), falling back"
-                                            );
-                                            compositor.disable_gpu_direct_kms();
+                                            if sink.is_connector_disconnected() {
+                                                // Display is powered off / disconnected; preserve GPU-direct
+                                                // pipeline so reconnect resumes immediately without fallback.
+                                                compositor.finish_gpu_direct_frame();
+                                                compositor.release_scanout_fences();
+                                                scanned_out = true;
+                                            } else {
+                                                eprintln!(
+                                                    "aether-compositord: gpu-direct-kms flip error ({e}), falling back"
+                                                );
+                                                compositor.disable_gpu_direct_kms();
+                                            }
                                         }
                                     },
                                     Err(e) => {
@@ -659,6 +689,7 @@ fn main() -> std::io::Result<()> {
                             let _ = sink.present_argb8888_damaged(pixels, dmg, cursor);
                             compositor.release_scanout_fences();
                         }
+                    }
                     }
                 }
                 // Immediately drain any input + client IPC (such as Wayland bridge poll_input/sync)
