@@ -1,6 +1,10 @@
 [package]
 name = "aether-wire"
-version = "0.1.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-dependency binary wire protocol, OCap handle table, epoll, SHM memfd, and sync fence primitives for Aether"
+keywords.workspace = true
+categories.workspace = true
 
 [dependencies]

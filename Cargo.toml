@@ -14,20 +14,46 @@ members = [
     "crates/aether-term",
 ]
 
-[package]
-name = "aether"
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
+license = "GPL-2.0-or-later"
+keywords = ["display-server", "compositor", "wayland", "kms", "linux"]
+categories = ["gui", "os::linux-apis"]
+
+[workspace.dependencies]
+aether-wire = { version = "0.1.0", path = "crates/aether-wire" }
+aether-broker = { version = "0.1.0", path = "crates/aether-broker" }
+aether-compositor = { version = "0.1.0", path = "crates/aether-compositor" }
+aether-client = { version = "0.1.0", path = "crates/aether-client" }
+aether-kms = { version = "0.1.0", path = "crates/aether-kms" }
+aether-profiles = { version = "0.1.0", path = "crates/aether-profiles" }
+aether-input = { version = "0.1.0", path = "crates/aether-input" }
+aether-shell = { version = "0.1.0", path = "crates/aether-shell" }
+aether-wayland-bridge = { version = "0.1.0", path = "crates/aether-wayland-bridge" }
+aether-gpu = { version = "0.1.0", path = "crates/aether-gpu" }
+aether-term = { version = "0.1.0", path = "crates/aether-term" }
+
+[package]
+name = "aether-display"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Capability-based Linux display server, DRM/KMS + Vulkan compositor, Wayland/Xwayland bridge, tiling shell, and native terminal"
+readme = "README.md"
+keywords.workspace = true
+categories.workspace = true
+exclude = ["run.sh", "firefox.sh"]
 
 [dependencies]
-aether-wire = { path = "crates/aether-wire" }
-aether-broker = { path = "crates/aether-broker" }
-aether-compositor = { path = "crates/aether-compositor" }
-aether-client = { path = "crates/aether-client" }
-aether-kms = { path = "crates/aether-kms" }
-aether-profiles = { path = "crates/aether-profiles" }
-aether-input = { path = "crates/aether-input" }
-aether-shell = { path = "crates/aether-shell" }
-aether-wayland-bridge = { path = "crates/aether-wayland-bridge" }
-aether-gpu = { path = "crates/aether-gpu" }
-aether-term = { path = "crates/aether-term" }
+aether-wire = { workspace = true }
+aether-broker = { workspace = true }
+aether-compositor = { workspace = true }
+aether-client = { workspace = true }
+aether-kms = { workspace = true }
+aether-profiles = { workspace = true }
+aether-input = { workspace = true }
+aether-shell = { workspace = true }
+aether-wayland-bridge = { workspace = true }
+aether-gpu = { workspace = true }
+aether-term = { workspace = true }

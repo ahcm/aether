@@ -1,11 +1,15 @@
 [package]
 name = "aether-client"
-version = "0.1.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Native OCap client SDK for connecting to Aether broker and compositor daemons"
+keywords.workspace = true
+categories.workspace = true
 
 [dependencies]
-aether-wire = { path = "../aether-wire" }
+aether-wire = { workspace = true }
 
 [dev-dependencies]
-aether-broker = { path = "../aether-broker" }
-aether-compositor = { path = "../aether-compositor" }
+aether-broker = { workspace = true }
+aether-compositor = { workspace = true }

@@ -1,10 +1,14 @@
 [package]
 name = "aether-wayland-bridge"
-version = "0.1.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Isolated rootless Wayland compatibility bridge and Xwayland EWMH window manager for Aether"
+keywords.workspace = true
+categories.workspace = true
 
 [dependencies]
-aether-wire = { path = "../aether-wire" }
-aether-client = { path = "../aether-client" }
-aether-kms = { path = "../aether-kms" }
-aether-gpu = { path = "../aether-gpu" }
+aether-wire = { workspace = true }
+aether-client = { workspace = true }
+aether-kms = { workspace = true }
+aether-gpu = { workspace = true }

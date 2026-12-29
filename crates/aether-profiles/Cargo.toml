@@ -1,8 +1,12 @@
 [package]
 name = "aether-profiles"
-version = "0.1.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Optional Aether protocol profiles for network delta streaming, VM boundaries, TEE bounce buffers, and XR leases"
+keywords.workspace = true
+categories.workspace = true
 
 [dependencies]
-aether-wire = { path = "../aether-wire" }
-aether-kms = { path = "../aether-kms" }
+aether-wire = { workspace = true }
+aether-kms = { workspace = true }
