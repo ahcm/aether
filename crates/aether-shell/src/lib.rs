@@ -106,7 +106,12 @@ impl MasterStackTiler {
     pub fn sync_windows(&mut self, surfaces: &[SurfaceInfo]) {
         let mut live: Vec<u64> = surfaces
             .iter()
-            .filter(|s| s.stratum == Stratum::Normal && s.parent_id.is_none())
+            .filter(|s| {
+                s.stratum == Stratum::Normal
+                    && s.parent_id.is_none()
+                    && s.width > 0
+                    && s.height > 0
+            })
             .map(|s| s.surface_id)
             .collect();
         live.sort_unstable();
@@ -366,7 +371,12 @@ impl MasterStackTiler {
     pub fn compute_layout(&self, surfaces: &[SurfaceInfo]) -> Vec<(u64, Rect)> {
         let mut live: Vec<u64> = surfaces
             .iter()
-            .filter(|s| s.stratum == Stratum::Normal && s.parent_id.is_none())
+            .filter(|s| {
+                s.stratum == Stratum::Normal
+                    && s.parent_id.is_none()
+                    && s.width > 0
+                    && s.height > 0
+            })
             .map(|s| s.surface_id)
             .collect();
         live.sort_unstable();

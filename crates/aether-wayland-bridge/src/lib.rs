@@ -378,6 +378,58 @@ struct RegionState {
     rects: Vec<Rect>,
 }
 
+#[derive(Clone, Copy, Default)]
+struct XdgPositionerState {
+    width: i32,
+    height: i32,
+    anchor_x: i32,
+    anchor_y: i32,
+    anchor_w: i32,
+    anchor_h: i32,
+    anchor: u32,
+    gravity: u32,
+    offset_x: i32,
+    offset_y: i32,
+}
+
+impl XdgPositionerState {
+    /// Computes popup `(x, y, width, height)` in parent-local logical coordinates per `xdg-shell`.
+    fn resolve(&self, parent_logical: (i32, i32)) -> (i32, i32, i32, i32) {
+        let w = if self.width > 0 { self.width } else { 240 };
+        let h = if self.height > 0 { self.height } else { 200 };
+        let ax = match self.anchor {
+            3 | 5 | 6 => self.anchor_x,
+            4 | 7 | 8 => self.anchor_x.saturating_add(self.anchor_w),
+            _ => self.anchor_x.saturating_add(self.anchor_w / 2),
+        };
+        let ay = match self.anchor {
+            1 | 5 | 7 => self.anchor_y,
+            2 | 6 | 8 => self.anchor_y.saturating_add(self.anchor_h),
+            _ => self.anchor_y.saturating_add(self.anchor_h / 2),
+        };
+        let mut px = match self.gravity {
+            3 | 5 | 6 => ax.saturating_sub(w),
+            4 | 7 | 8 => ax,
+            _ => ax.saturating_sub(w / 2),
+        }
+        .saturating_add(self.offset_x);
+        let mut py = match self.gravity {
+            1 | 5 | 7 => ay.saturating_sub(h),
+            2 | 6 | 8 => ay,
+            _ => ay.saturating_sub(h / 2),
+        }
+        .saturating_add(self.offset_y);
+        let (pw, ph) = parent_logical;
+        if pw > 0 {
+            px = px.clamp(0, (pw - w).max(0));
+        }
+        if ph > 0 {
+            py = py.clamp(0, (ph - h).max(0));
+        }
+        (px, py, w, h)
+    }
+}
+
 struct WlSurfaceState {
     aether_handle: Option<Handle>,
     aether_surface_id: Option<u64>,
@@ -394,6 +446,7 @@ struct WlSurfaceState {
     is_cursor: bool,
     xdg_surface_id: Option<u32>,
     xdg_toplevel_id: Option<u32>,
+    xdg_popup_id: Option<u32>,
     pending_xwayland_serial: Option<u64>,
     xwayland_serial: Option<u64>,
     x11_window_id: Option<u32>,
@@ -424,6 +477,14 @@ impl WlSurfaceState {
         self.xdg_toplevel_id.is_some()
             || (self.x11_window_id.is_some() && !self.x11_override_redirect)
     }
+
+    fn has_visible_role(&self) -> bool {
+        !self.is_cursor
+            && (self.xdg_toplevel_id.is_some()
+                || self.xdg_popup_id.is_some()
+                || self.parent_wl_surface.is_some()
+                || self.x11_window_id.is_some())
+    }
 }
 
 struct WaylandClientSession {
@@ -446,6 +507,7 @@ struct WaylandClientSession {
     color_feedbacks: Vec<u32>,
     next_color_desc_identity: u32,
     regions: HashMap<u32, RegionState>,
+    positioners: HashMap<u32, XdgPositionerState>,
     surfaces: HashMap<u32, WlSurfaceState>,
     aether_to_wl_surface: HashMap<u64, u32>,
     /// All active `wl_pointer` resources `(obj_id, seat_version)` bound by this client.
@@ -849,16 +911,69 @@ impl WaylandClientSession {
         self.send_event(feedback_id, 0, &[]);
     }
 
+    fn destroy_aether_surface(&mut self, wl_sid: u32) {
+        if self.pointer_entered_surface == Some(wl_sid) {
+            let ptrs = self.pointers.clone();
+            let serial = self.next_serial();
+            let mut leave = Vec::new();
+            wl_put_u32(&mut leave, serial);
+            wl_put_u32(&mut leave, wl_sid);
+            for &(pid, ver) in &ptrs {
+                self.send_event(pid, 1, &leave);
+                self.send_pointer_frame(pid, ver);
+            }
+            self.pointer_entered_surface = None;
+        }
+        if self.keyboard_entered_surface == Some(wl_sid) {
+            let kbds = self.keyboards.clone();
+            let serial = self.next_serial();
+            let mut leave = Vec::new();
+            wl_put_u32(&mut leave, serial);
+            wl_put_u32(&mut leave, wl_sid);
+            for &(kid, _) in &kbds {
+                self.send_event(kid, 2, &leave);
+            }
+            self.keyboard_entered_surface = None;
+        }
+        if let Some(s) = self.surfaces.get_mut(&wl_sid) {
+            s.mapped = false;
+            if let Some(h) = s.aether_handle.take() {
+                let _ = self.aether_cc.destroy_surface(h);
+            }
+            if let Some(sid) = s.aether_surface_id.take() {
+                self.aether_to_wl_surface.remove(&sid);
+            }
+        }
+    }
+
+    fn resolve_popup_geometry(&self, parent_wl: Option<u32>, pos_id: u32) -> (i32, i32, i32, i32) {
+        let scale = self.output_scale().max(1) as i32;
+        let parent_logical = parent_wl
+            .and_then(|pid| self.surfaces.get(&pid))
+            .and_then(|s| s.last_tile_size)
+            .map(|(w, h)| ((w as i32) / scale, (h as i32) / scale))
+            .unwrap_or(((self.output_width as i32) / scale, (self.output_height as i32) / scale));
+        self.positioners
+            .get(&pos_id)
+            .copied()
+            .unwrap_or_default()
+            .resolve(parent_logical)
+    }
+
     fn ensure_aether_surface(&mut self, wl_sid: u32) -> Option<Handle> {
         if let Some(h) = self.surfaces.get(&wl_sid).and_then(|s| s.aether_handle) {
             return Some(h);
         }
-        let parent_wl = self.surfaces.get(&wl_sid)?.parent_wl_surface;
+        let (parent_wl, is_popup) = {
+            let s = self.surfaces.get(&wl_sid)?;
+            (s.parent_wl_surface, s.xdg_popup_id.is_some())
+        };
         if let Some(parent_id) = parent_wl {
             let parent_handle = self.ensure_aether_surface(parent_id)?;
+            let z = if is_popup { 10 } else { 1 };
             if let Ok((h, sid)) =
                 self.aether_cc
-                    .create_subsurface(self.aether_surf_cap, parent_handle, 1, false)
+                    .create_subsurface(self.aether_surf_cap, parent_handle, z, false)
             {
                 if let Some(s) = self.surfaces.get_mut(&wl_sid) {
                     s.aether_handle = Some(h);
@@ -872,7 +987,7 @@ impl WaylandClientSession {
         let stratum = if self
             .surfaces
             .get(&wl_sid)
-            .is_some_and(|s| s.x11_override_redirect)
+            .is_some_and(|s| s.x11_override_redirect || s.xdg_popup_id.is_some())
             && self.aether_max_stratum >= Stratum::Floating
         {
             Stratum::Floating
@@ -1766,6 +1881,7 @@ impl WaylandClientSession {
                             is_cursor: false,
                             xdg_surface_id: None,
                             xdg_toplevel_id: None,
+                            xdg_popup_id: None,
                             pending_xwayland_serial: None,
                             xwayland_serial: None,
                             x11_window_id: None,
@@ -1813,10 +1929,15 @@ impl WaylandClientSession {
                 if let Some(s) = self.surfaces.get_mut(&wl_sid) {
                     s.parent_wl_surface = Some(parent_wl_sid);
                 }
-                let _ = self.ensure_aether_surface(wl_sid);
+                // Defer Aether surface creation until the subsurface commits a real buffer so
+                // hidden parent dummy toplevels (e.g. Firefox GTK leader windows) are not tiled.
             }
             // wl_subsurface::destroy()
-            (WlObject::Subsurface { .. }, 0) => {
+            (WlObject::Subsurface { wl_surface_id }, 0) => {
+                self.destroy_aether_surface(wl_surface_id);
+                if let Some(s) = self.surfaces.get_mut(&wl_surface_id) {
+                    s.parent_wl_surface = None;
+                }
                 self.objects.remove(&obj_id);
                 self.send_delete_id(obj_id);
             }
@@ -2087,12 +2208,68 @@ impl WaylandClientSession {
             (WlObject::XdgWmBase, 1) => {
                 if let Some(pid) = wl_get_u32(payload, &mut off) {
                     self.objects.insert(pid, WlObject::XdgPositioner);
+                    self.positioners.insert(pid, XdgPositionerState::default());
                 }
             }
             // xdg_positioner::destroy()
             (WlObject::XdgPositioner, 0) => {
+                self.positioners.remove(&obj_id);
                 self.objects.remove(&obj_id);
                 self.send_delete_id(obj_id);
+            }
+            // xdg_positioner::set_size(width, height)
+            (WlObject::XdgPositioner, 1) => {
+                if let (Some(w), Some(h)) =
+                    (wl_get_i32(payload, &mut off), wl_get_i32(payload, &mut off))
+                {
+                    if let Some(p) = self.positioners.get_mut(&obj_id) {
+                        p.width = w;
+                        p.height = h;
+                    }
+                }
+            }
+            // xdg_positioner::set_anchor_rect(x, y, width, height)
+            (WlObject::XdgPositioner, 2) => {
+                if let (Some(x), Some(y), Some(w), Some(h)) = (
+                    wl_get_i32(payload, &mut off),
+                    wl_get_i32(payload, &mut off),
+                    wl_get_i32(payload, &mut off),
+                    wl_get_i32(payload, &mut off),
+                ) {
+                    if let Some(p) = self.positioners.get_mut(&obj_id) {
+                        p.anchor_x = x;
+                        p.anchor_y = y;
+                        p.anchor_w = w;
+                        p.anchor_h = h;
+                    }
+                }
+            }
+            // xdg_positioner::set_anchor(anchor)
+            (WlObject::XdgPositioner, 3) => {
+                if let Some(a) = wl_get_u32(payload, &mut off) {
+                    if let Some(p) = self.positioners.get_mut(&obj_id) {
+                        p.anchor = a;
+                    }
+                }
+            }
+            // xdg_positioner::set_gravity(gravity)
+            (WlObject::XdgPositioner, 4) => {
+                if let Some(g) = wl_get_u32(payload, &mut off) {
+                    if let Some(p) = self.positioners.get_mut(&obj_id) {
+                        p.gravity = g;
+                    }
+                }
+            }
+            // xdg_positioner::set_offset(x, y)
+            (WlObject::XdgPositioner, 6) => {
+                if let (Some(x), Some(y)) =
+                    (wl_get_i32(payload, &mut off), wl_get_i32(payload, &mut off))
+                {
+                    if let Some(p) = self.positioners.get_mut(&obj_id) {
+                        p.offset_x = x;
+                        p.offset_y = y;
+                    }
+                }
             }
             // xdg_wm_base::get_xdg_surface(id, surface)
             (WlObject::XdgWmBase, 2) => {
@@ -2135,8 +2312,29 @@ impl WaylandClientSession {
             // xdg_surface::get_popup(id, parent, positioner)
             (WlObject::XdgSurface { wl_surface_id }, 2) => {
                 if let Some(popup_id) = wl_get_u32(payload, &mut off) {
-                    let _parent_xdg = wl_get_u32(payload, &mut off);
-                    let _pos = wl_get_u32(payload, &mut off);
+                    let parent_xdg = wl_get_u32(payload, &mut off).unwrap_or(0);
+                    let pos_id = wl_get_u32(payload, &mut off).unwrap_or(0);
+                    let parent_wl = if parent_xdg != 0 {
+                        match self.objects.get(&parent_xdg) {
+                            Some(&WlObject::XdgSurface {
+                                wl_surface_id: p_wl,
+                            }) => Some(p_wl),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    }
+                    .or(self.keyboard_entered_surface)
+                    .or_else(|| {
+                        self.surfaces
+                            .iter()
+                            .find(|(id, s)| {
+                                **id != wl_surface_id && s.mapped && s.is_managed_toplevel()
+                            })
+                            .map(|(&id, _)| id)
+                    })
+                    .filter(|&p| p != wl_surface_id);
+                    let (px, py, pw, ph) = self.resolve_popup_geometry(parent_wl, pos_id);
                     self.objects.insert(
                         popup_id,
                         WlObject::XdgPopup {
@@ -2144,11 +2342,17 @@ impl WaylandClientSession {
                             wl_surface_id,
                         },
                     );
+                    if let Some(s) = self.surfaces.get_mut(&wl_surface_id) {
+                        s.xdg_popup_id = Some(popup_id);
+                        s.parent_wl_surface = parent_wl;
+                        s.sub_pos_x = px;
+                        s.sub_pos_y = py;
+                    }
                     let mut pcfg = Vec::new();
-                    wl_put_i32(&mut pcfg, 0);
-                    wl_put_i32(&mut pcfg, 0);
-                    wl_put_i32(&mut pcfg, 240);
-                    wl_put_i32(&mut pcfg, 200);
+                    wl_put_i32(&mut pcfg, px);
+                    wl_put_i32(&mut pcfg, py);
+                    wl_put_i32(&mut pcfg, pw);
+                    wl_put_i32(&mut pcfg, ph);
                     self.send_event(popup_id, 0, &pcfg); // xdg_popup::configure
                     let serial = self.next_serial();
                     let mut scfg = Vec::new();
@@ -2157,9 +2361,49 @@ impl WaylandClientSession {
                 }
             }
             // xdg_popup::destroy()
-            (WlObject::XdgPopup { .. }, 0) => {
+            (WlObject::XdgPopup { wl_surface_id, .. }, 0) => {
+                self.destroy_aether_surface(wl_surface_id);
+                if let Some(s) = self.surfaces.get_mut(&wl_surface_id) {
+                    s.xdg_popup_id = None;
+                    s.parent_wl_surface = None;
+                }
                 self.objects.remove(&obj_id);
                 self.send_delete_id(obj_id);
+            }
+            // xdg_popup::reposition(positioner, token)
+            (
+                WlObject::XdgPopup {
+                    xdg_surface_id,
+                    wl_surface_id,
+                },
+                2,
+            ) => {
+                if let (Some(pos_id), Some(token)) =
+                    (wl_get_u32(payload, &mut off), wl_get_u32(payload, &mut off))
+                {
+                    let parent_wl = self
+                        .surfaces
+                        .get(&wl_surface_id)
+                        .and_then(|s| s.parent_wl_surface);
+                    let (px, py, pw, ph) = self.resolve_popup_geometry(parent_wl, pos_id);
+                    if let Some(s) = self.surfaces.get_mut(&wl_surface_id) {
+                        s.sub_pos_x = px;
+                        s.sub_pos_y = py;
+                    }
+                    let mut rep = Vec::new();
+                    wl_put_u32(&mut rep, token);
+                    self.send_event(obj_id, 2, &rep); // xdg_popup::repositioned
+                    let mut pcfg = Vec::new();
+                    wl_put_i32(&mut pcfg, px);
+                    wl_put_i32(&mut pcfg, py);
+                    wl_put_i32(&mut pcfg, pw);
+                    wl_put_i32(&mut pcfg, ph);
+                    self.send_event(obj_id, 0, &pcfg); // xdg_popup::configure
+                    let serial = self.next_serial();
+                    let mut scfg = Vec::new();
+                    wl_put_u32(&mut scfg, serial);
+                    self.send_event(xdg_surface_id, 0, &scfg); // xdg_surface::configure
+                }
             }
             // xdg_surface::ack_configure(serial)
             (WlObject::XdgSurface { wl_surface_id }, 4) => {
@@ -2168,6 +2412,7 @@ impl WaylandClientSession {
             }
             // xdg_toplevel::destroy()
             (WlObject::XdgToplevel { wl_surface_id, .. }, 0) => {
+                self.destroy_aether_surface(wl_surface_id);
                 if let Some(s) = self.surfaces.get_mut(&wl_surface_id) {
                     s.xdg_toplevel_id = None;
                     s.fullscreen = false;
@@ -2342,6 +2587,7 @@ impl WaylandClientSession {
                         if let Some(s) = self.surfaces.get_mut(&surf_id) {
                             s.is_cursor = true;
                         }
+                        self.destroy_aether_surface(surf_id);
                     }
                 }
             }
@@ -3227,12 +3473,26 @@ impl WaylandClientSession {
     }
 
     fn commit_wl_surface(&mut self, wl_sid: u32) {
-        let Some(is_cursor) = self.surfaces.get(&wl_sid).map(|s| s.is_cursor) else {
+        // Latch pending xwayland_surface_v1 serial on commit before checking surface role.
+        let defer_unpaired_xwl = if let Some(s) = self.surfaces.get_mut(&wl_sid) {
+            if let Some(ser) = s.pending_xwayland_serial.take() {
+                s.xwayland_serial = Some(ser);
+            }
+            s.xwayland_serial.is_some() && s.x11_window_id.is_none()
+        } else {
             return;
         };
-        if is_cursor {
+        if defer_unpaired_xwl {
+            return;
+        }
+        let has_role = self
+            .surfaces
+            .get(&wl_sid)
+            .is_some_and(WlSurfaceState::has_visible_role);
+        if !has_role {
             let (buf_id, frame_cbs) = {
                 let s = self.surfaces.get_mut(&wl_sid).unwrap();
+                s.pending_buffer_changed = false;
                 (
                     s.pending_buffer.take(),
                     std::mem::take(&mut s.pending_frame_cbs),
@@ -3249,19 +3509,6 @@ impl WaylandClientSession {
                 self.send_event(cb_id, 0, &args);
                 self.send_delete_id(cb_id);
             }
-            return;
-        }
-
-        // Latch pending xwayland_surface_v1 serial on commit.
-        let defer_unpaired_xwl = if let Some(s) = self.surfaces.get_mut(&wl_sid) {
-            if let Some(ser) = s.pending_xwayland_serial.take() {
-                s.xwayland_serial = Some(ser);
-            }
-            s.xwayland_serial.is_some() && s.x11_window_id.is_none()
-        } else {
-            false
-        };
-        if defer_unpaired_xwl {
             return;
         }
 
@@ -4186,6 +4433,7 @@ impl WaylandBridgeServer {
             color_feedbacks: Vec::new(),
             next_color_desc_identity: 1,
             regions: HashMap::new(),
+            positioners: HashMap::new(),
             surfaces: HashMap::new(),
             aether_to_wl_surface: HashMap::new(),
             pointers: Vec::new(),

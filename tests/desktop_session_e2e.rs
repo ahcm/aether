@@ -1199,6 +1199,27 @@ fn wayland_bridge_forwards_empty_input_region_subsurface_and_scales_hidpi_pointe
     let mut b = Vec::new();
     wl_put_u32(&mut b, 14);
     wl.send_bytes(&wl_encode_msg(12, 5, &b), &[]).unwrap(); // set_input_region(14)
+    // Commit a buffer on the subsurface so it maps in the compositor.
+    let sub_shm = solid_shm_buffer(8, 8, 0xFF11_2233).unwrap();
+    let mut b = Vec::new();
+    wl_put_u32(&mut b, 16);
+    wl_put_i32(&mut b, 8 * 8 * 4);
+    wl.send_bytes(&wl_encode_msg(5, 0, &b), &[sub_shm.as_fd()])
+        .unwrap(); // wl_shm::create_pool(16)
+    let mut b = Vec::new();
+    wl_put_u32(&mut b, 17);
+    wl_put_i32(&mut b, 0);
+    wl_put_i32(&mut b, 8);
+    wl_put_i32(&mut b, 8);
+    wl_put_i32(&mut b, 8 * 4);
+    wl_put_u32(&mut b, WL_SHM_FORMAT_ARGB8888);
+    wl.send_bytes(&wl_encode_msg(16, 0, &b), &[]).unwrap(); // create_buffer(17)
+    let mut b = Vec::new();
+    wl_put_u32(&mut b, 17);
+    wl_put_i32(&mut b, 0);
+    wl_put_i32(&mut b, 0);
+    wl.send_bytes(&wl_encode_msg(12, 1, &b), &[]).unwrap(); // attach(17)
+    wl.send_bytes(&wl_encode_msg(12, 6, &[]), &[]).unwrap(); // commit(12)
 
     // Inject PointerMove(x=40, y=60 physical) targeting the subsurface's Aether ID.
     let mut tbc = BrokerClient::connect(&trusted_sock).unwrap();
@@ -1892,6 +1913,7 @@ fn wp_viewporter_scales_buffer_and_xdg_output_reports_logical_4k() {
         (GLOBAL_WL_OUTPUT, "wl_output", 4, 5),
         (GLOBAL_WP_VIEWPORTER, "wp_viewporter", 1, 6),
         (GLOBAL_ZXDG_OUTPUT_MANAGER, "zxdg_output_manager_v1", 3, 7),
+        (GLOBAL_XDG_WM_BASE, "xdg_wm_base", 2, 14),
     ] {
         let mut args = Vec::new();
         wl_put_u32(&mut args, name);
@@ -1907,10 +1929,17 @@ fn wp_viewporter_scales_buffer_and_xdg_output_reports_logical_4k() {
     wl_put_u32(&mut b, 5);
     wl.send_bytes(&wl_encode_msg(7, 1, &b), &[]).unwrap();
 
-    // Create wl_surface(9), wp_viewport(10), set_destination(100, 80) -> physical 200x160 on 4K!
+    // Create wl_surface(9) with xdg_toplevel role, wp_viewport(10), set_destination(100, 80) -> physical 200x160 on 4K!
     let mut b = Vec::new();
     wl_put_u32(&mut b, 9);
     wl.send_bytes(&wl_encode_msg(3, 0, &b), &[]).unwrap();
+    let mut b = Vec::new();
+    wl_put_u32(&mut b, 15);
+    wl_put_u32(&mut b, 9);
+    wl.send_bytes(&wl_encode_msg(14, 2, &b), &[]).unwrap(); // get_xdg_surface(15, 9)
+    let mut b = Vec::new();
+    wl_put_u32(&mut b, 16);
+    wl.send_bytes(&wl_encode_msg(15, 1, &b), &[]).unwrap(); // get_toplevel(16)
     let mut b = Vec::new();
     wl_put_u32(&mut b, 10);
     wl_put_u32(&mut b, 9);
@@ -2911,6 +2940,7 @@ fn wayland_color_manager_v1_hdr10_metadata_and_10bit_dmabuf() {
         (GLOBAL_WL_OUTPUT, "wl_output", 4u32, 4u32),
         (GLOBAL_ZWP_LINUX_DMABUF, "zwp_linux_dmabuf_v1", 4u32, 5u32),
         (GLOBAL_WP_COLOR_MANAGER, "wp_color_manager_v1", 1u32, 6u32),
+        (GLOBAL_XDG_WM_BASE, "xdg_wm_base", 2u32, 17u32),
     ] {
         let mut args = Vec::new();
         wl_put_u32(&mut args, global);
@@ -2935,10 +2965,17 @@ fn wayland_color_manager_v1_hdr10_metadata_and_10bit_dmabuf() {
     wl_put_u32(&mut a, 9);
     wl.send_bytes(&wl_encode_msg(8, 1, &a), &[]).unwrap();
 
-    // Create surface(10), color_management_surface(11), parametric creator(12) -> 1200-nit BT.2020 PQ desc(13).
+    // Create surface(10) with xdg_toplevel role, color_management_surface(11), parametric creator(12) -> 1200-nit BT.2020 PQ desc(13).
     let mut a = Vec::new();
     wl_put_u32(&mut a, 10);
     wl.send_bytes(&wl_encode_msg(3, 0, &a), &[]).unwrap();
+    let mut a = Vec::new();
+    wl_put_u32(&mut a, 18);
+    wl_put_u32(&mut a, 10);
+    wl.send_bytes(&wl_encode_msg(17, 2, &a), &[]).unwrap(); // get_xdg_surface(18, 10)
+    let mut a = Vec::new();
+    wl_put_u32(&mut a, 19);
+    wl.send_bytes(&wl_encode_msg(18, 1, &a), &[]).unwrap(); // get_toplevel(19)
     let mut a = Vec::new();
     wl_put_u32(&mut a, 11);
     wl_put_u32(&mut a, 10);
@@ -3324,6 +3361,269 @@ fn wayland_background_commit_preserves_keyboard_focus() {
     assert!(saw_press && saw_release, "focused surface must receive press and release cleanly");
 
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    drop(wl);
+    drop(bridge);
+    bg.join().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wayland_xdg_popup_and_roleless_surface_do_not_open_tiles() {
+    let pid = std::process::id();
+    let dir = std::env::temp_dir().join(format!("aether-popup-roles-{pid}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let comp_sock = dir.join("compositor.sock");
+    let broker_sock = dir.join("broker.sock");
+    let wl_sock = dir.join("wayland-0");
+
+    let (comp_ctrl, broker_ctrl) = SeqPacketStream::pair().unwrap();
+    let comp_listener = SeqPacketListener::bind(&comp_sock).unwrap();
+    let broker_listener = SeqPacketListener::bind(&broker_sock).unwrap();
+
+    let cfg = CompositorConfig::headless(1280, 720);
+    let mut comp = HeadlessCompositor::new(cfg, Some(comp_listener), Some(comp_ctrl)).unwrap();
+    let mut broker = PolicyBroker::new(
+        Some(broker_listener),
+        Some(broker_ctrl),
+        PolicyConfig::default(),
+    )
+    .unwrap();
+
+    let (snap_tx, snap_rx) = std::sync::mpsc::channel::<Vec<(u64, Option<u64>, i32, i32, u32, u32)>>();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_bg = stop.clone();
+    let bg = thread::spawn(move || {
+        while !stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
+            let _ = broker.poll_once();
+            let _ = comp.poll_once();
+            if comp.has_pending_commits() || comp.is_dirty() {
+                comp.step_frame();
+            }
+            if let Some((_, layers, _)) = comp.gpu_direct_scene() {
+                let _ = layers.len();
+            }
+            let _ = snap_tx.send(Vec::new());
+            thread::sleep(Duration::from_millis(2));
+        }
+    });
+    drop(snap_rx);
+
+    let mut bridge = WaylandBridgeServer::bind(&wl_sock, &broker_sock, &comp_sock).unwrap();
+    let wl = UnixStreamFd::connect(&wl_sock).unwrap();
+    wl.set_nonblocking(true).unwrap();
+
+    let mut a = Vec::new();
+    wl_put_u32(&mut a, 2);
+    wl.send_bytes(&wl_encode_msg(WL_DISPLAY_ID, 1, &a), &[]).unwrap();
+    let bind = |name: u32, iface: &str, ver: u32, id: u32| {
+        let mut p = Vec::new();
+        wl_put_u32(&mut p, name);
+        wl_put_str(&mut p, iface);
+        wl_put_u32(&mut p, ver);
+        wl_put_u32(&mut p, id);
+        wl.send_bytes(&wl_encode_msg(2, 0, &p), &[]).unwrap();
+    };
+    bind(GLOBAL_WL_COMPOSITOR, "wl_compositor", 4, 3);
+    bind(GLOBAL_WL_SHM, "wl_shm", 1, 4);
+    bind(GLOBAL_XDG_WM_BASE, "xdg_wm_base", 3, 5);
+    bind(GLOBAL_WL_SUBCOMPOSITOR, "wl_subcompositor", 1, 6);
+
+    // 32x32 SHM buffer (id=10).
+    let shm = solid_shm_buffer(32, 32, 0xFF33_6699).unwrap();
+    let mut a = Vec::new();
+    wl_put_u32(&mut a, 9);
+    wl_put_i32(&mut a, 32 * 32 * 4);
+    wl.send_bytes(&wl_encode_msg(4, 0, &a), &[shm.as_fd()]).unwrap();
+    let mut a = Vec::new();
+    wl_put_u32(&mut a, 10);
+    wl_put_i32(&mut a, 0);
+    wl_put_i32(&mut a, 32);
+    wl_put_i32(&mut a, 32);
+    wl_put_i32(&mut a, 32 * 4);
+    wl_put_u32(&mut a, WL_SHM_FORMAT_ARGB8888);
+    wl.send_bytes(&wl_encode_msg(9, 0, &a), &[]).unwrap();
+
+    // 1. Roleless cursor/probe surface(20) commits a buffer -> must NOT create any Aether tile.
+    let mut a = Vec::new();
+    wl_put_u32(&mut a, 20);
+    wl.send_bytes(&wl_encode_msg(3, 0, &a), &[]).unwrap();
+    let mut a = Vec::new();
+    wl_put_u32(&mut a, 10);
+    wl_put_i32(&mut a, 0);
+    wl_put_i32(&mut a, 0);
+    wl.send_bytes(&wl_encode_msg(20, 1, &a), &[]).unwrap();
+    wl.send_bytes(&wl_encode_msg(20, 6, &[]), &[]).unwrap();
+
+    // 2. Hidden GTK dummy toplevel(21) with uncommitted subsurface(24) -> must NOT create a tile.
+    let mut a = Vec::new();
+    wl_put_u32(&mut a, 21);
+    wl.send_bytes(&wl_encode_msg(3, 0, &a), &[]).unwrap();
+    let mut a = Vec::new();
+    wl_put_u32(&mut a, 22);
+    wl_put_u32(&mut a, 21);
+    wl.send_bytes(&wl_encode_msg(5, 2, &a), &[]).unwrap();
+    let mut a = Vec::new();
+    wl_put_u32(&mut a, 23);
+    wl.send_bytes(&wl_encode_msg(22, 1, &a), &[]).unwrap();
+    let mut a = Vec::new();
+    wl_put_u32(&mut a, 24);
+    wl.send_bytes(&wl_encode_msg(3, 0, &a), &[]).unwrap();
+    let mut a = Vec::new();
+    wl_put_u32(&mut a, 25);
+    wl_put_u32(&mut a, 24);
+    wl_put_u32(&mut a, 21);
+    wl.send_bytes(&wl_encode_msg(6, 1, &a), &[]).unwrap();
+
+    // 3. Real Firefox main toplevel(30, xdg=31, top=32) commits buffer -> 1 root tile.
+    let mut a = Vec::new();
+    wl_put_u32(&mut a, 30);
+    wl.send_bytes(&wl_encode_msg(3, 0, &a), &[]).unwrap();
+    let mut a = Vec::new();
+    wl_put_u32(&mut a, 31);
+    wl_put_u32(&mut a, 30);
+    wl.send_bytes(&wl_encode_msg(5, 2, &a), &[]).unwrap();
+    let mut a = Vec::new();
+    wl_put_u32(&mut a, 32);
+    wl.send_bytes(&wl_encode_msg(31, 1, &a), &[]).unwrap();
+    let mut a = Vec::new();
+    wl_put_u32(&mut a, 10);
+    wl_put_i32(&mut a, 0);
+    wl_put_i32(&mut a, 0);
+    wl.send_bytes(&wl_encode_msg(30, 1, &a), &[]).unwrap();
+    wl.send_bytes(&wl_encode_msg(30, 6, &[]), &[]).unwrap();
+
+    // 4. Dropdown xdg_popup(42) on xdg_surface(41, wl_surface=40) anchored at (100, 40, 200, 30)
+    // with bottom-left anchor(6) + bottom-right gravity(8) + size(180, 120) -> must be child subsurface, not root tile!
+    let mut a = Vec::new();
+    wl_put_u32(&mut a, 39);
+    wl.send_bytes(&wl_encode_msg(5, 1, &a), &[]).unwrap(); // create_positioner(39)
+    let mut a = Vec::new();
+    wl_put_i32(&mut a, 180);
+    wl_put_i32(&mut a, 120);
+    wl.send_bytes(&wl_encode_msg(39, 1, &a), &[]).unwrap(); // set_size
+    let mut a = Vec::new();
+    wl_put_i32(&mut a, 100);
+    wl_put_i32(&mut a, 40);
+    wl_put_i32(&mut a, 200);
+    wl_put_i32(&mut a, 30);
+    wl.send_bytes(&wl_encode_msg(39, 2, &a), &[]).unwrap(); // set_anchor_rect
+    let mut a = Vec::new();
+    wl_put_u32(&mut a, 6); // bottom_left
+    wl.send_bytes(&wl_encode_msg(39, 3, &a), &[]).unwrap();
+    let mut a = Vec::new();
+    wl_put_u32(&mut a, 8); // bottom_right
+    wl.send_bytes(&wl_encode_msg(39, 4, &a), &[]).unwrap();
+
+    let mut a = Vec::new();
+    wl_put_u32(&mut a, 40);
+    wl.send_bytes(&wl_encode_msg(3, 0, &a), &[]).unwrap();
+    let mut a = Vec::new();
+    wl_put_u32(&mut a, 41);
+    wl_put_u32(&mut a, 40);
+    wl.send_bytes(&wl_encode_msg(5, 2, &a), &[]).unwrap();
+    let mut a = Vec::new();
+    wl_put_u32(&mut a, 42);
+    wl_put_u32(&mut a, 31); // parent = main xdg_surface(31)
+    wl_put_u32(&mut a, 39); // positioner(39)
+    wl.send_bytes(&wl_encode_msg(41, 2, &a), &[]).unwrap(); // get_popup(42)
+    let mut a = Vec::new();
+    wl_put_u32(&mut a, 10);
+    wl_put_i32(&mut a, 0);
+    wl_put_i32(&mut a, 0);
+    wl.send_bytes(&wl_encode_msg(40, 1, &a), &[]).unwrap();
+    wl.send_bytes(&wl_encode_msg(40, 6, &[]), &[]).unwrap();
+
+    // Verify xdg_popup::configure reports exact resolved rect (100, 70, 180, 120).
+    let mut rx = Vec::new();
+    let mut tmp = [0u8; 4096];
+    let mut fds = Vec::new();
+    let mut popup_cfg = None;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline && popup_cfg.is_none() {
+        bridge.poll_once().unwrap();
+        if let Ok(n) = wl.recv_bytes(&mut tmp, &mut fds) {
+            if n > 0 {
+                rx.extend_from_slice(&tmp[..n]);
+                fds.clear();
+            }
+        }
+        while rx.len() >= 8 {
+            let oid = u32::from_le_bytes(rx[0..4].try_into().unwrap());
+            let w1 = u32::from_le_bytes(rx[4..8].try_into().unwrap());
+            let op = (w1 & 0xFFFF) as u16;
+            let sz = (w1 >> 16) as usize;
+            if rx.len() < sz {
+                break;
+            }
+            if oid == 42 && op == 0 && sz >= 24 {
+                popup_cfg = Some((
+                    i32::from_le_bytes(rx[8..12].try_into().unwrap()),
+                    i32::from_le_bytes(rx[12..16].try_into().unwrap()),
+                    i32::from_le_bytes(rx[16..20].try_into().unwrap()),
+                    i32::from_le_bytes(rx[20..24].try_into().unwrap()),
+                ));
+            }
+            rx.drain(..sz);
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(popup_cfg, Some((100, 70, 180, 120)));
+
+    // Inspect compositor surface list via LayoutControl: must have ONLY 1 root Normal surface
+    // (main toplevel 30) and 1 child subsurface (popup 40), and destroying popup removes the child.
+    let mut lbc = BrokerClient::connect(&broker_sock).unwrap();
+    let mut lcc = CompositorClient::connect(&comp_sock).unwrap();
+    let (_, ltok) = lbc.authenticate().unwrap();
+    let (_, _, lay_tok) = lbc
+        .request_capability(CapabilityScope::LayoutControl, 0)
+        .unwrap();
+    thread::sleep(Duration::from_millis(20));
+    lcc.hello(ltok).unwrap();
+    let lay_h = lcc.activate_capability(lay_tok).unwrap();
+
+    let mut list = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        bridge.poll_once().unwrap();
+        list = lcc.list_surfaces(lay_h).unwrap();
+        if list.iter().any(|s| s.parent_id.is_some()) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    let roots: Vec<_> = list
+        .iter()
+        .filter(|s| s.stratum == Stratum::Normal && s.parent_id.is_none())
+        .collect();
+    let children: Vec<_> = list.iter().filter(|s| s.parent_id.is_some()).collect();
+    assert_eq!(
+        roots.len(),
+        1,
+        "roleless surface, uncommitted dummy toplevel, and xdg_popup must not open extra root tiles (list={list:?})"
+    );
+    assert_eq!(children.len(), 1, "xdg_popup must attach as child subsurface of parent");
+    assert_eq!(children[0].parent_id, Some(roots[0].surface_id));
+
+    // Destroy popup(42) -> child subsurface disappears immediately.
+    wl.send_bytes(&wl_encode_msg(42, 0, &[]), &[]).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut gone = false;
+    while Instant::now() < deadline {
+        bridge.poll_once().unwrap();
+        list = lcc.list_surfaces(lay_h).unwrap();
+        if list.iter().all(|s| s.parent_id.is_none()) {
+            gone = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(gone, "destroying xdg_popup must remove its Aether subsurface");
+
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    drop(lcc);
+    drop(lbc);
     drop(wl);
     drop(bridge);
     bg.join().unwrap();

@@ -1038,8 +1038,11 @@ impl HeadlessCompositor {
                 }
             }
             InputEvent::PointerButton { button, pressed } => {
+                let hit_sid = self
+                    .hit_test(self.pointer_x, self.pointer_y)
+                    .map(|(sid, _, _)| sid);
                 if pressed {
-                    if let Some((sid, _, _)) = self.hit_test(self.pointer_x, self.pointer_y) {
+                    if let Some(sid) = hit_sid {
                         let root = self.root_surface_id(sid);
                         if self.focused_surface_id != Some(root) {
                             self.focused_surface_id = Some(root);
@@ -1049,7 +1052,10 @@ impl HeadlessCompositor {
                         }
                     }
                 }
-                if let Some(sid) = self.focused_surface_id {
+                let target = hit_sid
+                    .filter(|&sid| self.focused_surface_id == Some(self.root_surface_id(sid)))
+                    .or(self.focused_surface_id);
+                if let Some(sid) = target {
                     self.deliver_input_to_surface(sid, InputEvent::PointerButton { button, pressed });
                 }
             }
