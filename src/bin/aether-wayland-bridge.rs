@@ -29,7 +29,37 @@ struct BridgeArgs {
     hdr_max_nits: u32,
 }
 
+fn print_help() {
+    print!(
+        "\
+aether-wayland-bridge - Isolated rootless Wayland and Xwayland compatibility daemon
+
+USAGE:
+    aether-wayland-bridge [OPTIONS]
+
+OPTIONS:
+    --wayland-socket <PATH>     Wayland UNIX socket path (default: /tmp/aether-wayland-0)
+    --broker-socket <PATH>      Broker socket path (default: /tmp/aether-broker.sock)
+    --compositor-socket <PATH>  Compositor socket path (default: /tmp/aether-compositor.sock)
+    --kb-layout <LAYOUT>        XKB layout (default: $XKB_DEFAULT_LAYOUT or us)
+    --kb-variant <VARIANT>      XKB variant (default: $XKB_DEFAULT_VARIANT)
+    --kb-options <OPTIONS>      XKB options (default: $XKB_DEFAULT_OPTIONS)
+    --wl-scale <1|2>            Override integer HiDPI output scale (default: auto)
+    --x11-display <DISP>        Spawn rootless Xwayland with built-in XWM (e.g. :1)
+    --hdr-preferred             Advertise BT.2020 PQ as preferred wp_color_manager_v1 output
+    --hdr-max-nits <NITS>       Advertised HDR peak luminance in nits (default: 1000)
+    -h, --help                  Print this help text and exit
+"
+    );
+}
+
 fn parse_args() -> BridgeArgs {
+    for arg in env::args().skip(1) {
+        if matches!(arg.as_str(), "-h" | "--help") {
+            print_help();
+            std::process::exit(0);
+        }
+    }
     let mut wl_sock = PathBuf::from("/tmp/aether-wayland-0");
     let mut broker_sock = PathBuf::from("/tmp/aether-broker.sock");
     let mut comp_sock = PathBuf::from("/tmp/aether-compositor.sock");

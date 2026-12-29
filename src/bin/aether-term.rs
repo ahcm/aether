@@ -96,7 +96,37 @@ struct TermArgs {
     list_fonts: bool,
 }
 
+fn print_help() {
+    print!(
+        "\
+aether-term - Native Aether HiDPI PTY terminal emulator
+
+USAGE:
+    aether-term [OPTIONS]
+
+OPTIONS:
+    -f, --font <SPEC>         Font family name, TTF/OTF path, or 'bitmap' (env: AETHER_TERM_FONT)
+    -s, --font-size <PX>      Font size in pixels (env: AETHER_TERM_FONT_SIZE; default: auto)
+    --list-fonts              List discovered system monospace fonts and exit
+    -h, --help                Print this help text and exit
+
+SHORTCUTS:
+    Ctrl++ / Ctrl+- / Ctrl+0  Zoom font in / out / reset
+    Ctrl+Shift+F / B          Cycle system monospace fonts forward / backward
+    Ctrl+Shift+C / V          Copy selection / paste clipboard
+    Middle click              Paste selection
+    Shift+PgUp / PgDn / Wheel Scrollback history
+"
+    );
+}
+
 fn parse_term_args() -> TermArgs {
+    for arg in env::args().skip(1) {
+        if matches!(arg.as_str(), "-h" | "--help") {
+            print_help();
+            std::process::exit(0);
+        }
+    }
     let mut font_spec = env::var("AETHER_TERM_FONT")
         .ok()
         .filter(|s| !s.is_empty())

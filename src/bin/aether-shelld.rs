@@ -60,7 +60,31 @@ struct ShellArgs {
     runtime_dir: PathBuf,
 }
 
+fn print_help() {
+    print!(
+        "\
+aether-shelld - Aether trusted shell status bar and master-stack/monocle tiling WM
+
+USAGE:
+    aether-shelld [OPTIONS]
+
+OPTIONS:
+    --broker-socket <PATH>         Privileged broker socket (default: /tmp/aether-trusted.sock)
+    --client-broker-socket <PATH>  Standard client broker socket passed to launched apps
+    --compositor-socket <PATH>     Compositor socket path (default: /tmp/aether-compositor.sock)
+    --runtime-dir <DIR>            XDG_RUNTIME_DIR exported to launched apps
+    -h, --help                     Print this help text and exit
+"
+    );
+}
+
 fn parse_args() -> ShellArgs {
+    for arg in env::args().skip(1) {
+        if matches!(arg.as_str(), "-h" | "--help") {
+            print_help();
+            std::process::exit(0);
+        }
+    }
     let mut broker_sock = PathBuf::from("/tmp/aether-trusted.sock");
     let mut client_broker_sock: Option<PathBuf> = None;
     let mut comp_sock = PathBuf::from("/tmp/aether-compositor.sock");

@@ -89,7 +89,44 @@ struct DaemonArgs {
     tick_ms: u64,
 }
 
+fn print_help() {
+    print!(
+        "\
+aether-compositord - Aether Data Plane compositor daemon (headless or DRM/KMS)
+
+USAGE:
+    aether-compositord [OPTIONS]
+
+OPTIONS:
+    --compositor-socket <PATH>  Client SOCK_SEQPACKET path (default: /tmp/aether-compositor.sock)
+    --control-socket <PATH>     Broker control socket path (default: /tmp/aether-control.sock)
+    --kms <DEVICE>              DRM/KMS card node (e.g. /dev/dri/card0); omit for headless mode
+    --width <PX>                Headless output width in pixels (default: 320)
+    --height <PX>               Headless output height in pixels (default: 240)
+    --tick-ms <MS>              Headless frame tick interval in ms (default: 16)
+    --refresh <HZ>              Preferred KMS refresh rate in Hz (default: highest available)
+    --vrr <auto|on|off>         Adaptive sync / VRR mode (default: auto)
+    --hdr <auto|on|off>         HDR10 BT.2020 PQ output mode (default: auto)
+    --hdr-max-nits <NITS>       HDR10 mastering peak luminance in nits (default: 1000)
+    --sdr-white-nits <NITS>     SDR reference white luminance in HDR mode (default: 203)
+    --evdev-auto                Open and grab all readable /dev/input/event* devices
+    --evdev <DEVICE>            Attach an explicit /dev/input/event* device (repeatable)
+    --natural-scroll            Reverse mouse wheel direction (or set AETHER_NATURAL_SCROLL=1)
+    --gpu                       Enable Vulkan hybrid renderer fallback
+    --no-direct-scanout         Disable zero-copy fullscreen KMS direct scanout
+    --no-gpu-scanout            Disable Vulkan GPU-direct KMS scanout
+    -h, --help                  Print this help text and exit
+"
+    );
+}
+
 fn parse_args() -> DaemonArgs {
+    for arg in env::args().skip(1) {
+        if matches!(arg.as_str(), "-h" | "--help") {
+            print_help();
+            std::process::exit(0);
+        }
+    }
     let mut cfg = DaemonArgs {
         comp_sock: PathBuf::from("/tmp/aether-compositor.sock"),
         control_sock: PathBuf::from("/tmp/aether-control.sock"),

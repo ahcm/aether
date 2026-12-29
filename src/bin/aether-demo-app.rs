@@ -36,6 +36,13 @@ fn render_window(buf: &mut [u8], w: u32, h: u32, bg: u32, px: i32, py: i32) {
 }
 
 fn main() -> std::io::Result<()> {
+    for arg in env::args().skip(1) {
+        if matches!(arg.as_str(), "-h" | "--help") {
+            println!("aether-demo-app - Native interactive Aether client demo (Esc to quit)");
+            println!("Uses AETHER_BROKER_SOCKET and AETHER_COMPOSITOR_SOCKET.");
+            return Ok(());
+        }
+    }
     let broker_sock = PathBuf::from(
         env::var("AETHER_BROKER_SOCKET").unwrap_or_else(|_| "/tmp/aether-session/broker.sock".to_owned()),
     );

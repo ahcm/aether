@@ -57,7 +57,64 @@ fn find_free_x11_display() -> Option<String> {
     None
 }
 
+fn print_help() {
+    print!(
+        "\
+aether-session - Launch Aether desktop session (compositor, broker, shell, Wayland/X11 bridge)
+
+USAGE:
+    aether-session [OPTIONS]
+
+OPTIONS:
+    --runtime-dir <DIR>       Socket directory (default: $XDG_RUNTIME_DIR/aether or /tmp/aether-session)
+    --kms <DEVICE>            DRM/KMS card node (e.g. /dev/dri/card0); omit for headless mode
+    --width <PX>              Headless output width in pixels (default: 1280)
+    --height <PX>             Headless output height in pixels (default: 720)
+    --refresh <HZ>            Preferred KMS refresh rate in Hz (default: highest available)
+    --vrr <auto|on|off>       Adaptive sync / VRR mode (default: auto; fullscreen only)
+    --hdr <auto|on|off>       HDR10 BT.2020 PQ output mode (default: auto; Shift+H toggles live)
+    --hdr-max-nits <NITS>     HDR10 mastering peak luminance in nits (default: 1000)
+    --sdr-white-nits <NITS>   SDR reference white luminance in HDR mode (default: 203)
+    --evdev-auto              Auto-open and grab all readable /dev/input/event* devices
+    --evdev <DEVICE>          Attach an explicit /dev/input/event* device (repeatable)
+    --natural-scroll          Reverse mouse wheel direction (or set AETHER_NATURAL_SCROLL=1)
+    --kb-layout <LAYOUT>      XKB layout (default: $XKB_DEFAULT_LAYOUT or us)
+    --kb-variant <VARIANT>    XKB variant (default: $XKB_DEFAULT_VARIANT)
+    --kb-options <OPTIONS>    XKB options (default: $XKB_DEFAULT_OPTIONS)
+    --wl-scale <1|2>          Override Wayland HiDPI integer scale (default: auto)
+    --term-font <SPEC>        Default aether-term font name, path, or 'bitmap' (AETHER_TERM_FONT)
+    --term-font-size <PX>     Default aether-term font size in pixels (AETHER_TERM_FONT_SIZE)
+    --exec <CMD>              Launch startup command inside the session (repeatable)
+    --gpu                     Enable Vulkan software-fallback acceleration path
+    --no-direct-scanout       Disable zero-copy fullscreen KMS direct scanout
+    --no-gpu-scanout          Disable Vulkan GPU-direct KMS scanout path
+    --no-xwayland             Do not spawn rootless Xwayland
+    -h, --help                Print this help text and exit
+
+HOTKEYS (Alt or Super):
+    Enter                     Launch aether-term
+    1..9 / Left / Right       Switch workspace (+Shift moves focused window)
+    Tab / J / K               Cycle window focus
+    H / L                     Shrink / grow master pane
+    M                         Swap focused window with master (or next in monocle)
+    F                         Toggle monocle layout
+    Shift+F                   Toggle borderless fullscreen
+    Shift+H                   Toggle live KMS HDR10 output
+    Q                         Close focused window
+    PrintScreen / P           Save PNG screenshot to ~/Pictures
+    Ctrl+Alt+F1..F12          Switch Linux VT
+    Ctrl+Alt+Backspace        Terminate session
+"
+    );
+}
+
 fn main() -> std::io::Result<()> {
+    for arg in env::args().skip(1) {
+        if matches!(arg.as_str(), "-h" | "--help") {
+            print_help();
+            return Ok(());
+        }
+    }
     let mut runtime_dir = env::var_os("XDG_RUNTIME_DIR")
         .filter(|v| !v.is_empty())
         .map(|v| PathBuf::from(v).join("aether"))

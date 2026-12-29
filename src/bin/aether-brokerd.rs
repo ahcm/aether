@@ -15,7 +15,30 @@ use std::time::Duration;
 use aether_broker::{PolicyBroker, PolicyConfig};
 use aether_wire::{Epoll, SeqPacketStream, install_termination_handler};
 
+fn print_help() {
+    print!(
+        "\
+aether-brokerd - Aether Control Plane capability policy broker daemon
+
+USAGE:
+    aether-brokerd [OPTIONS]
+
+OPTIONS:
+    --broker-socket <PATH>    Standard client broker socket (default: /tmp/aether-broker.sock)
+    --control-socket <PATH>   Compositor control link socket (default: /tmp/aether-control.sock)
+    --trusted-socket <PATH>   Optional privileged shell socket (layout, capture, hotkeys)
+    -h, --help                Print this help text and exit
+"
+    );
+}
+
 fn parse_args() -> (PathBuf, PathBuf, Option<PathBuf>) {
+    for arg in env::args().skip(1) {
+        if matches!(arg.as_str(), "-h" | "--help") {
+            print_help();
+            std::process::exit(0);
+        }
+    }
     let mut broker_sock = PathBuf::from("/tmp/aether-broker.sock");
     let mut control_sock = PathBuf::from("/tmp/aether-control.sock");
     let mut trusted_sock: Option<PathBuf> = None;
