@@ -81,6 +81,9 @@ fn main() -> std::io::Result<()> {
     let mut wl_scale: Option<String> = None;
     let mut refresh_hz: Option<String> = None;
     let mut vrr_mode: Option<String> = None;
+    let mut hdr_mode: Option<String> = None;
+    let mut hdr_max_nits: Option<String> = None;
+    let mut sdr_white_nits: Option<String> = None;
     let mut term_font: Option<String> = env::var("AETHER_TERM_FONT").ok().filter(|v| !v.is_empty());
     let mut term_font_size: Option<String> = env::var("AETHER_TERM_FONT_SIZE").ok().filter(|v| !v.is_empty());
 
@@ -143,6 +146,15 @@ fn main() -> std::io::Result<()> {
             "--vrr" => {
                 vrr_mode = args.next();
             }
+            "--hdr" => {
+                hdr_mode = args.next();
+            }
+            "--hdr-max-nits" => {
+                hdr_max_nits = args.next();
+            }
+            "--sdr-white-nits" => {
+                sdr_white_nits = args.next();
+            }
             "--term-font" => {
                 term_font = args.next();
             }
@@ -203,6 +215,15 @@ fn main() -> std::io::Result<()> {
     }
     if let Some(ref vrr) = vrr_mode {
         comp_cmd.args(["--vrr", vrr]);
+    }
+    if let Some(ref hdr) = hdr_mode {
+        comp_cmd.args(["--hdr", hdr]);
+    }
+    if let Some(ref nits) = hdr_max_nits {
+        comp_cmd.args(["--hdr-max-nits", nits]);
+    }
+    if let Some(ref white) = sdr_white_nits {
+        comp_cmd.args(["--sdr-white-nits", white]);
     }
     for dev in &evdev_devs {
         comp_cmd.args(["--evdev", dev]);

@@ -39,6 +39,8 @@ pub enum ColorSpace {
     Srgb = 0,
     Bt2020Pq = 1,
     Bt2020Hlg = 2,
+    /// Windows scRGB extended linear (BT.709 primaries, linear light, 1.0 == 80 nits).
+    ScRgbLinear = 3,
 }
 
 impl ColorSpace {
@@ -47,8 +49,13 @@ impl ColorSpace {
             0 => Ok(Self::Srgb),
             1 => Ok(Self::Bt2020Pq),
             2 => Ok(Self::Bt2020Hlg),
+            3 => Ok(Self::ScRgbLinear),
             other => Err(WireError::InvalidDiscriminant("ColorSpace", u32::from(other))),
         }
+    }
+
+    pub fn is_hdr(self) -> bool {
+        !matches!(self, Self::Srgb)
     }
 }
 

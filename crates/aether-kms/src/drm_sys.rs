@@ -393,6 +393,112 @@ pub struct DrmModeObjSetProperty {
     pub obj_type: u32,
 }
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct DrmModePropertyEnum {
+    pub value: u64,
+    pub name: [u8; 32],
+}
+
+impl Default for DrmModePropertyEnum {
+    fn default() -> Self {
+        Self {
+            value: 0,
+            name: [0u8; 32],
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DrmModeCreateBlob {
+    pub data: u64,
+    pub length: u32,
+    pub blob_id: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DrmModeDestroyBlob {
+    pub blob_id: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DrmHdrPrimary {
+    pub x: u16,
+    pub y: u16,
+}
+
+/// CTA-861-G HDR Metadata Infoframe (`struct hdr_metadata_infoframe` in `<drm/drm_mode.h>`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DrmHdrMetadataInfoframe {
+    /// 0 = Traditional Gamma SDR, 2 = SMPTE ST.2084 (PQ), 3 = HLG.
+    pub eotf: u8,
+    pub metadata_type: u8,
+    pub display_primaries: [DrmHdrPrimary; 3],
+    pub white_point: DrmHdrPrimary,
+    pub max_display_mastering_luminance: u16,
+    pub min_display_mastering_luminance: u16,
+    pub max_cll: u16,
+    pub max_fall: u16,
+}
+
+/// DRM `HDR_OUTPUT_METADATA` blob payload (`struct hdr_output_metadata`, 32 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DrmHdrOutputMetadata {
+    /// 0 = `HDMI_STATIC_METADATA_TYPE1`.
+    pub metadata_type: u32,
+    pub hdmi_metadata_type1: DrmHdrMetadataInfoframe,
+}
+
+impl DrmHdrOutputMetadata {
+    /// Constructs standard BT.2020 SMPTE ST.2084 (HDR10) static metadata.
+    pub fn hdr10_bt2020(max_nits: u32) -> Self {
+        let peak = max_nits.clamp(400, 10_000) as u16;
+        // BT.2020 primaries & D65 white point in 0.00002 units (CTA-861-G).
+        Self {
+            metadata_type: 0,
+            hdmi_metadata_type1: DrmHdrMetadataInfoframe {
+                eotf: 2, // HDMI_EOTF_SMPTE_ST2084
+                metadata_type: 0,
+                display_primaries: [
+                    DrmHdrPrimary { x: 35_400, y: 14_600 }, // Red (0.708, 0.292)
+                    DrmHdrPrimary { x: 8_500, y: 39_850 },  // Green (0.170, 0.797)
+                    DrmHdrPrimary { x: 6_550, y: 2_300 },   // Blue (0.131, 0.046)
+                ],
+                white_point: DrmHdrPrimary { x: 15_635, y: 16_450 }, // D65 (0.3127, 0.3290)
+                max_display_mastering_luminance: peak,
+                min_display_mastering_luminance: 50, // 0.005 nits (0.0001 cd/m^2 units)
+                max_cll: peak,
+                max_fall: (peak / 2).max(200),
+            },
+        }
+    }
+
+    pub fn to_bytes(&self) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        let info = &self.hdmi_metadata_type1;
+        out[0..4].copy_from_slice(&self.metadata_type.to_le_bytes());
+        out[4] = info.eotf;
+        out[5] = info.metadata_type;
+        for (i, p) in info.display_primaries.iter().enumerate() {
+            let off = 6 + i * 4;
+            out[off..off + 2].copy_from_slice(&p.x.to_le_bytes());
+            out[off + 2..off + 4].copy_from_slice(&p.y.to_le_bytes());
+        }
+        out[18..20].copy_from_slice(&info.white_point.x.to_le_bytes());
+        out[20..22].copy_from_slice(&info.white_point.y.to_le_bytes());
+        out[22..24].copy_from_slice(&info.max_display_mastering_luminance.to_le_bytes());
+        out[24..26].copy_from_slice(&info.min_display_mastering_luminance.to_le_bytes());
+        out[26..28].copy_from_slice(&info.max_cll.to_le_bytes());
+        out[28..30].copy_from_slice(&info.max_fall.to_le_bytes());
+        out
+    }
+}
+
 pub const DRM_IOCTL_GEM_CLOSE: u64 = drm_iow::<DrmGemClose>(0x09);
 pub const DRM_IOCTL_GET_CAP: u64 = drm_iowr::<DrmGetCap>(0x0C);
 pub const DRM_IOCTL_SET_CLIENT_CAP: u64 = drm_iow::<DrmSetClientCap>(0x0D);
@@ -416,6 +522,8 @@ pub const DRM_IOCTL_MODE_OBJ_GETPROPERTIES: u64 = drm_iowr::<DrmModeObjGetProper
 pub const DRM_IOCTL_MODE_OBJ_SETPROPERTY: u64 = drm_iowr::<DrmModeObjSetProperty>(0xBA);
 pub const DRM_IOCTL_MODE_CURSOR2: u64 = drm_iowr::<DrmModeCursor2>(0xBB);
 pub const DRM_IOCTL_MODE_ATOMIC: u64 = drm_iowr::<DrmModeAtomic>(0xBC);
+pub const DRM_IOCTL_MODE_CREATEPROPBLOB: u64 = drm_iowr::<DrmModeCreateBlob>(0xBD);
+pub const DRM_IOCTL_MODE_DESTROYPROPBLOB: u64 = drm_iowr::<DrmModeDestroyBlob>(0xBE);
 pub const DRM_IOCTL_SYNCOBJ_CREATE: u64 = drm_iowr::<DrmSyncobjCreate>(0xBF);
 pub const DRM_IOCTL_SYNCOBJ_DESTROY: u64 = drm_iowr::<DrmSyncobjDestroy>(0xC0);
 pub const DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD: u64 = drm_iowr::<DrmSyncobjHandle>(0xC1);
@@ -1112,6 +1220,52 @@ impl DrmNode {
         };
         self.do_ioctl(DRM_IOCTL_MODE_OBJ_SETPROPERTY, &mut req)
     }
+
+    pub fn create_property_blob(&self, data: &[u8]) -> io::Result<u32> {
+        let mut req = DrmModeCreateBlob {
+            data: data.as_ptr() as u64,
+            length: data.len() as u32,
+            blob_id: 0,
+        };
+        self.do_ioctl(DRM_IOCTL_MODE_CREATEPROPBLOB, &mut req)?;
+        Ok(req.blob_id)
+    }
+
+    pub fn destroy_property_blob(&self, blob_id: u32) -> io::Result<()> {
+        let mut req = DrmModeDestroyBlob { blob_id };
+        self.do_ioctl(DRM_IOCTL_MODE_DESTROYPROPBLOB, &mut req)
+    }
+
+    /// Resolves the numeric value of an enum entry (e.g. `"BT2020_RGB"`, `"Default"`) on a DRM property.
+    pub fn find_property_enum_value(
+        &self,
+        prop_id: u32,
+        target_enum: &str,
+    ) -> io::Result<Option<u64>> {
+        let mut gp = DrmModeGetProperty {
+            prop_id,
+            ..Default::default()
+        };
+        self.do_ioctl(DRM_IOCTL_MODE_GETPROPERTY, &mut gp)?;
+        if gp.count_enum_blobs == 0 {
+            return Ok(None);
+        }
+        let mut values = vec![0u64; gp.count_values as usize];
+        let mut enums = vec![DrmModePropertyEnum::default(); gp.count_enum_blobs as usize];
+        gp.values_ptr = values.as_mut_ptr() as u64;
+        gp.enum_blob_ptr = enums.as_mut_ptr() as u64;
+        self.do_ioctl(DRM_IOCTL_MODE_GETPROPERTY, &mut gp)?;
+        let count = (gp.count_enum_blobs as usize).min(enums.len());
+        for e in &enums[..count] {
+            let nul = e.name.iter().position(|&b| b == 0).unwrap_or(e.name.len());
+            if let Ok(name) = std::str::from_utf8(&e.name[..nul]) {
+                if name == target_enum {
+                    return Ok(Some(e.value));
+                }
+            }
+        }
+        Ok(None)
+    }
 }
 
 /// Returns the Linux `dev_t` (`st_rdev`) of a DRM device node such as `/dev/dri/renderD128`.
@@ -1151,6 +1305,9 @@ mod tests {
         assert_eq!(size_of::<DrmModeGetProperty>(), 64);
         assert_eq!(size_of::<DrmModeObjGetProperties>(), 32);
         assert_eq!(size_of::<DrmModeObjSetProperty>(), 24);
+        assert_eq!(size_of::<DrmModeCreateBlob>(), 16);
+        assert_eq!(size_of::<DrmModeDestroyBlob>(), 4);
+        assert_eq!(size_of::<DrmHdrOutputMetadata>(), 32);
         assert_eq!(DRM_IOCTL_GEM_CLOSE, 0x4008_6409);
         assert_eq!(DRM_IOCTL_GET_CAP, 0xC010_640C);
         assert_eq!(DRM_IOCTL_PRIME_FD_TO_HANDLE, 0xC00C_642E);
@@ -1159,5 +1316,7 @@ mod tests {
         assert_eq!(DRM_IOCTL_MODE_OBJ_GETPROPERTIES, 0xC020_64B9);
         assert_eq!(DRM_IOCTL_MODE_OBJ_SETPROPERTY, 0xC018_64BA);
         assert_eq!(DRM_IOCTL_MODE_CURSOR2, 0xC024_64BB);
+        assert_eq!(DRM_IOCTL_MODE_CREATEPROPBLOB, 0xC010_64BD);
+        assert_eq!(DRM_IOCTL_MODE_DESTROYPROPBLOB, 0xC004_64BE);
     }
 }

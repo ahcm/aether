@@ -94,14 +94,15 @@ impl ColorPipeline {
             ColorSpace::Srgb => ops.push(ColorPipelineOp::LuminanceScale(sdr_white)),
             ColorSpace::Bt2020Pq => ops.push(ColorPipelineOp::LuminanceScale(10_000.0)),
             ColorSpace::Bt2020Hlg => ops.push(ColorPipelineOp::LuminanceScale(1_000.0)),
+            ColorSpace::ScRgbLinear => ops.push(ColorPipelineOp::LuminanceScale(80.0)),
         }
 
         // Gamut conversion if primaries differ.
         match (src.color_space, dst.color_space) {
-            (ColorSpace::Bt2020Pq | ColorSpace::Bt2020Hlg, ColorSpace::Srgb) => {
+            (ColorSpace::Bt2020Pq | ColorSpace::Bt2020Hlg, ColorSpace::Srgb | ColorSpace::ScRgbLinear) => {
                 ops.push(ColorPipelineOp::Matrix3x3(BT2020_TO_BT709));
             }
-            (ColorSpace::Srgb, ColorSpace::Bt2020Pq | ColorSpace::Bt2020Hlg) => {
+            (ColorSpace::Srgb | ColorSpace::ScRgbLinear, ColorSpace::Bt2020Pq | ColorSpace::Bt2020Hlg) => {
                 ops.push(ColorPipelineOp::Matrix3x3(BT709_TO_BT2020));
             }
             _ => {}
@@ -120,6 +121,7 @@ impl ColorPipeline {
             ColorSpace::Srgb => ops.push(ColorPipelineOp::LuminanceScale(1.0 / dst_peak)),
             ColorSpace::Bt2020Pq => ops.push(ColorPipelineOp::LuminanceScale(1.0 / 10_000.0)),
             ColorSpace::Bt2020Hlg => ops.push(ColorPipelineOp::LuminanceScale(1.0 / 1_000.0)),
+            ColorSpace::ScRgbLinear => ops.push(ColorPipelineOp::LuminanceScale(1.0 / 80.0)),
         }
 
         ops.push(ColorPipelineOp::Oetf(dst.color_space));
@@ -225,6 +227,7 @@ fn eotf(cs: ColorSpace, v: f32) -> f32 {
                 (((x - C) / A).exp() + B) / 12.0
             }
         }
+        ColorSpace::ScRgbLinear => v.max(0.0),
     }
 }
 
@@ -258,6 +261,7 @@ fn oetf(cs: ColorSpace, v: f32) -> f32 {
                 A * (12.0 * x - B).ln() + C
             }
         }
+        ColorSpace::ScRgbLinear => v.max(0.0),
     }
 }
 

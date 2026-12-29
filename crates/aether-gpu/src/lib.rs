@@ -1,6 +1,7 @@
 //! Hardware GPU compositor (`VulkanRenderer`) and damage-clipped HDR-aware
 //! software fallback (`SoftwareRenderer`) unified behind `HybridRenderer`.
 
+pub mod hdr_shader;
 pub mod vk_sys;
 
 use std::io;
@@ -351,5 +352,61 @@ mod tests {
         // Inside damage clip: red. Outside damage clip: untouched 0xFF55_5555.
         assert_eq!(out[2 * 32 + 2], 0xFFFF_0000);
         assert_eq!(out[12 * 32 + 12], 0xFF55_5555);
+    }
+
+    #[test]
+    fn gpu_kms_hdr_compute_composites_pq_and_alpha_when_vulkan_available() {
+        let Ok(mut gpu) = GpuKmsCompositor::try_new_with_format(64, 64, true, false) else {
+            return;
+        };
+        assert!(gpu.has_hdr_compute(), "HDR compute pipeline must compile cleanly");
+        let shm_hdr = vec![0xFF80_8080u32; 32 * 32];
+        let shm_alpha = vec![0x8020_40C0u32; 32 * 32];
+        let layers = [
+            GpuSceneLayer {
+                src_w: 32,
+                src_h: 32,
+                dst_x: 0,
+                dst_y: 0,
+                dst_w: 64,
+                dst_h: 64,
+                source: GpuLayerSource::CpuPixels {
+                    surface_id: 1,
+                    commit_seq: 1,
+                    pixels: &shm_hdr,
+                    damage: None,
+                },
+                color: ColorMeta {
+                    color_space: aether_wire::ColorSpace::Bt2020Pq,
+                    max_luminance_nits: 1000,
+                    sdr_white_nits: 203,
+                },
+                opaque: true,
+            },
+            GpuSceneLayer {
+                src_w: 32,
+                src_h: 32,
+                dst_x: 16,
+                dst_y: 16,
+                dst_w: 32,
+                dst_h: 32,
+                source: GpuLayerSource::CpuPixels {
+                    surface_id: 2,
+                    commit_seq: 1,
+                    pixels: &shm_alpha,
+                    damage: None,
+                },
+                color: ColorMeta::default(),
+                opaque: false,
+            },
+        ];
+        gpu.composite_frame_hdr(
+            0,
+            0xFF10_1418,
+            DisplayColorCaps::hdr_pq_1000(),
+            &layers,
+            &[],
+        )
+        .expect("HDR compute composite must succeed");
     }
 }

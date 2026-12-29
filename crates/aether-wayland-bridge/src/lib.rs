@@ -33,8 +33,9 @@ use aether_kms::{
     fourcc, modifier, validate_dmabuf_import,
 };
 use aether_wire::{
-    BufferFormatMeta, CapabilityScope, ColorMeta, Handle, IdentityId, InputEvent, ProtectionFlags,
-    Rect, ShmMemfd, Stratum, SyncFence, Transform2D, UnixStreamFd, UnixStreamListener,
+    BufferFormatMeta, CapabilityScope, ColorMeta, ColorSpace, Handle, IdentityId, InputEvent,
+    ProtectionFlags, Rect, ShmMemfd, Stratum, SyncFence, Transform2D, UnixStreamFd,
+    UnixStreamListener,
 };
 use xwm::{XwmAction, XwmClient};
 
@@ -62,6 +63,7 @@ pub const GLOBAL_WP_CURSOR_SHAPE_MANAGER: u32 = 14;
 pub const GLOBAL_XDG_ACTIVATION: u32 = 15;
 pub const GLOBAL_ZWP_PRIMARY_SELECTION_MANAGER: u32 = 16;
 pub const GLOBAL_XDG_TOPLEVEL_ICON_MANAGER: u32 = 17;
+pub const GLOBAL_WP_COLOR_MANAGER: u32 = 18;
 
 /// Fallback compact XKB v1 US QWERTY keymap when `xkbcli` is unavailable.
 const FALLBACK_XKB_KEYMAP: &str = concat!(
@@ -242,6 +244,51 @@ enum WlObject {
     PrimarySelectionOffer,
     ToplevelIconManager,
     ToplevelIcon,
+    ColorManager,
+    ColorManagementOutput,
+    ColorManagementSurface { wl_surface_id: u32 },
+    ColorManagementSurfaceFeedback { wl_surface_id: u32 },
+    ImageDescriptionCreatorParams,
+    ImageDescription,
+}
+
+#[derive(Debug, Default, Clone)]
+struct ColorCreatorParams {
+    tf_named: Option<u32>,
+    primaries_named: Option<u32>,
+    max_nits: Option<u32>,
+    ref_nits: Option<u32>,
+    mastering_max_nits: Option<u32>,
+    max_cll: Option<u32>,
+}
+
+impl ColorCreatorParams {
+    fn to_color_meta(&self) -> ColorMeta {
+        // wp_color_manager_v1 transfer_function: ext_linear=5, st2084_pq=11, hlg=13.
+        let (color_space, default_nits, default_ref) = match self.tf_named {
+            Some(11) => (ColorSpace::Bt2020Pq, 1000u32, 203u32),
+            Some(13) => (ColorSpace::Bt2020Hlg, 1000u32, 203u32),
+            Some(5) => (ColorSpace::ScRgbLinear, 1000u32, 80u32),
+            _ => (ColorSpace::Srgb, 250u32, 80u32),
+        };
+        let peak = self
+            .max_cll
+            .or(self.mastering_max_nits)
+            .or(self.max_nits)
+            .filter(|&n| n > 0)
+            .unwrap_or(default_nits)
+            .clamp(80, 10_000);
+        let sdr_white_nits = self
+            .ref_nits
+            .filter(|&n| n > 0)
+            .unwrap_or(default_ref)
+            .clamp(80, 1000);
+        ColorMeta {
+            color_space,
+            max_luminance_nits: peak,
+            sdr_white_nits,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -365,6 +412,7 @@ struct WlSurfaceState {
     pending_buffer_changed: bool,
     pending_damage: Option<Rect>,
     pending_frame_cb: Option<u32>,
+    color_meta: ColorMeta,
     /// In-flight buffer releases awaiting compositor release_fence (held across KMS direct scanout).
     inflight_releases: Vec<(u32, SyncFence)>,
     /// In-flight `wl_surface::frame` callbacks paced to compositor presentation feedback (latch).
@@ -392,6 +440,9 @@ struct WaylandClientSession {
     data_offers: HashMap<u32, DataOfferState>,
     primary_sources: HashMap<u32, DataSourceState>,
     primary_offers: HashMap<u32, DataOfferState>,
+    color_creators: HashMap<u32, ColorCreatorParams>,
+    image_descriptions: HashMap<u32, ColorMeta>,
+    next_color_desc_identity: u32,
     regions: HashMap<u32, RegionState>,
     surfaces: HashMap<u32, WlSurfaceState>,
     aether_to_wl_surface: HashMap<u64, u32>,
@@ -687,13 +738,20 @@ impl WaylandClientSession {
     }
 
     fn supported_dmabuf_caps(&self) -> FormatCaps {
-        let mut supported = Vec::with_capacity(self.dmabuf_modifiers.len() * 4 + 4);
-        for fmt in [
+        const FORMATS: [u32; 10] = [
             fourcc::ARGB8888,
             fourcc::XRGB8888,
             fourcc::ABGR8888,
             fourcc::XBGR8888,
-        ] {
+            fourcc::ABGR2101010,
+            fourcc::XBGR2101010,
+            fourcc::ARGB2101010,
+            fourcc::XRGB2101010,
+            fourcc::ABGR16161616F,
+            fourcc::XBGR16161616F,
+        ];
+        let mut supported = Vec::with_capacity(self.dmabuf_modifiers.len() * FORMATS.len() + 10);
+        for fmt in FORMATS {
             for &m in &self.dmabuf_modifiers {
                 supported.push(FormatModifierPair {
                     fourcc: fmt,
@@ -711,14 +769,23 @@ impl WaylandClientSession {
 
     /// Emits `zwp_linux_dmabuf_feedback_v1` events (`main_device`, `format_table` memfd,
     /// scanout + regular tranches, and `done`) so Mesa EGL/Vulkan and Xwayland Glamor enable GPU rendering.
+    /// Lists 8-bit formats first so SDR apps retain 8-bit defaults while HDR apps can negotiate 10-bit/FP16.
     fn send_dmabuf_feedback(&self, feedback_id: u32) {
-        let mut entries: Vec<(u32, u64)> = Vec::with_capacity(self.dmabuf_modifiers.len() * 4 + 4);
-        for fmt in [
+        const FORMATS: [u32; 10] = [
             fourcc::ARGB8888,
             fourcc::XRGB8888,
             fourcc::ABGR8888,
             fourcc::XBGR8888,
-        ] {
+            fourcc::ABGR2101010,
+            fourcc::XBGR2101010,
+            fourcc::ARGB2101010,
+            fourcc::XRGB2101010,
+            fourcc::ABGR16161616F,
+            fourcc::XBGR16161616F,
+        ];
+        let mut entries: Vec<(u32, u64)> =
+            Vec::with_capacity(self.dmabuf_modifiers.len() * FORMATS.len() + FORMATS.len());
+        for fmt in FORMATS {
             for &m in &self.dmabuf_modifiers {
                 entries.push((fmt, m));
             }
@@ -1431,6 +1498,7 @@ impl WaylandClientSession {
                             "xdg_toplevel_icon_manager_v1",
                             1u32,
                         ),
+                        (GLOBAL_WP_COLOR_MANAGER, "wp_color_manager_v1", 1u32),
                     ] {
                         let mut args = Vec::new();
                         wl_put_u32(&mut args, name);
@@ -1578,6 +1646,37 @@ impl WaylandClientSession {
                         // xdg_toplevel_icon_manager_v1::done() (opcode 1): required even with no icon_size preference.
                         self.send_event(new_id, 1, &[]);
                     }
+                    GLOBAL_WP_COLOR_MANAGER => {
+                        self.objects.insert(new_id, WlObject::ColorManager);
+                        // opcode 0: supported_intent (0=perceptual, 1=relative)
+                        for intent in [0u32, 1] {
+                            let mut a = Vec::new();
+                            wl_put_u32(&mut a, intent);
+                            self.send_event(new_id, 0, &a);
+                        }
+                        // opcode 1: supported_feature
+                        // 1=parametric, 2=set_primaries, 4=set_luminances,
+                        // 5=set_mastering_display_primaries, 6=extended_target_volume, 7=windows_scrgb
+                        for feat in [1u32, 2, 4, 5, 6, 7] {
+                            let mut a = Vec::new();
+                            wl_put_u32(&mut a, feat);
+                            self.send_event(new_id, 1, &a);
+                        }
+                        // opcode 2: supported_tf_named (2=gamma22, 5=ext_linear, 9=srgb, 11=st2084_pq, 13=hlg)
+                        for tf in [2u32, 5, 9, 11, 13] {
+                            let mut a = Vec::new();
+                            wl_put_u32(&mut a, tf);
+                            self.send_event(new_id, 2, &a);
+                        }
+                        // opcode 3: supported_primaries_named (1=srgb, 6=bt2020, 9=display_p3)
+                        for prim in [1u32, 6, 9] {
+                            let mut a = Vec::new();
+                            wl_put_u32(&mut a, prim);
+                            self.send_event(new_id, 3, &a);
+                        }
+                        // opcode 4: done()
+                        self.send_event(new_id, 4, &[]);
+                    }
                     _ => {}
                 }
             }
@@ -1621,6 +1720,7 @@ impl WaylandClientSession {
                             pending_buffer_changed: false,
                             pending_damage: None,
                             pending_frame_cb: None,
+                            color_meta: ColorMeta::default(),
                             inflight_releases: Vec::new(),
                             inflight_frame_cbs: Vec::new(),
                         },
@@ -2672,8 +2772,281 @@ impl WaylandClientSession {
                 self.objects.remove(&obj_id);
                 self.send_delete_id(obj_id);
             }
+            // wp_color_manager_v1::destroy()
+            (WlObject::ColorManager, 0) => {
+                self.objects.remove(&obj_id);
+                self.send_delete_id(obj_id);
+            }
+            // wp_color_manager_v1::get_output(id, output)
+            (WlObject::ColorManager, 1) => {
+                if let (Some(out_cm_id), Some(_out_id)) =
+                    (wl_get_u32(payload, &mut off), wl_get_u32(payload, &mut off))
+                {
+                    self.objects.insert(out_cm_id, WlObject::ColorManagementOutput);
+                }
+            }
+            // wp_color_manager_v1::get_surface(id, surface)
+            (WlObject::ColorManager, 2) => {
+                if let (Some(surf_cm_id), Some(wl_sid)) =
+                    (wl_get_u32(payload, &mut off), wl_get_u32(payload, &mut off))
+                {
+                    self.objects.insert(
+                        surf_cm_id,
+                        WlObject::ColorManagementSurface {
+                            wl_surface_id: wl_sid,
+                        },
+                    );
+                }
+            }
+            // wp_color_manager_v1::get_surface_feedback(id, surface)
+            (WlObject::ColorManager, 3) => {
+                if let (Some(fb_id), Some(wl_sid)) =
+                    (wl_get_u32(payload, &mut off), wl_get_u32(payload, &mut off))
+                {
+                    self.objects.insert(
+                        fb_id,
+                        WlObject::ColorManagementSurfaceFeedback {
+                            wl_surface_id: wl_sid,
+                        },
+                    );
+                }
+            }
+            // wp_color_manager_v1::create_parametric_creator(obj)
+            (WlObject::ColorManager, 5) => {
+                if let Some(creator_id) = wl_get_u32(payload, &mut off) {
+                    self.objects
+                        .insert(creator_id, WlObject::ImageDescriptionCreatorParams);
+                    self.color_creators
+                        .insert(creator_id, ColorCreatorParams::default());
+                }
+            }
+            // wp_color_manager_v1::create_windows_scrgb(image_description)
+            (WlObject::ColorManager, 6) => {
+                if let Some(desc_id) = wl_get_u32(payload, &mut off) {
+                    let meta = ColorMeta {
+                        color_space: ColorSpace::ScRgbLinear,
+                        max_luminance_nits: 1000,
+                        sdr_white_nits: 80,
+                    };
+                    self.emit_image_description_ready(desc_id, meta);
+                }
+            }
+            // wp_color_management_output_v1::destroy()
+            (WlObject::ColorManagementOutput, 0) => {
+                self.objects.remove(&obj_id);
+                self.send_delete_id(obj_id);
+            }
+            // wp_color_management_output_v1::get_image_description(image_description)
+            (WlObject::ColorManagementOutput, 1) => {
+                if let Some(desc_id) = wl_get_u32(payload, &mut off) {
+                    let meta = ColorMeta {
+                        color_space: ColorSpace::Bt2020Pq,
+                        max_luminance_nits: 1000,
+                        sdr_white_nits: 203,
+                    };
+                    self.emit_image_description_ready(desc_id, meta);
+                }
+            }
+            // wp_color_management_surface_v1::destroy()
+            (WlObject::ColorManagementSurface { wl_surface_id }, 0) => {
+                if let Some(s) = self.surfaces.get_mut(&wl_surface_id) {
+                    s.color_meta = ColorMeta::default();
+                }
+                self.objects.remove(&obj_id);
+                self.send_delete_id(obj_id);
+            }
+            // wp_color_management_surface_v1::set_image_description(image_description, render_intent)
+            (WlObject::ColorManagementSurface { wl_surface_id }, 1) => {
+                if let Some(desc_id) = wl_get_u32(payload, &mut off) {
+                    let meta = self
+                        .image_descriptions
+                        .get(&desc_id)
+                        .copied()
+                        .unwrap_or_default();
+                    if let Some(s) = self.surfaces.get_mut(&wl_surface_id) {
+                        s.color_meta = meta;
+                    }
+                }
+            }
+            // wp_color_management_surface_v1::unset_image_description()
+            (WlObject::ColorManagementSurface { wl_surface_id }, 2) => {
+                if let Some(s) = self.surfaces.get_mut(&wl_surface_id) {
+                    s.color_meta = ColorMeta::default();
+                }
+            }
+            // wp_color_management_surface_feedback_v1::destroy()
+            (WlObject::ColorManagementSurfaceFeedback { .. }, 0) => {
+                self.objects.remove(&obj_id);
+                self.send_delete_id(obj_id);
+            }
+            // wp_color_management_surface_feedback_v1::get_preferred / get_preferred_parametric
+            (WlObject::ColorManagementSurfaceFeedback { .. }, 1 | 2) => {
+                if let Some(desc_id) = wl_get_u32(payload, &mut off) {
+                    let meta = ColorMeta {
+                        color_space: ColorSpace::Bt2020Pq,
+                        max_luminance_nits: 1000,
+                        sdr_white_nits: 203,
+                    };
+                    self.emit_image_description_ready(desc_id, meta);
+                }
+            }
+            // wp_image_description_creator_params_v1::create(image_description) [destructor]
+            (WlObject::ImageDescriptionCreatorParams, 0) => {
+                let creator = self.color_creators.remove(&obj_id).unwrap_or_default();
+                self.objects.remove(&obj_id);
+                self.send_delete_id(obj_id);
+                if let Some(desc_id) = wl_get_u32(payload, &mut off) {
+                    let meta = creator.to_color_meta();
+                    self.emit_image_description_ready(desc_id, meta);
+                }
+            }
+            // wp_image_description_creator_params_v1::set_tf_named(tf)
+            (WlObject::ImageDescriptionCreatorParams, 1) => {
+                if let Some(tf) = wl_get_u32(payload, &mut off) {
+                    if let Some(c) = self.color_creators.get_mut(&obj_id) {
+                        c.tf_named = Some(tf);
+                    }
+                }
+            }
+            // wp_image_description_creator_params_v1::set_primaries_named(primaries)
+            (WlObject::ImageDescriptionCreatorParams, 3) => {
+                if let Some(prim) = wl_get_u32(payload, &mut off) {
+                    if let Some(c) = self.color_creators.get_mut(&obj_id) {
+                        c.primaries_named = Some(prim);
+                    }
+                }
+            }
+            // wp_image_description_creator_params_v1::set_luminances(min_lum, max_lum, ref_lum)
+            (WlObject::ImageDescriptionCreatorParams, 5) => {
+                let _min = wl_get_u32(payload, &mut off);
+                let max_lum = wl_get_u32(payload, &mut off);
+                let ref_lum = wl_get_u32(payload, &mut off);
+                if let Some(c) = self.color_creators.get_mut(&obj_id) {
+                    if let Some(m) = max_lum.filter(|&v| v > 0) {
+                        c.max_nits = Some(m);
+                    }
+                    if let Some(r) = ref_lum.filter(|&v| v > 0) {
+                        c.ref_nits = Some(r);
+                    }
+                }
+            }
+            // wp_image_description_creator_params_v1::set_mastering_luminance(min_lum, max_lum)
+            (WlObject::ImageDescriptionCreatorParams, 7) => {
+                let _min = wl_get_u32(payload, &mut off);
+                if let Some(max_lum) = wl_get_u32(payload, &mut off) {
+                    if max_lum > 0 {
+                        if let Some(c) = self.color_creators.get_mut(&obj_id) {
+                            c.mastering_max_nits = Some(max_lum);
+                        }
+                    }
+                }
+            }
+            // wp_image_description_creator_params_v1::set_max_cll(max_cll)
+            (WlObject::ImageDescriptionCreatorParams, 8) => {
+                if let Some(cll) = wl_get_u32(payload, &mut off) {
+                    if cll > 0 {
+                        if let Some(c) = self.color_creators.get_mut(&obj_id) {
+                            c.max_cll = Some(cll);
+                        }
+                    }
+                }
+            }
+            // wp_image_description_v1::destroy()
+            (WlObject::ImageDescription, 0) => {
+                self.image_descriptions.remove(&obj_id);
+                self.objects.remove(&obj_id);
+                self.send_delete_id(obj_id);
+            }
+            // wp_image_description_v1::get_information(information)
+            (WlObject::ImageDescription, 1) => {
+                if let Some(info_id) = wl_get_u32(payload, &mut off) {
+                    let meta = self
+                        .image_descriptions
+                        .get(&obj_id)
+                        .copied()
+                        .unwrap_or_default();
+                    self.send_image_description_info(info_id, meta);
+                }
+            }
             _ => {}
         }
+    }
+
+    fn emit_image_description_ready(&mut self, desc_id: u32, meta: ColorMeta) {
+        self.objects.insert(desc_id, WlObject::ImageDescription);
+        self.image_descriptions.insert(desc_id, meta);
+        let ident = self.next_color_desc_identity;
+        self.next_color_desc_identity = self.next_color_desc_identity.wrapping_add(1).max(1);
+        let mut a = Vec::new();
+        wl_put_u32(&mut a, ident);
+        self.send_event(desc_id, 1, &a); // wp_image_description_v1::ready(identity)
+    }
+
+    fn send_image_description_info(&self, info_id: u32, meta: ColorMeta) {
+        let (primaries, prim_named, tf_named, min_lum, max_lum, ref_lum) = match meta.color_space {
+            ColorSpace::Bt2020Pq => (
+                [708_000i32, 292_000, 170_000, 797_000, 131_000, 46_000, 312_700, 329_000],
+                6u32,  // bt2020
+                11u32, // st2084_pq
+                50u32, // 0.005 nits
+                10_000u32,
+                203u32,
+            ),
+            ColorSpace::Bt2020Hlg => (
+                [708_000i32, 292_000, 170_000, 797_000, 131_000, 46_000, 312_700, 329_000],
+                6u32,  // bt2020
+                13u32, // hlg
+                50u32,
+                1000u32,
+                203u32,
+            ),
+            ColorSpace::ScRgbLinear => (
+                [640_000i32, 330_000, 300_000, 600_000, 150_000, 60_000, 312_700, 329_000],
+                1u32, // srgb
+                5u32, // ext_linear
+                0u32,
+                1000u32,
+                80u32,
+            ),
+            ColorSpace::Srgb => (
+                [640_000i32, 330_000, 300_000, 600_000, 150_000, 60_000, 312_700, 329_000],
+                1u32, // srgb
+                9u32, // srgb
+                2000u32,
+                80u32,
+                80u32,
+            ),
+        };
+        // opcode 2: primaries(8 ints)
+        let mut p_args = Vec::with_capacity(32);
+        for v in primaries {
+            wl_put_i32(&mut p_args, v);
+        }
+        self.send_event(info_id, 2, &p_args);
+        // opcode 3: primaries_named(uint)
+        let mut pn = Vec::new();
+        wl_put_u32(&mut pn, prim_named);
+        self.send_event(info_id, 3, &pn);
+        // opcode 5: tf_named(uint)
+        let mut tn = Vec::new();
+        wl_put_u32(&mut tn, tf_named);
+        self.send_event(info_id, 5, &tn);
+        // opcode 6: luminances(min_lum, max_lum, reference_lum)
+        let mut lum = Vec::new();
+        wl_put_u32(&mut lum, min_lum);
+        wl_put_u32(&mut lum, max_lum);
+        wl_put_u32(&mut lum, ref_lum);
+        self.send_event(info_id, 6, &lum);
+        // opcode 7: target_primaries(8 ints)
+        self.send_event(info_id, 7, &p_args);
+        // opcode 8: target_luminance(min_lum, max_lum)
+        let mut tlum = Vec::new();
+        wl_put_u32(&mut tlum, min_lum);
+        wl_put_u32(&mut tlum, meta.max_luminance_nits.max(ref_lum));
+        self.send_event(info_id, 8, &tlum);
+        // opcode 0: done() [destructor]
+        self.send_event(info_id, 0, &[]);
+        self.send_delete_id(info_id);
     }
 
     fn build_dmabuf_backing(
@@ -2718,7 +3091,16 @@ impl WaylandClientSession {
         let mut caps = self.supported_dmabuf_caps();
         if matches!(
             fourcc_code,
-            fourcc::ARGB8888 | fourcc::XRGB8888 | fourcc::ABGR8888 | fourcc::XBGR8888
+            fourcc::ARGB8888
+                | fourcc::XRGB8888
+                | fourcc::ABGR8888
+                | fourcc::XBGR8888
+                | fourcc::ABGR2101010
+                | fourcc::XBGR2101010
+                | fourcc::ARGB2101010
+                | fourcc::XRGB2101010
+                | fourcc::ABGR16161616F
+                | fourcc::XBGR16161616F
         ) && check_mod != modifier::INVALID
             && !caps
                 .supported
@@ -2890,7 +3272,18 @@ impl WaylandClientSession {
         let _ = acq.signal();
 
         let out_scale = self.output_scale().max(1);
-        let (pos_x, pos_y, damage, frame_cb, buf_scale, tile_bounds, vp_src, vp_dst, is_toplevel) = {
+        let (
+            pos_x,
+            pos_y,
+            damage,
+            frame_cb,
+            buf_scale,
+            tile_bounds,
+            vp_src,
+            vp_dst,
+            is_toplevel,
+            color_meta,
+        ) = {
             let s = self.surfaces.get_mut(&wl_sid).unwrap();
             let dmg = s.pending_damage.take().unwrap_or(Rect {
                 x: 0,
@@ -2916,6 +3309,7 @@ impl WaylandClientSession {
                 s.viewport_src,
                 s.viewport_dst,
                 s.is_managed_toplevel(),
+                s.color_meta,
             )
         };
         let (scale_x_fp16, scale_y_fp16, clip) = if let Some((dst_w, dst_h)) = vp_dst {
@@ -3012,7 +3406,7 @@ impl WaylandClientSession {
                 damage,
                 clip,
                 transform,
-                color: ColorMeta::default(),
+                color: color_meta,
                 protection: ProtectionFlags::default(),
                 semantics: Vec::new(),
                 buffer: Some(&aether_shm),
@@ -3661,6 +4055,9 @@ impl WaylandBridgeServer {
             data_offers: HashMap::new(),
             primary_sources: HashMap::new(),
             primary_offers: HashMap::new(),
+            color_creators: HashMap::new(),
+            image_descriptions: HashMap::new(),
+            next_color_desc_identity: 1,
             regions: HashMap::new(),
             surfaces: HashMap::new(),
             aether_to_wl_surface: HashMap::new(),

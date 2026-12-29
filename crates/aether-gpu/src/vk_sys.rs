@@ -10,8 +10,8 @@ use std::mem::{transmute, zeroed};
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::ptr;
 
-use aether_kms::{DmaBufDesc, fourcc, modifier};
-use aether_wire::Rect;
+use aether_kms::{ColorPipeline, DisplayColorCaps, DmaBufDesc, RgbF32, fourcc, modifier};
+use aether_wire::{ColorMeta, ColorSpace, Rect};
 
 const RTLD_NOW: i32 = 2;
 const RTLD_LOCAL: i32 = 0;
@@ -29,6 +29,14 @@ type VkBuffer = u64;
 type VkImage = u64;
 type VkDeviceMemory = u64;
 type VkFence = u64;
+type VkImageView = u64;
+type VkSampler = u64;
+type VkShaderModule = u64;
+type VkDescriptorSetLayout = u64;
+type VkPipelineLayout = u64;
+type VkPipeline = u64;
+type VkDescriptorPool = u64;
+type VkDescriptorSet = u64;
 
 const VK_SUCCESS: VkResult = 0;
 const VK_API_VERSION_1_2: u32 = (1 << 22) | (2 << 12);
@@ -41,6 +49,16 @@ const VK_STRUCTURE_TYPE_SUBMIT_INFO: u32 = 4;
 const VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO: u32 = 5;
 const VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO: u32 = 12;
 const VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO: u32 = 14;
+const VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO: u32 = 15;
+const VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO: u32 = 16;
+const VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO: u32 = 18;
+const VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO: u32 = 29;
+const VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO: u32 = 30;
+const VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO: u32 = 31;
+const VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO: u32 = 32;
+const VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO: u32 = 33;
+const VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO: u32 = 34;
+const VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET: u32 = 35;
 const VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO: u32 = 39;
 const VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO: u32 = 40;
 const VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO: u32 = 42;
@@ -66,12 +84,18 @@ const VK_QUEUE_GRAPHICS_BIT: u32 = 0x1;
 const VK_QUEUE_TRANSFER_BIT: u32 = 0x4;
 const VK_FORMAT_R8G8B8A8_UNORM: i32 = 37;
 const VK_FORMAT_B8G8R8A8_UNORM: i32 = 44;
+const VK_FORMAT_A2R10G10B10_UNORM_PACK32: i32 = 58;
+const VK_FORMAT_A2B10G10R10_UNORM_PACK32: i32 = 64;
+const VK_FORMAT_R16G16B16A16_SFLOAT: i32 = 97;
 const VK_IMAGE_TYPE_2D: i32 = 1;
+const VK_IMAGE_VIEW_TYPE_2D: i32 = 1;
 const VK_IMAGE_TILING_OPTIMAL: i32 = 0;
 const VK_IMAGE_TILING_LINEAR: i32 = 1;
 const VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT: i32 = 1_000_158_000;
 const VK_IMAGE_USAGE_TRANSFER_SRC_BIT: u32 = 0x1;
 const VK_IMAGE_USAGE_TRANSFER_DST_BIT: u32 = 0x2;
+const VK_IMAGE_USAGE_SAMPLED_BIT: u32 = 0x4;
+const VK_IMAGE_USAGE_STORAGE_BIT: u32 = 0x8;
 const VK_BUFFER_USAGE_TRANSFER_SRC_BIT: u32 = 0x1;
 const VK_BUFFER_USAGE_TRANSFER_DST_BIT: u32 = 0x2;
 const VK_SHARING_MODE_EXCLUSIVE: i32 = 0;
@@ -90,12 +114,20 @@ const VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT: u32 = 0x2;
 const VK_COMMAND_BUFFER_LEVEL_PRIMARY: i32 = 0;
 const VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT: u32 = 0x1;
 const VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT: u32 = 0x1;
+const VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT: u32 = 0x0800;
 const VK_PIPELINE_STAGE_TRANSFER_BIT: u32 = 0x1000;
 const VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT: u32 = 0x2000;
 const VK_PIPELINE_STAGE_HOST_BIT: u32 = 0x4000;
+const VK_ACCESS_SHADER_READ_BIT: u32 = 0x0020;
+const VK_ACCESS_SHADER_WRITE_BIT: u32 = 0x0040;
 const VK_ACCESS_TRANSFER_READ_BIT: u32 = 0x0800;
 const VK_ACCESS_TRANSFER_WRITE_BIT: u32 = 0x1000;
 const VK_ACCESS_HOST_READ_BIT: u32 = 0x2000;
+const VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER: i32 = 1;
+const VK_DESCRIPTOR_TYPE_STORAGE_IMAGE: i32 = 3;
+const VK_SHADER_STAGE_COMPUTE_BIT: u32 = 0x20;
+const VK_PIPELINE_BIND_POINT_COMPUTE: i32 = 1;
+const VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE: i32 = 2;
 const POLLIN: i16 = 0x0001;
 
 #[repr(C)]
@@ -378,6 +410,179 @@ struct VkMemoryGetFdInfoKHR {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct VkComponentMapping {
+    r: i32,
+    g: i32,
+    b: i32,
+    a: i32,
+}
+
+#[repr(C)]
+struct VkImageViewCreateInfo {
+    s_type: u32,
+    p_next: *const c_void,
+    flags: u32,
+    image: VkImage,
+    view_type: i32,
+    format: i32,
+    components: VkComponentMapping,
+    subresource_range: VkImageSubresourceRange,
+}
+
+#[repr(C)]
+struct VkSamplerCreateInfo {
+    s_type: u32,
+    p_next: *const c_void,
+    flags: u32,
+    mag_filter: i32,
+    min_filter: i32,
+    mipmap_mode: i32,
+    address_mode_u: i32,
+    address_mode_v: i32,
+    address_mode_w: i32,
+    mip_lod_bias: f32,
+    anisotropy_enable: u32,
+    max_anisotropy: f32,
+    compare_enable: u32,
+    compare_op: i32,
+    min_lod: f32,
+    max_lod: f32,
+    border_color: i32,
+    unnormalized_coordinates: u32,
+}
+
+#[repr(C)]
+struct VkShaderModuleCreateInfo {
+    s_type: u32,
+    p_next: *const c_void,
+    flags: u32,
+    code_size: usize,
+    p_code: *const u32,
+}
+
+#[repr(C)]
+struct VkPipelineShaderStageCreateInfo {
+    s_type: u32,
+    p_next: *const c_void,
+    flags: u32,
+    stage: u32,
+    module: VkShaderModule,
+    p_name: *const c_char,
+    p_specialization_info: *const c_void,
+}
+
+#[repr(C)]
+struct VkComputePipelineCreateInfo {
+    s_type: u32,
+    p_next: *const c_void,
+    flags: u32,
+    stage: VkPipelineShaderStageCreateInfo,
+    layout: VkPipelineLayout,
+    base_pipeline_handle: VkPipeline,
+    base_pipeline_index: i32,
+}
+
+#[repr(C)]
+struct VkDescriptorSetLayoutBinding {
+    binding: u32,
+    descriptor_type: i32,
+    descriptor_count: u32,
+    stage_flags: u32,
+    p_immutable_samplers: *const VkSampler,
+}
+
+#[repr(C)]
+struct VkDescriptorSetLayoutCreateInfo {
+    s_type: u32,
+    p_next: *const c_void,
+    flags: u32,
+    binding_count: u32,
+    p_bindings: *const VkDescriptorSetLayoutBinding,
+}
+
+#[repr(C)]
+struct VkPushConstantRange {
+    stage_flags: u32,
+    offset: u32,
+    size: u32,
+}
+
+#[repr(C)]
+struct VkPipelineLayoutCreateInfo {
+    s_type: u32,
+    p_next: *const c_void,
+    flags: u32,
+    set_layout_count: u32,
+    p_set_layouts: *const VkDescriptorSetLayout,
+    push_constant_range_count: u32,
+    p_push_constant_ranges: *const VkPushConstantRange,
+}
+
+#[repr(C)]
+struct VkDescriptorPoolSize {
+    ty: i32,
+    descriptor_count: u32,
+}
+
+#[repr(C)]
+struct VkDescriptorPoolCreateInfo {
+    s_type: u32,
+    p_next: *const c_void,
+    flags: u32,
+    max_sets: u32,
+    pool_size_count: u32,
+    p_pool_sizes: *const VkDescriptorPoolSize,
+}
+
+#[repr(C)]
+struct VkDescriptorSetAllocateInfo {
+    s_type: u32,
+    p_next: *const c_void,
+    descriptor_pool: VkDescriptorPool,
+    descriptor_set_count: u32,
+    p_set_layouts: *const VkDescriptorSetLayout,
+}
+
+#[repr(C)]
+struct VkDescriptorImageInfo {
+    sampler: VkSampler,
+    image_view: VkImageView,
+    image_layout: i32,
+}
+
+#[repr(C)]
+struct VkWriteDescriptorSet {
+    s_type: u32,
+    p_next: *const c_void,
+    dst_set: VkDescriptorSet,
+    dst_binding: u32,
+    dst_array_element: u32,
+    descriptor_count: u32,
+    descriptor_type: i32,
+    p_image_info: *const VkDescriptorImageInfo,
+    p_buffer_info: *const c_void,
+    p_texel_buffer_view: *const u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct HdrComputePushConstants {
+    dst_origin: [i32; 2],
+    dst_size: [i32; 2],
+    uv_origin: [f32; 2],
+    uv_step: [f32; 2],
+    src_cs: u32,
+    dst_cs: u32,
+    opaque: u32,
+    _pad: u32,
+    src_peak_nits: f32,
+    dst_peak_nits: f32,
+    sdr_white_nits: f32,
+    _pad2: f32,
+}
+
+#[repr(C)]
 struct VkImportMemoryFdInfoKHR {
     s_type: u32,
     p_next: *const c_void,
@@ -623,6 +828,79 @@ type PfnGetImageDrmFormatModifierPropertiesEXT = unsafe extern "C" fn(
 ) -> VkResult;
 type PfnGetDeviceProcAddr =
     unsafe extern "C" fn(VkDevice, *const c_char) -> Option<unsafe extern "C" fn()>;
+type PfnCreateImageView = unsafe extern "C" fn(
+    VkDevice,
+    *const VkImageViewCreateInfo,
+    *const c_void,
+    *mut VkImageView,
+) -> VkResult;
+type PfnDestroyImageView = unsafe extern "C" fn(VkDevice, VkImageView, *const c_void);
+type PfnCreateSampler = unsafe extern "C" fn(
+    VkDevice,
+    *const VkSamplerCreateInfo,
+    *const c_void,
+    *mut VkSampler,
+) -> VkResult;
+type PfnDestroySampler = unsafe extern "C" fn(VkDevice, VkSampler, *const c_void);
+type PfnCreateShaderModule = unsafe extern "C" fn(
+    VkDevice,
+    *const VkShaderModuleCreateInfo,
+    *const c_void,
+    *mut VkShaderModule,
+) -> VkResult;
+type PfnDestroyShaderModule = unsafe extern "C" fn(VkDevice, VkShaderModule, *const c_void);
+type PfnCreateDescriptorSetLayout = unsafe extern "C" fn(
+    VkDevice,
+    *const VkDescriptorSetLayoutCreateInfo,
+    *const c_void,
+    *mut VkDescriptorSetLayout,
+) -> VkResult;
+type PfnDestroyDescriptorSetLayout =
+    unsafe extern "C" fn(VkDevice, VkDescriptorSetLayout, *const c_void);
+type PfnCreatePipelineLayout = unsafe extern "C" fn(
+    VkDevice,
+    *const VkPipelineLayoutCreateInfo,
+    *const c_void,
+    *mut VkPipelineLayout,
+) -> VkResult;
+type PfnDestroyPipelineLayout = unsafe extern "C" fn(VkDevice, VkPipelineLayout, *const c_void);
+type PfnCreateComputePipelines = unsafe extern "C" fn(
+    VkDevice,
+    u64,
+    u32,
+    *const VkComputePipelineCreateInfo,
+    *const c_void,
+    *mut VkPipeline,
+) -> VkResult;
+type PfnDestroyPipeline = unsafe extern "C" fn(VkDevice, VkPipeline, *const c_void);
+type PfnCreateDescriptorPool = unsafe extern "C" fn(
+    VkDevice,
+    *const VkDescriptorPoolCreateInfo,
+    *const c_void,
+    *mut VkDescriptorPool,
+) -> VkResult;
+type PfnDestroyDescriptorPool = unsafe extern "C" fn(VkDevice, VkDescriptorPool, *const c_void);
+type PfnAllocateDescriptorSets = unsafe extern "C" fn(
+    VkDevice,
+    *const VkDescriptorSetAllocateInfo,
+    *mut VkDescriptorSet,
+) -> VkResult;
+type PfnUpdateDescriptorSets =
+    unsafe extern "C" fn(VkDevice, u32, *const VkWriteDescriptorSet, u32, *const c_void);
+type PfnCmdBindPipeline = unsafe extern "C" fn(VkCommandBuffer, i32, VkPipeline);
+type PfnCmdBindDescriptorSets = unsafe extern "C" fn(
+    VkCommandBuffer,
+    i32,
+    VkPipelineLayout,
+    u32,
+    u32,
+    *const VkDescriptorSet,
+    u32,
+    *const u32,
+);
+type PfnCmdPushConstants =
+    unsafe extern "C" fn(VkCommandBuffer, VkPipelineLayout, u32, u32, u32, *const c_void);
+type PfnCmdDispatch = unsafe extern "C" fn(VkCommandBuffer, u32, u32, u32);
 
 type PfnCmdBlitImage = unsafe extern "C" fn(
     VkCommandBuffer,
@@ -672,6 +950,26 @@ struct VkFns {
     get_img_subresource_layout: PfnGetImageSubresourceLayout,
     get_memory_fd: Option<PfnGetMemoryFdKHR>,
     get_img_drm_modifier: Option<PfnGetImageDrmFormatModifierPropertiesEXT>,
+    create_img_view: PfnCreateImageView,
+    destroy_img_view: PfnDestroyImageView,
+    create_sampler: PfnCreateSampler,
+    destroy_sampler: PfnDestroySampler,
+    create_shader_mod: PfnCreateShaderModule,
+    destroy_shader_mod: PfnDestroyShaderModule,
+    create_dsl: PfnCreateDescriptorSetLayout,
+    destroy_dsl: PfnDestroyDescriptorSetLayout,
+    create_pipe_layout: PfnCreatePipelineLayout,
+    destroy_pipe_layout: PfnDestroyPipelineLayout,
+    create_compute_pipes: PfnCreateComputePipelines,
+    destroy_pipe: PfnDestroyPipeline,
+    create_desc_pool: PfnCreateDescriptorPool,
+    destroy_desc_pool: PfnDestroyDescriptorPool,
+    alloc_desc_sets: PfnAllocateDescriptorSets,
+    update_desc_sets: PfnUpdateDescriptorSets,
+    cmd_bind_pipe: PfnCmdBindPipeline,
+    cmd_bind_desc_sets: PfnCmdBindDescriptorSets,
+    cmd_push_consts: PfnCmdPushConstants,
+    cmd_dispatch: PfnCmdDispatch,
 }
 
 #[derive(Debug, Clone)]
@@ -684,6 +982,7 @@ pub struct VulkanDeviceInfo {
     pub supports_timeline_semaphores: bool,
     pub supported_bgra8_modifiers: Vec<u64>,
     pub supported_bgra8_dst_modifiers: Vec<u64>,
+    pub supported_xrgb2101010_dst_modifiers: Vec<u64>,
 }
 
 pub struct VulkanLayer<'a> {
@@ -894,24 +1193,28 @@ impl VulkanDevice {
 
         let mut supported_bgra8_modifiers = Vec::new();
         let mut supported_bgra8_dst_modifiers = Vec::new();
+        let mut supported_xrgb2101010_dst_modifiers = Vec::new();
         if supports_drm_modifiers {
             if let Ok(raw_fp2) = load_inst("vkGetPhysicalDeviceFormatProperties2") {
                 let get_fmt_props2: PfnGetPhysicalDeviceFormatProperties2 =
                     unsafe { transmute(raw_fp2) };
-                let mut list = VkDrmFormatModifierPropertiesListEXT {
-                    s_type: VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT,
-                    p_next: ptr::null_mut(),
-                    drm_format_modifier_count: 0,
-                    p_drm_format_modifier_properties: ptr::null_mut(),
-                };
-                let mut fp2 = VkFormatProperties2 {
-                    s_type: VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2,
-                    p_next: (&mut list as *mut VkDrmFormatModifierPropertiesListEXT)
-                        .cast::<c_void>(),
-                    format_properties: VkFormatProperties::default(),
-                };
-                unsafe { get_fmt_props2(phys, VK_FORMAT_B8G8R8A8_UNORM, &mut fp2) };
-                if list.drm_format_modifier_count > 0 {
+                let query_mods = |vk_fmt: i32| -> Vec<VkDrmFormatModifierPropertiesEXT> {
+                    let mut list = VkDrmFormatModifierPropertiesListEXT {
+                        s_type: VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT,
+                        p_next: ptr::null_mut(),
+                        drm_format_modifier_count: 0,
+                        p_drm_format_modifier_properties: ptr::null_mut(),
+                    };
+                    let mut fp2 = VkFormatProperties2 {
+                        s_type: VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2,
+                        p_next: (&mut list as *mut VkDrmFormatModifierPropertiesListEXT)
+                            .cast::<c_void>(),
+                        format_properties: VkFormatProperties::default(),
+                    };
+                    unsafe { get_fmt_props2(phys, vk_fmt, &mut fp2) };
+                    if list.drm_format_modifier_count == 0 {
+                        return Vec::new();
+                    }
                     let mut mods = vec![
                         VkDrmFormatModifierPropertiesEXT::default();
                         list.drm_format_modifier_count as usize
@@ -919,37 +1222,55 @@ impl VulkanDevice {
                     list.p_drm_format_modifier_properties = mods.as_mut_ptr();
                     fp2.p_next = (&mut list as *mut VkDrmFormatModifierPropertiesListEXT)
                         .cast::<c_void>();
-                    unsafe { get_fmt_props2(phys, VK_FORMAT_B8G8R8A8_UNORM, &mut fp2) };
-                    for m in mods {
-                        if m.drm_format_modifier_plane_count == 1
-                            && m.drm_format_modifier != modifier::INVALID
+                    unsafe { get_fmt_props2(phys, vk_fmt, &mut fp2) };
+                    mods
+                };
+                for m in query_mods(VK_FORMAT_B8G8R8A8_UNORM) {
+                    if m.drm_format_modifier_plane_count == 1
+                        && m.drm_format_modifier != modifier::INVALID
+                    {
+                        let f = m.drm_format_modifier_tiling_features;
+                        if (f
+                            & (VK_FORMAT_FEATURE_TRANSFER_SRC_BIT
+                                | VK_FORMAT_FEATURE_BLIT_SRC_BIT))
+                            == (VK_FORMAT_FEATURE_TRANSFER_SRC_BIT
+                                | VK_FORMAT_FEATURE_BLIT_SRC_BIT)
                         {
-                            let f = m.drm_format_modifier_tiling_features;
-                            if (f
-                                & (VK_FORMAT_FEATURE_TRANSFER_SRC_BIT
-                                    | VK_FORMAT_FEATURE_BLIT_SRC_BIT))
-                                == (VK_FORMAT_FEATURE_TRANSFER_SRC_BIT
-                                    | VK_FORMAT_FEATURE_BLIT_SRC_BIT)
-                            {
-                                supported_bgra8_modifiers.push(m.drm_format_modifier);
-                            }
-                            if (f
-                                & (VK_FORMAT_FEATURE_TRANSFER_DST_BIT
-                                    | VK_FORMAT_FEATURE_BLIT_DST_BIT))
-                                == (VK_FORMAT_FEATURE_TRANSFER_DST_BIT
-                                    | VK_FORMAT_FEATURE_BLIT_DST_BIT)
-                            {
-                                supported_bgra8_dst_modifiers.push(m.drm_format_modifier);
-                            }
+                            supported_bgra8_modifiers.push(m.drm_format_modifier);
+                        }
+                        if (f
+                            & (VK_FORMAT_FEATURE_TRANSFER_DST_BIT
+                                | VK_FORMAT_FEATURE_BLIT_DST_BIT))
+                            == (VK_FORMAT_FEATURE_TRANSFER_DST_BIT
+                                | VK_FORMAT_FEATURE_BLIT_DST_BIT)
+                        {
+                            supported_bgra8_dst_modifiers.push(m.drm_format_modifier);
                         }
                     }
-                    // Prefer hardware tiled modifiers first, LINEAR as universal fallback.
-                    supported_bgra8_modifiers.sort_by_key(|&m| (u8::from(m == modifier::LINEAR), m));
-                    supported_bgra8_modifiers.dedup();
-                    supported_bgra8_dst_modifiers
-                        .sort_by_key(|&m| (u8::from(m == modifier::LINEAR), m));
-                    supported_bgra8_dst_modifiers.dedup();
                 }
+                for m in query_mods(VK_FORMAT_A2R10G10B10_UNORM_PACK32) {
+                    if m.drm_format_modifier_plane_count == 1
+                        && m.drm_format_modifier != modifier::INVALID
+                    {
+                        let f = m.drm_format_modifier_tiling_features;
+                        if (f
+                            & (VK_FORMAT_FEATURE_TRANSFER_DST_BIT
+                                | VK_FORMAT_FEATURE_BLIT_DST_BIT))
+                            == (VK_FORMAT_FEATURE_TRANSFER_DST_BIT
+                                | VK_FORMAT_FEATURE_BLIT_DST_BIT)
+                        {
+                            supported_xrgb2101010_dst_modifiers.push(m.drm_format_modifier);
+                        }
+                    }
+                }
+                supported_bgra8_modifiers.sort_by_key(|&m| (u8::from(m == modifier::LINEAR), m));
+                supported_bgra8_modifiers.dedup();
+                supported_bgra8_dst_modifiers
+                    .sort_by_key(|&m| (u8::from(m == modifier::LINEAR), m));
+                supported_bgra8_dst_modifiers.dedup();
+                supported_xrgb2101010_dst_modifiers
+                    .sort_by_key(|&m| (u8::from(m == modifier::LINEAR), m));
+                supported_xrgb2101010_dst_modifiers.dedup();
             }
         }
         if !supported_bgra8_modifiers.contains(&modifier::LINEAR) {
@@ -1052,6 +1373,26 @@ impl VulkanDevice {
             get_memory_fd: load_dev("vkGetMemoryFdKHR").map(|f| unsafe { transmute(f) }),
             get_img_drm_modifier: load_dev("vkGetImageDrmFormatModifierPropertiesEXT")
                 .map(|f| unsafe { transmute(f) }),
+            create_img_view: unsafe { transmute(load_inst("vkCreateImageView")?) },
+            destroy_img_view: unsafe { transmute(load_inst("vkDestroyImageView")?) },
+            create_sampler: unsafe { transmute(load_inst("vkCreateSampler")?) },
+            destroy_sampler: unsafe { transmute(load_inst("vkDestroySampler")?) },
+            create_shader_mod: unsafe { transmute(load_inst("vkCreateShaderModule")?) },
+            destroy_shader_mod: unsafe { transmute(load_inst("vkDestroyShaderModule")?) },
+            create_dsl: unsafe { transmute(load_inst("vkCreateDescriptorSetLayout")?) },
+            destroy_dsl: unsafe { transmute(load_inst("vkDestroyDescriptorSetLayout")?) },
+            create_pipe_layout: unsafe { transmute(load_inst("vkCreatePipelineLayout")?) },
+            destroy_pipe_layout: unsafe { transmute(load_inst("vkDestroyPipelineLayout")?) },
+            create_compute_pipes: unsafe { transmute(load_inst("vkCreateComputePipelines")?) },
+            destroy_pipe: unsafe { transmute(load_inst("vkDestroyPipeline")?) },
+            create_desc_pool: unsafe { transmute(load_inst("vkCreateDescriptorPool")?) },
+            destroy_desc_pool: unsafe { transmute(load_inst("vkDestroyDescriptorPool")?) },
+            alloc_desc_sets: unsafe { transmute(load_inst("vkAllocateDescriptorSets")?) },
+            update_desc_sets: unsafe { transmute(load_inst("vkUpdateDescriptorSets")?) },
+            cmd_bind_pipe: unsafe { transmute(load_inst("vkCmdBindPipeline")?) },
+            cmd_bind_desc_sets: unsafe { transmute(load_inst("vkCmdBindDescriptorSets")?) },
+            cmd_push_consts: unsafe { transmute(load_inst("vkCmdPushConstants")?) },
+            cmd_dispatch: unsafe { transmute(load_inst("vkCmdDispatch")?) },
         };
 
         let pool_ci = VkCommandPoolCreateInfo {
@@ -1095,6 +1436,7 @@ impl VulkanDevice {
                 supports_timeline_semaphores,
                 supported_bgra8_modifiers,
                 supported_bgra8_dst_modifiers,
+                supported_xrgb2101010_dst_modifiers,
             },
         })
     }
@@ -1133,16 +1475,12 @@ impl VulkanDevice {
                 "device lacks VK_EXT_image_drm_format_modifier",
             ));
         }
-        let vk_fmt = match desc.fourcc {
-            fourcc::ARGB8888 | fourcc::XRGB8888 => VK_FORMAT_B8G8R8A8_UNORM,
-            fourcc::ABGR8888 | fourcc::XBGR8888 => VK_FORMAT_R8G8B8A8_UNORM,
-            _ => {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "unsupported DMA-BUF fourcc for Vulkan import",
-                ));
-            }
-        };
+        let vk_fmt = fourcc_to_vk_format(desc.fourcc).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::Unsupported,
+                "unsupported DMA-BUF fourcc for Vulkan import",
+            )
+        })?;
         // Vulkan spec VUID-VkImageDrmFormatModifierExplicitCreateInfoEXT-size-02267:
         // pPlaneLayouts[i].size must be 0.
         let layouts: Vec<VkSubresourceLayout> = desc
@@ -1191,14 +1529,19 @@ impl VulkanDevice {
             } else {
                 VK_IMAGE_TILING_OPTIMAL
             },
-            usage: VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+            usage: VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
             sharing_mode: VK_SHARING_MODE_EXCLUSIVE,
             queue_family_index_count: 0,
             p_queue_family_indices: ptr::null(),
             initial_layout: VK_IMAGE_LAYOUT_UNDEFINED,
         };
         let mut image: VkImage = 0;
-        let rc = unsafe { (self.fns.create_image)(self.device, &img_ci, ptr::null(), &mut image) };
+        let mut rc = unsafe { (self.fns.create_image)(self.device, &img_ci, ptr::null(), &mut image) };
+        if rc != VK_SUCCESS {
+            let mut fallback_ci = img_ci;
+            fallback_ci.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+            rc = unsafe { (self.fns.create_image)(self.device, &fallback_ci, ptr::null(), &mut image) };
+        }
         if rc != VK_SUCCESS {
             return Err(io::Error::other(format!("vkCreateImage(dmabuf) failed ({rc})")));
         }
@@ -1962,12 +2305,22 @@ impl VulkanDevice {
     }
 
     fn create_2d_image(&self, width: u32, height: u32, usage: u32) -> io::Result<(VkImage, VkDeviceMemory)> {
+        self.create_2d_image_fmt(width, height, VK_FORMAT_B8G8R8A8_UNORM, usage)
+    }
+
+    fn create_2d_image_fmt(
+        &self,
+        width: u32,
+        height: u32,
+        format: i32,
+        usage: u32,
+    ) -> io::Result<(VkImage, VkDeviceMemory)> {
         let ci = VkImageCreateInfo {
             s_type: VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
             p_next: ptr::null(),
             flags: 0,
             image_type: VK_IMAGE_TYPE_2D,
-            format: VK_FORMAT_B8G8R8A8_UNORM,
+            format,
             extent: VkExtent3D {
                 width,
                 height,
@@ -2016,6 +2369,60 @@ impl VulkanDevice {
         Ok((img, mem))
     }
 
+    fn create_image_view(&self, image: VkImage, format: i32) -> io::Result<VkImageView> {
+        let ci = VkImageViewCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            image,
+            view_type: VK_IMAGE_VIEW_TYPE_2D,
+            format,
+            components: VkComponentMapping::default(),
+            subresource_range: VkImageSubresourceRange {
+                aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            },
+        };
+        let mut view: VkImageView = 0;
+        let rc = unsafe { (self.fns.create_img_view)(self.device, &ci, ptr::null(), &mut view) };
+        if rc != VK_SUCCESS || view == 0 {
+            return Err(io::Error::other(format!("vkCreateImageView failed ({rc})")));
+        }
+        Ok(view)
+    }
+
+    fn create_sampler(&self, filter: i32) -> io::Result<VkSampler> {
+        let ci = VkSamplerCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            mag_filter: filter,
+            min_filter: filter,
+            mipmap_mode: 0,
+            address_mode_u: VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+            address_mode_v: VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+            address_mode_w: VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+            mip_lod_bias: 0.0,
+            anisotropy_enable: 0,
+            max_anisotropy: 1.0,
+            compare_enable: 0,
+            compare_op: 0,
+            min_lod: 0.0,
+            max_lod: 0.0,
+            border_color: 0,
+            unnormalized_coordinates: 0,
+        };
+        let mut sampler: VkSampler = 0;
+        let rc = unsafe { (self.fns.create_sampler)(self.device, &ci, ptr::null(), &mut sampler) };
+        if rc != VK_SUCCESS || sampler == 0 {
+            return Err(io::Error::other(format!("vkCreateSampler failed ({rc})")));
+        }
+        Ok(sampler)
+    }
+
     fn upload_u32(&self, mem: VkDeviceMemory, src: &[u32]) -> io::Result<()> {
         let byte_len = src.len() * 4;
         let mut mapped: *mut c_void = ptr::null_mut();
@@ -2051,6 +2458,24 @@ impl VulkanDevice {
         height: u32,
         modifiers: &[u64],
     ) -> io::Result<ExportedGpuTarget> {
+        self.create_exportable_dmabuf_image_fmt(
+            width,
+            height,
+            VK_FORMAT_B8G8R8A8_UNORM,
+            fourcc::XRGB8888,
+            modifiers,
+        )
+    }
+
+    /// Allocates a VRAM `VkImage` of explicit Vulkan format / DRM fourcc exportable as a DMA-BUF fd.
+    pub fn create_exportable_dmabuf_image_fmt(
+        &self,
+        width: u32,
+        height: u32,
+        vk_fmt: i32,
+        fourcc_code: u32,
+        modifiers: &[u64],
+    ) -> io::Result<ExportedGpuTarget> {
         let get_memory_fd = self.fns.get_memory_fd.ok_or_else(|| {
             io::Error::new(io::ErrorKind::Unsupported, "device lacks vkGetMemoryFdKHR")
         })?;
@@ -2078,7 +2503,7 @@ impl VulkanDevice {
             },
             flags: 0,
             image_type: VK_IMAGE_TYPE_2D,
-            format: VK_FORMAT_B8G8R8A8_UNORM,
+            format: vk_fmt,
             extent: VkExtent3D {
                 width,
                 height,
@@ -2210,7 +2635,7 @@ impl VulkanDevice {
             dmabuf_fd,
             width,
             height,
-            fourcc: fourcc::XRGB8888,
+            fourcc: fourcc_code,
             stride,
             offset,
             modifier: chosen_modifier,
@@ -2251,6 +2676,8 @@ pub struct GpuSceneLayer<'a> {
     pub dst_h: u32,
     pub src_w: u32,
     pub src_h: u32,
+    pub color: ColorMeta,
+    pub opaque: bool,
     pub source: GpuLayerSource<'a>,
 }
 
@@ -2267,11 +2694,28 @@ struct CachedShmTexture {
     commit_seq: u64,
     image: VkImage,
     mem: VkDeviceMemory,
+    view: VkImageView,
+}
+
+struct ComputeColorPipeline {
+    canvas_img: VkImage,
+    canvas_mem: VkDeviceMemory,
+    canvas_view: VkImageView,
+    shader: VkShaderModule,
+    dsl: VkDescriptorSetLayout,
+    pipe_layout: VkPipelineLayout,
+    pipeline: VkPipeline,
+    desc_pool: VkDescriptorPool,
+    desc_sets: Vec<VkDescriptorSet>,
+    sampler_nearest: VkSampler,
+    sampler_linear: VkSampler,
 }
 
 /// Zero-readback GPU-direct Vulkan compositor targeting double-buffered exported DMA-BUF
-/// KMS framebuffers. Composites DMA-BUF client tiles directly VRAM-to-VRAM via `vkCmdBlitImage`
-/// and uploads dirty SHM tiles incrementally into cached VRAM textures.
+/// KMS framebuffers. Supports both 10-bit (`XRGB2101010`) and 8-bit (`XRGB8888`) scanout
+/// targets, zero-shader VRAM `vkCmdBlitImage` for opaque SDR frames, and a verified SPIR-V
+/// compute shader (`rgba16f` canvas) for HDR10/HLG/scRGB color management, SDR-in-HDR
+/// reference-white scaling, Reinhard tone mapping, and `SRC_OVER` alpha blending.
 pub struct GpuKmsCompositor {
     vk: VulkanDevice,
     width: u32,
@@ -2283,20 +2727,48 @@ pub struct GpuKmsCompositor {
     upload_cap: usize,
     upload_ptr: *mut u8,
     shm_cache: HashMap<u64, CachedShmTexture>,
-    border_focused: (VkImage, VkDeviceMemory),
-    border_unfocused: (VkImage, VkDeviceMemory),
+    border_focused: (VkImage, VkDeviceMemory, VkImageView),
+    border_unfocused: (VkImage, VkDeviceMemory, VkImageView),
+    compute: Option<ComputeColorPipeline>,
 }
 
 impl GpuKmsCompositor {
     pub fn try_new(width: u32, height: u32, force_linear: bool) -> io::Result<Self> {
+        Self::try_new_with_format(width, height, false, force_linear)
+    }
+
+    pub fn try_new_with_format(
+        width: u32,
+        height: u32,
+        prefer_10bit: bool,
+        force_linear: bool,
+    ) -> io::Result<Self> {
         let vk = VulkanDevice::try_create()?;
-        let mods: Vec<u64> = if force_linear {
-            vec![modifier::LINEAR]
+        let (vk_fmt, fourcc_code, mods) = if prefer_10bit
+            && !vk.info.supported_xrgb2101010_dst_modifiers.is_empty()
+        {
+            let m = if force_linear {
+                vec![modifier::LINEAR]
+            } else {
+                vk.info.supported_xrgb2101010_dst_modifiers.clone()
+            };
+            (VK_FORMAT_A2R10G10B10_UNORM_PACK32, fourcc::XRGB2101010, m)
         } else {
-            vk.info.supported_bgra8_dst_modifiers.clone()
+            let m = if force_linear {
+                vec![modifier::LINEAR]
+            } else {
+                vk.info.supported_bgra8_dst_modifiers.clone()
+            };
+            (VK_FORMAT_B8G8R8A8_UNORM, fourcc::XRGB8888, m)
         };
-        let t0 = vk.create_exportable_dmabuf_image(width, height, &mods)?;
-        let t1 = match vk.create_exportable_dmabuf_image(width, height, &[t0.modifier]) {
+        let t0 = vk.create_exportable_dmabuf_image_fmt(width, height, vk_fmt, fourcc_code, &mods)?;
+        let t1 = match vk.create_exportable_dmabuf_image_fmt(
+            width,
+            height,
+            vk_fmt,
+            fourcc_code,
+            &[t0.modifier],
+        ) {
             Ok(t) => t,
             Err(e) => {
                 vk.destroy_imported_image(t0.image, t0.mem);
@@ -2321,16 +2793,24 @@ impl GpuKmsCompositor {
             )));
         }
 
-        let border_focused = vk.create_2d_image(
+        let (bf_img, bf_mem) = vk.create_2d_image(
             1,
             1,
-            VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+            VK_IMAGE_USAGE_TRANSFER_DST_BIT
+                | VK_IMAGE_USAGE_TRANSFER_SRC_BIT
+                | VK_IMAGE_USAGE_SAMPLED_BIT,
         )?;
-        let border_unfocused = vk.create_2d_image(
+        let bf_view = vk.create_image_view(bf_img, VK_FORMAT_B8G8R8A8_UNORM)?;
+        let (bu_img, bu_mem) = vk.create_2d_image(
             1,
             1,
-            VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+            VK_IMAGE_USAGE_TRANSFER_DST_BIT
+                | VK_IMAGE_USAGE_TRANSFER_SRC_BIT
+                | VK_IMAGE_USAGE_SAMPLED_BIT,
         )?;
+        let bu_view = vk.create_image_view(bu_img, VK_FORMAT_B8G8R8A8_UNORM)?;
+
+        let compute = Self::init_compute_pipeline(&vk, width, height).ok();
 
         let mut comp = Self {
             vk,
@@ -2343,12 +2823,193 @@ impl GpuKmsCompositor {
             upload_cap: 0,
             upload_ptr: ptr::null_mut(),
             shm_cache: HashMap::new(),
-            border_focused,
-            border_unfocused,
+            border_focused: (bf_img, bf_mem, bf_view),
+            border_unfocused: (bu_img, bu_mem, bu_view),
+            compute,
         };
         comp.init_solid_color_image(comp.border_focused.0, 0xFF38_BDF8)?;
         comp.init_solid_color_image(comp.border_unfocused.0, 0xFF33_4155)?;
         Ok(comp)
+    }
+
+    pub fn has_hdr_compute(&self) -> bool {
+        self.compute.is_some()
+    }
+
+    fn init_compute_pipeline(
+        vk: &VulkanDevice,
+        width: u32,
+        height: u32,
+    ) -> io::Result<ComputeColorPipeline> {
+        let (canvas_img, canvas_mem) = vk.create_2d_image_fmt(
+            width,
+            height,
+            VK_FORMAT_R16G16B16A16_SFLOAT,
+            VK_IMAGE_USAGE_STORAGE_BIT
+                | VK_IMAGE_USAGE_TRANSFER_SRC_BIT
+                | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+        )?;
+        let canvas_view = match vk.create_image_view(canvas_img, VK_FORMAT_R16G16B16A16_SFLOAT) {
+            Ok(v) => v,
+            Err(e) => {
+                vk.destroy_imported_image(canvas_img, canvas_mem);
+                return Err(e);
+            }
+        };
+        let sampler_nearest = vk.create_sampler(VK_FILTER_NEAREST)?;
+        let sampler_linear = vk.create_sampler(VK_FILTER_LINEAR)?;
+
+        let spirv = crate::hdr_shader::HDR_COMPOSITE_SPIRV;
+        let sm_ci = VkShaderModuleCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            code_size: spirv.len() * 4,
+            p_code: spirv.as_ptr(),
+        };
+        let mut shader: VkShaderModule = 0;
+        let rc = unsafe { (vk.fns.create_shader_mod)(vk.device, &sm_ci, ptr::null(), &mut shader) };
+        if rc != VK_SUCCESS || shader == 0 {
+            return Err(io::Error::other(format!("vkCreateShaderModule failed ({rc})")));
+        }
+
+        let bindings = [
+            VkDescriptorSetLayoutBinding {
+                binding: 0,
+                descriptor_type: VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                descriptor_count: 1,
+                stage_flags: VK_SHADER_STAGE_COMPUTE_BIT,
+                p_immutable_samplers: ptr::null(),
+            },
+            VkDescriptorSetLayoutBinding {
+                binding: 1,
+                descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                descriptor_count: 1,
+                stage_flags: VK_SHADER_STAGE_COMPUTE_BIT,
+                p_immutable_samplers: ptr::null(),
+            },
+        ];
+        let dsl_ci = VkDescriptorSetLayoutCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            binding_count: bindings.len() as u32,
+            p_bindings: bindings.as_ptr(),
+        };
+        let mut dsl: VkDescriptorSetLayout = 0;
+        let rc = unsafe { (vk.fns.create_dsl)(vk.device, &dsl_ci, ptr::null(), &mut dsl) };
+        if rc != VK_SUCCESS || dsl == 0 {
+            return Err(io::Error::other(format!(
+                "vkCreateDescriptorSetLayout failed ({rc})"
+            )));
+        }
+
+        let pc_range = VkPushConstantRange {
+            stage_flags: VK_SHADER_STAGE_COMPUTE_BIT,
+            offset: 0,
+            size: std::mem::size_of::<HdrComputePushConstants>() as u32,
+        };
+        let pl_ci = VkPipelineLayoutCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            set_layout_count: 1,
+            p_set_layouts: &dsl,
+            push_constant_range_count: 1,
+            p_push_constant_ranges: &pc_range,
+        };
+        let mut pipe_layout: VkPipelineLayout = 0;
+        let rc = unsafe { (vk.fns.create_pipe_layout)(vk.device, &pl_ci, ptr::null(), &mut pipe_layout) };
+        if rc != VK_SUCCESS || pipe_layout == 0 {
+            return Err(io::Error::other(format!(
+                "vkCreatePipelineLayout failed ({rc})"
+            )));
+        }
+
+        let entry = CString::new("main").unwrap();
+        let cp_ci = VkComputePipelineCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            stage: VkPipelineShaderStageCreateInfo {
+                s_type: VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                p_next: ptr::null(),
+                flags: 0,
+                stage: VK_SHADER_STAGE_COMPUTE_BIT,
+                module: shader,
+                p_name: entry.as_ptr(),
+                p_specialization_info: ptr::null(),
+            },
+            layout: pipe_layout,
+            base_pipeline_handle: 0,
+            base_pipeline_index: -1,
+        };
+        let mut pipeline: VkPipeline = 0;
+        let rc = unsafe {
+            (vk.fns.create_compute_pipes)(vk.device, 0, 1, &cp_ci, ptr::null(), &mut pipeline)
+        };
+        if rc != VK_SUCCESS || pipeline == 0 {
+            return Err(io::Error::other(format!(
+                "vkCreateComputePipelines failed ({rc})"
+            )));
+        }
+
+        const MAX_SETS: u32 = 64;
+        let pool_sizes = [
+            VkDescriptorPoolSize {
+                ty: VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                descriptor_count: MAX_SETS,
+            },
+            VkDescriptorPoolSize {
+                ty: VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                descriptor_count: MAX_SETS,
+            },
+        ];
+        let dp_ci = VkDescriptorPoolCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            max_sets: MAX_SETS,
+            pool_size_count: pool_sizes.len() as u32,
+            p_pool_sizes: pool_sizes.as_ptr(),
+        };
+        let mut desc_pool: VkDescriptorPool = 0;
+        let rc = unsafe { (vk.fns.create_desc_pool)(vk.device, &dp_ci, ptr::null(), &mut desc_pool) };
+        if rc != VK_SUCCESS || desc_pool == 0 {
+            return Err(io::Error::other(format!(
+                "vkCreateDescriptorPool failed ({rc})"
+            )));
+        }
+
+        let layouts = vec![dsl; MAX_SETS as usize];
+        let alloc_ds = VkDescriptorSetAllocateInfo {
+            s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+            p_next: ptr::null(),
+            descriptor_pool: desc_pool,
+            descriptor_set_count: MAX_SETS,
+            p_set_layouts: layouts.as_ptr(),
+        };
+        let mut desc_sets = vec![0u64; MAX_SETS as usize];
+        let rc = unsafe { (vk.fns.alloc_desc_sets)(vk.device, &alloc_ds, desc_sets.as_mut_ptr()) };
+        if rc != VK_SUCCESS {
+            return Err(io::Error::other(format!(
+                "vkAllocateDescriptorSets failed ({rc})"
+            )));
+        }
+
+        Ok(ComputeColorPipeline {
+            canvas_img,
+            canvas_mem,
+            canvas_view,
+            shader,
+            dsl,
+            pipe_layout,
+            pipeline,
+            desc_pool,
+            desc_sets,
+            sampler_nearest,
+            sampler_linear,
+        })
     }
 
     pub fn device_name(&self) -> &str {
@@ -2399,11 +3060,11 @@ impl GpuKmsCompositor {
                 self.cmd,
                 img,
                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                VK_IMAGE_LAYOUT_GENERAL,
                 VK_ACCESS_TRANSFER_WRITE_BIT,
-                VK_ACCESS_TRANSFER_READ_BIT,
+                VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_SHADER_READ_BIT,
                 VK_PIPELINE_STAGE_TRANSFER_BIT,
-                VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                 range,
             );
             (self.vk.fns.end_cmd)(self.cmd);
@@ -2468,11 +3129,25 @@ impl GpuKmsCompositor {
         Ok(())
     }
 
-    /// Composites `layers` and `borders` directly in VRAM into `targets[slot]`.
+    /// Composites `layers` and `borders` directly in VRAM into `targets[slot]` (SDR sRGB output).
     pub fn composite_frame(
         &mut self,
         slot: usize,
         clear_argb: u32,
+        layers: &[GpuSceneLayer<'_>],
+        borders: &[GpuBorderRect],
+    ) -> io::Result<()> {
+        self.composite_frame_hdr(slot, clear_argb, DisplayColorCaps::sdr_srgb(), layers, borders)
+    }
+
+    /// Color-managed GPU composition into `targets[slot]`. Uses zero-shader `vkCmdBlitImage` for
+    /// opaque SDR scenes and the verified SPIR-V compute pipeline (`rgba16f` canvas) whenever HDR
+    /// output, HDR tone mapping, SDR-in-HDR scaling, or `SRC_OVER` alpha blending is needed.
+    pub fn composite_frame_hdr(
+        &mut self,
+        slot: usize,
+        clear_argb: u32,
+        dst_caps: DisplayColorCaps,
         layers: &[GpuSceneLayer<'_>],
         borders: &[GpuBorderRect],
     ) -> io::Result<()> {
@@ -2495,6 +3170,9 @@ impl GpuKmsCompositor {
             .collect();
         for id in stale {
             if let Some(old) = self.shm_cache.remove(&id) {
+                unsafe {
+                    (self.vk.fns.destroy_img_view)(self.vk.device, old.view, ptr::null());
+                }
                 self.vk.destroy_imported_image(old.image, old.mem);
             }
         }
@@ -2542,13 +3220,25 @@ impl GpuKmsCompositor {
                     }
                     _ => {
                         if let Some(old) = self.shm_cache.remove(&surface_id) {
+                            unsafe {
+                                (self.vk.fns.destroy_img_view)(self.vk.device, old.view, ptr::null());
+                            }
                             self.vk.destroy_imported_image(old.image, old.mem);
                         }
                         let (img, mem) = self.vk.create_2d_image(
                             l.src_w,
                             l.src_h,
-                            VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                            VK_IMAGE_USAGE_TRANSFER_DST_BIT
+                                | VK_IMAGE_USAGE_TRANSFER_SRC_BIT
+                                | VK_IMAGE_USAGE_SAMPLED_BIT,
                         )?;
+                        let view = match self.vk.create_image_view(img, VK_FORMAT_B8G8R8A8_UNORM) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                self.vk.destroy_imported_image(img, mem);
+                                return Err(e);
+                            }
+                        };
                         self.shm_cache.insert(
                             surface_id,
                             CachedShmTexture {
@@ -2557,6 +3247,7 @@ impl GpuKmsCompositor {
                                 commit_seq: 0,
                                 image: img,
                                 mem,
+                                view,
                             },
                         );
                         first_init = true;
@@ -2648,9 +3339,32 @@ impl GpuKmsCompositor {
             }
         }
 
+        let total_dispatches = layers.len() + borders.len() * 4;
+        let needs_color_or_alpha = dst_caps.color_space != ColorSpace::Srgb
+            || layers.iter().any(|l| {
+                !l.opaque
+                    || l.color.color_space != ColorSpace::Srgb
+                    || l.color.max_luminance_nits > dst_caps.max_luminance_nits
+            });
+        let use_compute = self
+            .compute
+            .as_ref()
+            .is_some_and(|c| needs_color_or_alpha && total_dispatches <= c.desc_sets.len());
+
         // 3. Import GPU DMA-BUF layers directly in VRAM (zero CPU readback).
-        let mut imported_dmabufs: Vec<(VkImage, VkDeviceMemory)> = Vec::new();
-        let mut resolved_imgs: Vec<Option<(VkImage, bool)>> = Vec::with_capacity(layers.len());
+        let mut imported_dmabufs: Vec<(VkImage, VkDeviceMemory, VkImageView)> = Vec::new();
+        let mut resolved_imgs: Vec<Option<(VkImage, VkImageView, bool)>> =
+            Vec::with_capacity(layers.len());
+        let cleanup_imported = |vk: &VulkanDevice, list: Vec<(VkImage, VkDeviceMemory, VkImageView)>| {
+            for (img, mem, view) in list {
+                if view != 0 {
+                    unsafe {
+                        (vk.fns.destroy_img_view)(vk.device, view, ptr::null());
+                    }
+                }
+                vk.destroy_imported_image(img, mem);
+            }
+        };
         for l in layers {
             match &l.source {
                 GpuLayerSource::DmaBuf { fd, desc } => {
@@ -2666,34 +3380,48 @@ impl GpuKmsCompositor {
                     let dup_fd = match fd.try_clone_to_owned() {
                         Ok(f) => f,
                         Err(e) => {
-                            for (img, mem) in imported_dmabufs {
-                                self.vk.destroy_imported_image(img, mem);
-                            }
+                            cleanup_imported(&self.vk, imported_dmabufs);
                             return Err(e);
                         }
                     };
                     match self.vk.import_dmabuf_image(desc, dup_fd) {
                         Ok((img, mem)) => {
-                            imported_dmabufs.push((img, mem));
-                            resolved_imgs.push(Some((img, true)));
+                            let view = if use_compute {
+                                let vk_fmt = fourcc_to_vk_format(desc.fourcc)
+                                    .unwrap_or(VK_FORMAT_B8G8R8A8_UNORM);
+                                match self.vk.create_image_view(img, vk_fmt) {
+                                    Ok(v) => v,
+                                    Err(e) => {
+                                        self.vk.destroy_imported_image(img, mem);
+                                        cleanup_imported(&self.vk, imported_dmabufs);
+                                        return Err(e);
+                                    }
+                                }
+                            } else {
+                                0
+                            };
+                            imported_dmabufs.push((img, mem, view));
+                            resolved_imgs.push(Some((img, view, true)));
                         }
                         Err(e) => {
-                            for (img, mem) in imported_dmabufs {
-                                self.vk.destroy_imported_image(img, mem);
-                            }
+                            cleanup_imported(&self.vk, imported_dmabufs);
                             return Err(e);
                         }
                     }
                 }
                 GpuLayerSource::CpuPixels { surface_id, .. } => {
-                    let img = self.shm_cache.get(surface_id).map(|c| (c.image, false));
+                    let img = self
+                        .shm_cache
+                        .get(surface_id)
+                        .map(|c| (c.image, c.view, false));
                     resolved_imgs.push(img);
                 }
             }
         }
 
         let full_cover = layers.iter().any(|l| {
-            l.dst_x <= 0
+            l.opaque
+                && l.dst_x <= 0
                 && l.dst_y <= 0
                 && l.dst_x.saturating_add(l.dst_w as i32) >= out_w
                 && l.dst_y.saturating_add(l.dst_h as i32) >= out_h
@@ -2728,16 +3456,20 @@ impl GpuKmsCompositor {
                 let old_layout = if up.first_init {
                     VK_IMAGE_LAYOUT_UNDEFINED
                 } else {
-                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
+                    VK_IMAGE_LAYOUT_GENERAL
                 };
                 self.vk.transition_image(
                     cmd,
                     up.img,
                     old_layout,
                     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                    if up.first_init { 0 } else { VK_ACCESS_TRANSFER_READ_BIT },
+                    if up.first_init {
+                        0
+                    } else {
+                        VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_SHADER_READ_BIT
+                    },
                     VK_ACCESS_TRANSFER_WRITE_BIT,
-                    VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                     VK_PIPELINE_STAGE_TRANSFER_BIT,
                     range,
                 );
@@ -2769,116 +3501,351 @@ impl GpuKmsCompositor {
                     cmd,
                     up.img,
                     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                    VK_IMAGE_LAYOUT_GENERAL,
                     VK_ACCESS_TRANSFER_WRITE_BIT,
-                    VK_ACCESS_TRANSFER_READ_BIT,
+                    VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_SHADER_READ_BIT,
                     VK_PIPELINE_STAGE_TRANSFER_BIT,
-                    VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                     range,
                 );
             }
 
-            self.vk.transition_image(
-                cmd,
-                target_img,
-                VK_IMAGE_LAYOUT_UNDEFINED,
-                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                0,
-                VK_ACCESS_TRANSFER_WRITE_BIT,
-                VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-                VK_PIPELINE_STAGE_TRANSFER_BIT,
-                range,
-            );
-            if !full_cover {
-                let clear = argb_to_clear_color(clear_argb);
-                (self.vk.fns.cmd_clear_color)(
+            if use_compute {
+                let comp = self.compute.as_ref().unwrap();
+                let dst_cs_u32 = match dst_caps.color_space {
+                    ColorSpace::Srgb => 0u32,
+                    _ => 1u32,
+                };
+                let dst_peak = dst_caps.max_luminance_nits.max(80) as f32;
+                let sdr_white = dst_caps.sdr_white_nits.max(80) as f32;
+
+                self.vk.transition_image(
+                    cmd,
+                    comp.canvas_img,
+                    VK_IMAGE_LAYOUT_UNDEFINED,
+                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    0,
+                    VK_ACCESS_TRANSFER_WRITE_BIT,
+                    VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    range,
+                );
+                if !full_cover {
+                    let clear = argb_to_clear_color_managed(clear_argb, dst_caps);
+                    (self.vk.fns.cmd_clear_color)(
+                        cmd,
+                        comp.canvas_img,
+                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                        &clear,
+                        1,
+                        &range,
+                    );
+                }
+                self.vk.transition_image(
+                    cmd,
+                    comp.canvas_img,
+                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    VK_IMAGE_LAYOUT_GENERAL,
+                    VK_ACCESS_TRANSFER_WRITE_BIT,
+                    VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                    range,
+                );
+
+                (self.vk.fns.cmd_bind_pipe)(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, comp.pipeline);
+                let mut set_idx = 0usize;
+
+                let mut dispatch_layer = |src_view: VkImageView,
+                                          sampler: VkSampler,
+                                          pc: HdrComputePushConstants| {
+                    if set_idx >= comp.desc_sets.len() {
+                        return;
+                    }
+                    let ds = comp.desc_sets[set_idx];
+                    set_idx += 1;
+                    let src_info = VkDescriptorImageInfo {
+                        sampler,
+                        image_view: src_view,
+                        image_layout: VK_IMAGE_LAYOUT_GENERAL,
+                    };
+                    let dst_info = VkDescriptorImageInfo {
+                        sampler: 0,
+                        image_view: comp.canvas_view,
+                        image_layout: VK_IMAGE_LAYOUT_GENERAL,
+                    };
+                    let writes = [
+                        VkWriteDescriptorSet {
+                            s_type: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                            p_next: ptr::null(),
+                            dst_set: ds,
+                            dst_binding: 0,
+                            dst_array_element: 0,
+                            descriptor_count: 1,
+                            descriptor_type: VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                            p_image_info: &src_info,
+                            p_buffer_info: ptr::null(),
+                            p_texel_buffer_view: ptr::null(),
+                        },
+                        VkWriteDescriptorSet {
+                            s_type: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                            p_next: ptr::null(),
+                            dst_set: ds,
+                            dst_binding: 1,
+                            dst_array_element: 0,
+                            descriptor_count: 1,
+                            descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                            p_image_info: &dst_info,
+                            p_buffer_info: ptr::null(),
+                            p_texel_buffer_view: ptr::null(),
+                        },
+                    ];
+                    (self.vk.fns.update_desc_sets)(
+                        self.vk.device,
+                        writes.len() as u32,
+                        writes.as_ptr(),
+                        0,
+                        ptr::null(),
+                    );
+                    (self.vk.fns.cmd_bind_desc_sets)(
+                        cmd,
+                        VK_PIPELINE_BIND_POINT_COMPUTE,
+                        comp.pipe_layout,
+                        0,
+                        1,
+                        &ds,
+                        0,
+                        ptr::null(),
+                    );
+                    (self.vk.fns.cmd_push_consts)(
+                        cmd,
+                        comp.pipe_layout,
+                        VK_SHADER_STAGE_COMPUTE_BIT,
+                        0,
+                        std::mem::size_of::<HdrComputePushConstants>() as u32,
+                        (&pc as *const HdrComputePushConstants).cast::<c_void>(),
+                    );
+                    let gx = ((pc.dst_size[0] as u32) + 15) / 16;
+                    let gy = ((pc.dst_size[1] as u32) + 15) / 16;
+                    (self.vk.fns.cmd_dispatch)(cmd, gx, gy, 1);
+
+                    let mem_barrier = VkMemoryBarrier {
+                        s_type: VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                        p_next: ptr::null(),
+                        src_access_mask: VK_ACCESS_SHADER_WRITE_BIT,
+                        dst_access_mask: VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                    };
+                    (self.vk.fns.cmd_barrier)(
+                        cmd,
+                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                        0,
+                        1,
+                        (&mem_barrier as *const VkMemoryBarrier).cast::<c_void>(),
+                        0,
+                        ptr::null(),
+                        0,
+                        ptr::null(),
+                    );
+                };
+
+                for (l, img_opt) in layers.iter().zip(resolved_imgs.iter()) {
+                    let Some((src_img, src_view, is_dmabuf)) = *img_opt else {
+                        continue;
+                    };
+                    if src_view == 0 {
+                        continue;
+                    }
+                    if is_dmabuf {
+                        self.vk.transition_image(
+                            cmd,
+                            src_img,
+                            VK_IMAGE_LAYOUT_UNDEFINED,
+                            VK_IMAGE_LAYOUT_GENERAL,
+                            0,
+                            VK_ACCESS_SHADER_READ_BIT,
+                            VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                            range,
+                        );
+                    }
+                    if let Some((sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1)) = clip_blit_rect(
+                        l.src_w, l.src_h, l.dst_x, l.dst_y, l.dst_w, l.dst_h, out_w, out_h,
+                    ) {
+                        let dw = dx1 - dx0;
+                        let dh = dy1 - dy0;
+                        let sw_f = l.src_w.max(1) as f32;
+                        let sh_f = l.src_h.max(1) as f32;
+                        let sampler = if (sx1 - sx0) == dw && (sy1 - sy0) == dh {
+                            comp.sampler_nearest
+                        } else {
+                            comp.sampler_linear
+                        };
+                        let pc = HdrComputePushConstants {
+                            dst_origin: [dx0, dy0],
+                            dst_size: [dw, dh],
+                            uv_origin: [sx0 as f32 / sw_f, sy0 as f32 / sh_f],
+                            uv_step: [
+                                (sx1 - sx0) as f32 / (sw_f * dw as f32),
+                                (sy1 - sy0) as f32 / (sh_f * dh as f32),
+                            ],
+                            src_cs: l.color.color_space as u32,
+                            dst_cs: dst_cs_u32,
+                            opaque: u32::from(l.opaque),
+                            _pad: 0,
+                            src_peak_nits: l.color.max_luminance_nits.max(80) as f32,
+                            dst_peak_nits: dst_peak,
+                            sdr_white_nits: sdr_white,
+                            _pad2: 0.0,
+                        };
+                        dispatch_layer(src_view, sampler, pc);
+                    }
+                }
+
+                for b in borders {
+                    let bview = if b.focused {
+                        self.border_focused.2
+                    } else {
+                        self.border_unfocused.2
+                    };
+                    let t = b.thickness as i32;
+                    let fx0 = b.rect.x;
+                    let fy0 = b.rect.y;
+                    let fx1 = fx0.saturating_add(b.rect.width as i32);
+                    let fy1 = fy0.saturating_add(b.rect.height as i32);
+                    let strips = [
+                        (fx0 - t, fy0 - t, fx1 + t, fy0),
+                        (fx0 - t, fy1, fx1 + t, fy1 + t),
+                        (fx0 - t, fy0, fx0, fy1),
+                        (fx1, fy0, fx1 + t, fy1),
+                    ];
+                    for (rx0, ry0, rx1, ry1) in strips {
+                        let dx0 = rx0.clamp(0, out_w);
+                        let dy0 = ry0.clamp(0, out_h);
+                        let dx1 = rx1.clamp(0, out_w);
+                        let dy1 = ry1.clamp(0, out_h);
+                        if dx1 > dx0 && dy1 > dy0 {
+                            let pc = HdrComputePushConstants {
+                                dst_origin: [dx0, dy0],
+                                dst_size: [dx1 - dx0, dy1 - dy0],
+                                uv_origin: [0.5, 0.5],
+                                uv_step: [0.0, 0.0],
+                                src_cs: 0,
+                                dst_cs: dst_cs_u32,
+                                opaque: 1,
+                                _pad: 0,
+                                src_peak_nits: sdr_white,
+                                dst_peak_nits: dst_peak,
+                                sdr_white_nits: sdr_white,
+                                _pad2: 0.0,
+                            };
+                            dispatch_layer(bview, comp.sampler_nearest, pc);
+                        }
+                    }
+                }
+
+                // Copy composited rgba16f canvas into 10-bit/8-bit exportable KMS target.
+                self.vk.transition_image(
+                    cmd,
+                    comp.canvas_img,
+                    VK_IMAGE_LAYOUT_GENERAL,
+                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                    VK_ACCESS_SHADER_WRITE_BIT,
+                    VK_ACCESS_TRANSFER_READ_BIT,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    range,
+                );
+                self.vk.transition_image(
                     cmd,
                     target_img,
+                    VK_IMAGE_LAYOUT_UNDEFINED,
                     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                    &clear,
-                    1,
-                    &range,
+                    0,
+                    VK_ACCESS_TRANSFER_WRITE_BIT,
+                    VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    range,
                 );
-            }
-
-            for (l, img_opt) in layers.iter().zip(resolved_imgs.iter()) {
-                let Some((src_img, is_dmabuf)) = *img_opt else {
-                    continue;
+                let blit = VkImageBlit {
+                    src_subresource: sub_layers,
+                    src_offsets: [
+                        VkOffset3D { x: 0, y: 0, z: 0 },
+                        VkOffset3D {
+                            x: out_w,
+                            y: out_h,
+                            z: 1,
+                        },
+                    ],
+                    dst_subresource: sub_layers,
+                    dst_offsets: [
+                        VkOffset3D { x: 0, y: 0, z: 0 },
+                        VkOffset3D {
+                            x: out_w,
+                            y: out_h,
+                            z: 1,
+                        },
+                    ],
                 };
-                if is_dmabuf {
-                    self.vk.transition_image(
+                (self.vk.fns.cmd_blit_img)(
+                    cmd,
+                    comp.canvas_img,
+                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                    target_img,
+                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    1,
+                    &blit,
+                    VK_FILTER_NEAREST,
+                );
+            } else {
+                self.vk.transition_image(
+                    cmd,
+                    target_img,
+                    VK_IMAGE_LAYOUT_UNDEFINED,
+                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    0,
+                    VK_ACCESS_TRANSFER_WRITE_BIT,
+                    VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    range,
+                );
+                if !full_cover {
+                    let clear = argb_to_clear_color(clear_argb);
+                    (self.vk.fns.cmd_clear_color)(
                         cmd,
-                        src_img,
-                        VK_IMAGE_LAYOUT_UNDEFINED,
-                        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                        0,
-                        VK_ACCESS_TRANSFER_READ_BIT,
-                        VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-                        VK_PIPELINE_STAGE_TRANSFER_BIT,
-                        range,
-                    );
-                }
-                if let Some((sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1)) = clip_blit_rect(
-                    l.src_w, l.src_h, l.dst_x, l.dst_y, l.dst_w, l.dst_h, out_w, out_h,
-                ) {
-                    let blit = VkImageBlit {
-                        src_subresource: sub_layers,
-                        src_offsets: [
-                            VkOffset3D { x: sx0, y: sy0, z: 0 },
-                            VkOffset3D { x: sx1, y: sy1, z: 1 },
-                        ],
-                        dst_subresource: sub_layers,
-                        dst_offsets: [
-                            VkOffset3D { x: dx0, y: dy0, z: 0 },
-                            VkOffset3D { x: dx1, y: dy1, z: 1 },
-                        ],
-                    };
-                    let filter = if (sx1 - sx0) == (dx1 - dx0) && (sy1 - sy0) == (dy1 - dy0) {
-                        VK_FILTER_NEAREST
-                    } else {
-                        VK_FILTER_LINEAR
-                    };
-                    (self.vk.fns.cmd_blit_img)(
-                        cmd,
-                        src_img,
-                        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                         target_img,
                         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                        &clear,
                         1,
-                        &blit,
-                        filter,
+                        &range,
                     );
                 }
-            }
 
-            for b in borders {
-                let bimg = if b.focused {
-                    self.border_focused.0
-                } else {
-                    self.border_unfocused.0
-                };
-                let t = b.thickness as i32;
-                let fx0 = b.rect.x;
-                let fy0 = b.rect.y;
-                let fx1 = fx0.saturating_add(b.rect.width as i32);
-                let fy1 = fy0.saturating_add(b.rect.height as i32);
-                let strips = [
-                    (fx0 - t, fy0 - t, fx1 + t, fy0),
-                    (fx0 - t, fy1, fx1 + t, fy1 + t),
-                    (fx0 - t, fy0, fx0, fy1),
-                    (fx1, fy0, fx1 + t, fy1),
-                ];
-                for (rx0, ry0, rx1, ry1) in strips {
-                    let dx0 = rx0.clamp(0, out_w);
-                    let dy0 = ry0.clamp(0, out_h);
-                    let dx1 = rx1.clamp(0, out_w);
-                    let dy1 = ry1.clamp(0, out_h);
-                    if dx1 > dx0 && dy1 > dy0 {
+                for (l, img_opt) in layers.iter().zip(resolved_imgs.iter()) {
+                    let Some((src_img, _, is_dmabuf)) = *img_opt else {
+                        continue;
+                    };
+                    if is_dmabuf {
+                        self.vk.transition_image(
+                            cmd,
+                            src_img,
+                            VK_IMAGE_LAYOUT_UNDEFINED,
+                            VK_IMAGE_LAYOUT_GENERAL,
+                            0,
+                            VK_ACCESS_TRANSFER_READ_BIT,
+                            VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                            VK_PIPELINE_STAGE_TRANSFER_BIT,
+                            range,
+                        );
+                    }
+                    if let Some((sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1)) = clip_blit_rect(
+                        l.src_w, l.src_h, l.dst_x, l.dst_y, l.dst_w, l.dst_h, out_w, out_h,
+                    ) {
                         let blit = VkImageBlit {
                             src_subresource: sub_layers,
                             src_offsets: [
-                                VkOffset3D { x: 0, y: 0, z: 0 },
-                                VkOffset3D { x: 1, y: 1, z: 1 },
+                                VkOffset3D { x: sx0, y: sy0, z: 0 },
+                                VkOffset3D { x: sx1, y: sy1, z: 1 },
                             ],
                             dst_subresource: sub_layers,
                             dst_offsets: [
@@ -2886,16 +3853,70 @@ impl GpuKmsCompositor {
                                 VkOffset3D { x: dx1, y: dy1, z: 1 },
                             ],
                         };
+                        let filter = if (sx1 - sx0) == (dx1 - dx0) && (sy1 - sy0) == (dy1 - dy0) {
+                            VK_FILTER_NEAREST
+                        } else {
+                            VK_FILTER_LINEAR
+                        };
                         (self.vk.fns.cmd_blit_img)(
                             cmd,
-                            bimg,
-                            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                            src_img,
+                            VK_IMAGE_LAYOUT_GENERAL,
                             target_img,
                             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                             1,
                             &blit,
-                            VK_FILTER_NEAREST,
+                            filter,
                         );
+                    }
+                }
+
+                for b in borders {
+                    let bimg = if b.focused {
+                        self.border_focused.0
+                    } else {
+                        self.border_unfocused.0
+                    };
+                    let t = b.thickness as i32;
+                    let fx0 = b.rect.x;
+                    let fy0 = b.rect.y;
+                    let fx1 = fx0.saturating_add(b.rect.width as i32);
+                    let fy1 = fy0.saturating_add(b.rect.height as i32);
+                    let strips = [
+                        (fx0 - t, fy0 - t, fx1 + t, fy0),
+                        (fx0 - t, fy1, fx1 + t, fy1 + t),
+                        (fx0 - t, fy0, fx0, fy1),
+                        (fx1, fy0, fx1 + t, fy1),
+                    ];
+                    for (rx0, ry0, rx1, ry1) in strips {
+                        let dx0 = rx0.clamp(0, out_w);
+                        let dy0 = ry0.clamp(0, out_h);
+                        let dx1 = rx1.clamp(0, out_w);
+                        let dy1 = ry1.clamp(0, out_h);
+                        if dx1 > dx0 && dy1 > dy0 {
+                            let blit = VkImageBlit {
+                                src_subresource: sub_layers,
+                                src_offsets: [
+                                    VkOffset3D { x: 0, y: 0, z: 0 },
+                                    VkOffset3D { x: 1, y: 1, z: 1 },
+                                ],
+                                dst_subresource: sub_layers,
+                                dst_offsets: [
+                                    VkOffset3D { x: dx0, y: dy0, z: 0 },
+                                    VkOffset3D { x: dx1, y: dy1, z: 1 },
+                                ],
+                            };
+                            (self.vk.fns.cmd_blit_img)(
+                                cmd,
+                                bimg,
+                                VK_IMAGE_LAYOUT_GENERAL,
+                                target_img,
+                                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                1,
+                                &blit,
+                                VK_FILTER_NEAREST,
+                            );
+                        }
                     }
                 }
             }
@@ -2933,9 +3954,7 @@ impl GpuKmsCompositor {
             }
         };
 
-        for (img, mem) in imported_dmabufs {
-            self.vk.destroy_imported_image(img, mem);
-        }
+        cleanup_imported(&self.vk, imported_dmabufs);
         submit_res
     }
 }
@@ -2944,6 +3963,17 @@ impl Drop for GpuKmsCompositor {
     fn drop(&mut self) {
         unsafe {
             let _ = (self.vk.fns.queue_wait_idle)(self.vk.queue);
+            if let Some(c) = self.compute.take() {
+                (self.vk.fns.destroy_desc_pool)(self.vk.device, c.desc_pool, ptr::null());
+                (self.vk.fns.destroy_pipe)(self.vk.device, c.pipeline, ptr::null());
+                (self.vk.fns.destroy_pipe_layout)(self.vk.device, c.pipe_layout, ptr::null());
+                (self.vk.fns.destroy_dsl)(self.vk.device, c.dsl, ptr::null());
+                (self.vk.fns.destroy_shader_mod)(self.vk.device, c.shader, ptr::null());
+                (self.vk.fns.destroy_sampler)(self.vk.device, c.sampler_nearest, ptr::null());
+                (self.vk.fns.destroy_sampler)(self.vk.device, c.sampler_linear, ptr::null());
+                (self.vk.fns.destroy_img_view)(self.vk.device, c.canvas_view, ptr::null());
+                self.vk.destroy_imported_image(c.canvas_img, c.canvas_mem);
+            }
             if !self.cmd.is_null() {
                 (self.vk.fns.free_cmd_bufs)(self.vk.device, self.vk.cmd_pool, 1, &self.cmd);
             }
@@ -2954,9 +3984,12 @@ impl Drop for GpuKmsCompositor {
                 (self.vk.fns.destroy_buffer)(self.vk.device, self.upload_buf, ptr::null());
                 (self.vk.fns.free_mem)(self.vk.device, self.upload_mem, ptr::null());
             }
-        }
-        for (_, tex) in self.shm_cache.drain() {
-            self.vk.destroy_imported_image(tex.image, tex.mem);
+            for (_, tex) in self.shm_cache.drain() {
+                (self.vk.fns.destroy_img_view)(self.vk.device, tex.view, ptr::null());
+                self.vk.destroy_imported_image(tex.image, tex.mem);
+            }
+            (self.vk.fns.destroy_img_view)(self.vk.device, self.border_focused.2, ptr::null());
+            (self.vk.fns.destroy_img_view)(self.vk.device, self.border_unfocused.2, ptr::null());
         }
         self.vk
             .destroy_imported_image(self.border_focused.0, self.border_focused.1);
@@ -2965,6 +3998,29 @@ impl Drop for GpuKmsCompositor {
         for t in &self.targets {
             self.vk.destroy_imported_image(t.image, t.mem);
         }
+    }
+}
+
+fn fourcc_to_vk_format(code: u32) -> Option<i32> {
+    match code {
+        fourcc::ARGB8888 | fourcc::XRGB8888 => Some(VK_FORMAT_B8G8R8A8_UNORM),
+        fourcc::ABGR8888 | fourcc::XBGR8888 => Some(VK_FORMAT_R8G8B8A8_UNORM),
+        fourcc::ARGB2101010 | fourcc::XRGB2101010 => Some(VK_FORMAT_A2R10G10B10_UNORM_PACK32),
+        fourcc::ABGR2101010 | fourcc::XBGR2101010 => Some(VK_FORMAT_A2B10G10R10_UNORM_PACK32),
+        fourcc::ABGR16161616F | fourcc::XBGR16161616F => Some(VK_FORMAT_R16G16B16A16_SFLOAT),
+        _ => None,
+    }
+}
+
+fn argb_to_clear_color_managed(argb: u32, dst_caps: DisplayColorCaps) -> VkClearColorValue {
+    let pipe = ColorPipeline::build(ColorMeta::default(), dst_caps);
+    let mapped = pipe.transform_rgb(RgbF32 {
+        r: ((argb >> 16) & 0xFF) as f32 / 255.0,
+        g: ((argb >> 8) & 0xFF) as f32 / 255.0,
+        b: (argb & 0xFF) as f32 / 255.0,
+    });
+    VkClearColorValue {
+        float32: [mapped.r, mapped.g, mapped.b, 1.0],
     }
 }
 
@@ -3031,5 +4087,32 @@ impl Drop for VulkanDevice {
             (self.fns.destroy_instance)(self.instance, ptr::null());
             let _ = dlclose(self.lib_handle);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::mem::size_of;
+
+    #[test]
+    fn vulkan_compute_abi_sizes_and_spirv_header() {
+        assert_eq!(size_of::<VkImageViewCreateInfo>(), 80);
+        assert_eq!(size_of::<VkSamplerCreateInfo>(), 80);
+        assert_eq!(size_of::<VkShaderModuleCreateInfo>(), 40);
+        assert_eq!(size_of::<VkPipelineShaderStageCreateInfo>(), 48);
+        assert_eq!(size_of::<VkComputePipelineCreateInfo>(), 96);
+        assert_eq!(size_of::<VkDescriptorSetLayoutBinding>(), 24);
+        assert_eq!(size_of::<VkDescriptorSetLayoutCreateInfo>(), 32);
+        assert_eq!(size_of::<VkPushConstantRange>(), 12);
+        assert_eq!(size_of::<VkPipelineLayoutCreateInfo>(), 48);
+        assert_eq!(size_of::<VkDescriptorPoolSize>(), 8);
+        assert_eq!(size_of::<VkDescriptorPoolCreateInfo>(), 40);
+        assert_eq!(size_of::<VkDescriptorSetAllocateInfo>(), 40);
+        assert_eq!(size_of::<VkDescriptorImageInfo>(), 24);
+        assert_eq!(size_of::<VkWriteDescriptorSet>(), 64);
+        assert_eq!(size_of::<HdrComputePushConstants>(), 64);
+        assert!(!crate::hdr_shader::HDR_COMPOSITE_SPIRV.is_empty());
+        assert_eq!(crate::hdr_shader::HDR_COMPOSITE_SPIRV[0], 0x0723_0203);
     }
 }

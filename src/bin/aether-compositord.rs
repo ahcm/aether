@@ -16,8 +16,8 @@ use std::time::{Duration, Instant};
 use aether_compositor::{CompositorConfig, HeadlessCompositor};
 use aether_gpu::GpuKmsCompositor;
 use aether_input::{EvdevHub, InputAction};
-use aether_kms::{DisplaySink, KmsScanoutSink};
-use aether_wire::{Epoll, install_termination_handler};
+use aether_kms::{DisplayColorCaps, DisplaySink, KmsScanoutSink};
+use aether_wire::{ColorSpace, Epoll, install_termination_handler};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum VrrMode {
@@ -27,6 +27,31 @@ enum VrrMode {
 }
 
 impl VrrMode {
+    fn parse(s: &str) -> Self {
+        match s {
+            "on" | "1" | "true" => Self::On,
+            "off" | "0" | "false" => Self::Off,
+            _ => Self::Auto,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::On => "on",
+            Self::Off => "off",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HdrMode {
+    Auto,
+    On,
+    Off,
+}
+
+impl HdrMode {
     fn parse(s: &str) -> Self {
         match s {
             "on" | "1" | "true" => Self::On,
@@ -56,6 +81,9 @@ struct DaemonArgs {
     no_gpu_scanout: bool,
     refresh_hz: Option<u32>,
     vrr_mode: VrrMode,
+    hdr_mode: HdrMode,
+    hdr_max_nits: u32,
+    sdr_white_nits: u32,
     width: u32,
     height: u32,
     tick_ms: u64,
@@ -76,6 +104,9 @@ fn parse_args() -> DaemonArgs {
         no_gpu_scanout: false,
         refresh_hz: None,
         vrr_mode: VrrMode::Auto,
+        hdr_mode: HdrMode::Auto,
+        hdr_max_nits: 1000,
+        sdr_white_nits: 203,
         width: 320,
         height: 240,
         tick_ms: 16,
@@ -119,6 +150,21 @@ fn parse_args() -> DaemonArgs {
                     cfg.vrr_mode = VrrMode::parse(&v);
                 }
             }
+            "--hdr" => {
+                if let Some(v) = args.next() {
+                    cfg.hdr_mode = HdrMode::parse(&v);
+                }
+            }
+            "--hdr-max-nits" => {
+                if let Some(v) = args.next().and_then(|s| s.parse().ok()) {
+                    cfg.hdr_max_nits = v;
+                }
+            }
+            "--sdr-white-nits" => {
+                if let Some(v) = args.next().and_then(|s| s.parse().ok()) {
+                    cfg.sdr_white_nits = v;
+                }
+            }
             "--width" => {
                 if let Some(v) = args.next().and_then(|s| s.parse().ok()) {
                     cfg.width = v;
@@ -159,13 +205,15 @@ fn main() -> std::io::Result<()> {
             output_mm = Some((mm_w, mm_h));
             let init_vrr = matches!(args.vrr_mode, VrrMode::On);
             let _ = sink.set_vrr_enabled(init_vrr);
+            let init_hdr = matches!(args.hdr_mode, HdrMode::On);
+            let _ = sink.set_hdr_enabled(init_hdr, args.hdr_max_nits);
             let avail: Vec<String> = sink
                 .available_refresh_rates()
                 .iter()
                 .map(|hz| format!("{hz}Hz"))
                 .collect();
             eprintln!(
-                "aether-compositord: kms mode {}x{}@{}Hz ({}x{}mm, available: {}) vrr={} (capable={} active={}) hw_cursor={}",
+                "aether-compositord: kms mode {}x{}@{}Hz ({}x{}mm, available: {}) vrr={} (capable={} active={}) hdr={} (capable={} active={}) hw_cursor={}",
                 args.width,
                 args.height,
                 sink.refresh_hz(),
@@ -175,6 +223,9 @@ fn main() -> std::io::Result<()> {
                 args.vrr_mode.as_str(),
                 sink.vrr_capable(),
                 sink.vrr_enabled(),
+                args.hdr_mode.as_str(),
+                sink.hdr_capable(),
+                sink.hdr_enabled(),
                 sink.has_hardware_cursor()
             );
             Some(sink)
@@ -214,8 +265,19 @@ fn main() -> std::io::Result<()> {
     if !args.no_gpu_scanout {
         if let Some(ref mut sink) = kms_sink {
             let mut last_err: Option<std::io::Error> = None;
-            for force_linear in [false, true] {
-                match GpuKmsCompositor::try_new(args.width, args.height, force_linear) {
+            let try_10bit = sink.hdr_capable() || !matches!(args.hdr_mode, HdrMode::Off);
+            let attempts: &[(bool, bool)] = if try_10bit {
+                &[(true, false), (true, true), (false, false), (false, true)]
+            } else {
+                &[(false, false), (false, true)]
+            };
+            for &(prefer_10bit, force_linear) in attempts {
+                match GpuKmsCompositor::try_new_with_format(
+                    args.width,
+                    args.height,
+                    prefer_10bit,
+                    force_linear,
+                ) {
                     Ok(gpu) => {
                         let [t0, t1] = gpu.targets();
                         let bufs = [
@@ -241,11 +303,13 @@ fn main() -> std::io::Result<()> {
                         match sink.register_gpu_scanout_buffers(bufs) {
                             Ok(()) => {
                                 eprintln!(
-                                    "aether-compositord: gpu-direct-kms active {}x{} mod=0x{:x} stride={} ({})",
+                                    "aether-compositord: gpu-direct-kms active {}x{} fmt=0x{:x} mod=0x{:x} stride={} hdr_compute={} ({})",
                                     t0.width,
                                     t0.height,
+                                    t0.fourcc,
                                     t0.modifier,
                                     t0.stride,
+                                    gpu.has_hdr_compute(),
                                     gpu.device_name()
                                 );
                                 gpu_scanout = Some(gpu);
@@ -258,7 +322,6 @@ fn main() -> std::io::Result<()> {
                     }
                     Err(e) => {
                         last_err = Some(e);
-                        break;
                     }
                 }
             }
@@ -473,6 +536,37 @@ fn main() -> std::io::Result<()> {
                             if want_vrr { "enabled (fullscreen)" } else { "disabled (desktop)" }
                         );
                     }
+                    let (has_hdr_surf, surf_max_nits) = compositor.visible_hdr_state();
+                    let want_hdr = match args.hdr_mode {
+                        HdrMode::On => true,
+                        HdrMode::Off => false,
+                        HdrMode::Auto => has_hdr_surf,
+                    };
+                    let target_nits = if surf_max_nits >= 400 {
+                        surf_max_nits.min(args.hdr_max_nits.max(1000))
+                    } else {
+                        args.hdr_max_nits
+                    };
+                    if let Ok(true) = sink.set_hdr_enabled(want_hdr, target_nits) {
+                        eprintln!(
+                            "aether-compositord: hdr10 {}",
+                            if want_hdr {
+                                format!("enabled ({target_nits} nits)")
+                            } else {
+                                "disabled (sdr)".to_owned()
+                            }
+                        );
+                    }
+                    let dst_caps = if sink.hdr_enabled() {
+                        DisplayColorCaps {
+                            color_space: ColorSpace::Bt2020Pq,
+                            max_luminance_nits: target_nits,
+                            sdr_white_nits: args.sdr_white_nits,
+                            supports_hw_colorop: true,
+                        }
+                    } else {
+                        DisplayColorCaps::sdr_srgb()
+                    };
                     let mut scanned_out = false;
                     if let Some(cand) = compositor.direct_scanout_candidate() {
                         let (cw, ch, cfmt, cmod) =
@@ -510,8 +604,13 @@ fn main() -> std::io::Result<()> {
                                 compositor.gpu_direct_scene()
                             {
                                 let next_slot = 1 - gpu_slot;
-                                match gpu.composite_frame(next_slot, clear_color, &layers, &borders)
-                                {
+                                match gpu.composite_frame_hdr(
+                                    next_slot,
+                                    clear_color,
+                                    dst_caps,
+                                    &layers,
+                                    &borders,
+                                ) {
                                     Ok(()) => match sink.present_gpu_fb(next_slot) {
                                         Ok(flipped) => {
                                             if flipped {

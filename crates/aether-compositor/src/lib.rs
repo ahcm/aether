@@ -438,6 +438,8 @@ impl HeadlessCompositor {
                 dst_h,
                 src_w: l.width,
                 src_h: l.height,
+                color: l.color,
+                opaque: l.opaque,
                 source,
             });
             if self.config.cursor_visible && s.parent.is_none() && stratum == Stratum::Normal {
@@ -487,6 +489,42 @@ impl HeadlessCompositor {
     /// Disables GPU-direct KMS mode at runtime (e.g. after a driver error) and falls back cleanly.
     pub fn disable_gpu_direct_kms(&mut self) {
         self.config.gpu_direct_kms = false;
+    }
+
+    /// Returns `(has_hdr, max_peak_nits)` across all currently visible surfaces on the output.
+    pub fn visible_hdr_state(&self) -> (bool, u32) {
+        let out_rect = Rect {
+            x: 0,
+            y: 0,
+            width: self.config.width,
+            height: self.config.height,
+        };
+        let mut any_hdr = false;
+        let mut max_nits = 0u32;
+        for (&sid, s) in &self.surfaces {
+            let Some(ref l) = s.committed else {
+                continue;
+            };
+            if !l.color.color_space.is_hdr() {
+                continue;
+            }
+            let (ox, oy) = self.effective_origin(sid);
+            let (dw, dh) = transformed_dims(l.width, l.height, l.transform);
+            let inter = intersect_rects(
+                Rect {
+                    x: ox,
+                    y: oy,
+                    width: dw,
+                    height: dh,
+                },
+                out_rect,
+            );
+            if inter.width > 0 && inter.height > 0 {
+                any_hdr = true;
+                max_nits = max_nits.max(l.color.max_luminance_nits);
+            }
+        }
+        (any_hdr, max_nits)
     }
 
     fn can_gpu_direct_composite(&self) -> bool {
@@ -588,7 +626,11 @@ impl HeadlessCompositor {
                     if let Some(ref shm) = l.scanout_buffer {
                         let force_opaque = matches!(
                             l.buffer_format.fourcc,
-                            fourcc::XRGB8888 | fourcc::XBGR8888
+                            fourcc::XRGB8888
+                                | fourcc::XBGR8888
+                                | fourcc::XRGB2101010
+                                | fourcc::XBGR2101010
+                                | fourcc::XBGR16161616F
                         );
                         l.opaque = decode_buffer_pixels(
                             shm,
@@ -2579,14 +2621,27 @@ impl HeadlessCompositor {
                         modifier: modifier::I915_Y_TILED,
                     },
                 ];
+                let normalized_mod_for_check = if buffer_format.modifier == modifier::INVALID {
+                    modifier::LINEAR
+                } else {
+                    buffer_format.modifier
+                };
                 if matches!(
                     buffer_format.fourcc,
-                    fourcc::ARGB8888 | fourcc::XRGB8888 | fourcc::ABGR8888 | fourcc::XBGR8888
-                ) && buffer_format.modifier != modifier::INVALID
-                {
+                    fourcc::ARGB8888
+                        | fourcc::XRGB8888
+                        | fourcc::ABGR8888
+                        | fourcc::XBGR8888
+                        | fourcc::ABGR2101010
+                        | fourcc::XBGR2101010
+                        | fourcc::ARGB2101010
+                        | fourcc::XRGB2101010
+                        | fourcc::ABGR16161616F
+                        | fourcc::XBGR16161616F
+                ) {
                     supported_pairs.push(FormatModifierPair {
                         fourcc: buffer_format.fourcc,
-                        modifier: buffer_format.modifier,
+                        modifier: normalized_mod_for_check,
                     });
                 }
                 let format_caps = FormatCaps {
@@ -2594,11 +2649,6 @@ impl HeadlessCompositor {
                     allow_protected_heap: true,
                     max_width: 4096,
                     max_height: 4096,
-                };
-                let normalized_mod_for_check = if buffer_format.modifier == modifier::INVALID {
-                    modifier::LINEAR
-                } else {
-                    buffer_format.modifier
                 };
                 let dmabuf_desc = DmaBufDesc {
                     fourcc: buffer_format.fourcc,
@@ -3567,7 +3617,11 @@ fn latch_surface_pending(
         };
         let force_opaque = matches!(
             commit.buffer_format.fourcc,
-            fourcc::XRGB8888 | fourcc::XBGR8888
+            fourcc::XRGB8888
+                | fourcc::XBGR8888
+                | fourcc::XRGB2101010
+                | fourcc::XBGR2101010
+                | fourcc::XBGR16161616F
         );
         let skip_direct = allow_direct_skip
             && commit.buffer.is_some()

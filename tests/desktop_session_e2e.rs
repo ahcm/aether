@@ -19,8 +19,9 @@ use aether_kms::{fourcc, modifier};
 use aether_shell::{STATUS_BAR_ACCENT, STATUS_BAR_BG};
 use aether_wayland_bridge::{
     GLOBAL_WL_COMPOSITOR, GLOBAL_WL_DATA_DEVICE_MANAGER, GLOBAL_WL_OUTPUT, GLOBAL_WL_SEAT,
-    GLOBAL_WL_SHM, GLOBAL_WL_SUBCOMPOSITOR, GLOBAL_WP_CURSOR_SHAPE_MANAGER,
-    GLOBAL_WP_FRACTIONAL_SCALE_MANAGER, GLOBAL_WP_VIEWPORTER, GLOBAL_XDG_ACTIVATION,
+    GLOBAL_WL_SHM, GLOBAL_WL_SUBCOMPOSITOR, GLOBAL_WP_COLOR_MANAGER,
+    GLOBAL_WP_CURSOR_SHAPE_MANAGER, GLOBAL_WP_FRACTIONAL_SCALE_MANAGER, GLOBAL_WP_VIEWPORTER,
+    GLOBAL_XDG_ACTIVATION,
     GLOBAL_XDG_TOPLEVEL_ICON_MANAGER, GLOBAL_XDG_WM_BASE, GLOBAL_XWAYLAND_SHELL,
     GLOBAL_ZWP_LINUX_DMABUF, GLOBAL_ZWP_PRIMARY_SELECTION_MANAGER, GLOBAL_ZXDG_DECORATION_MANAGER,
     GLOBAL_ZXDG_OUTPUT_MANAGER, WL_DISPLAY_ID, WL_SERVER_ID_START, WL_SHM_FORMAT_ARGB8888,
@@ -28,8 +29,8 @@ use aether_wayland_bridge::{
     wl_put_u32,
 };
 use aether_wire::{
-    CapabilityScope, ColorMeta, ProtectionFlags, Rect, ShmMemfd, Stratum, SyncFence, Transform2D,
-    UnixStreamFd, send_sigterm,
+    CapabilityScope, ColorMeta, ColorSpace, ProtectionFlags, Rect, SeqPacketListener,
+    SeqPacketStream, ShmMemfd, Stratum, SyncFence, Transform2D, UnixStreamFd, send_sigterm,
 };
 
 fn wait_for_socket(path: &Path, timeout: Duration) {
@@ -2841,5 +2842,248 @@ fn wayland_server_id_dmabuf_create_and_terminal_protocols() {
     }
     assert!(broker.wait().unwrap().success());
     assert!(comp.wait().unwrap().success());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wayland_color_manager_v1_hdr10_metadata_and_10bit_dmabuf() {
+    let pid = std::process::id();
+    let dir = std::env::temp_dir().join(format!("aether-hdr-cm-e2e-{pid}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let comp_sock = dir.join("compositor.sock");
+    let broker_sock = dir.join("broker.sock");
+    let wl_sock = dir.join("wayland-0");
+
+    let (comp_ctrl, broker_ctrl) = SeqPacketStream::pair().unwrap();
+    let comp_listener = SeqPacketListener::bind(&comp_sock).unwrap();
+    let broker_listener = SeqPacketListener::bind(&broker_sock).unwrap();
+
+    let mut cfg = CompositorConfig::headless(320, 240);
+    cfg.gpu_direct_kms = true;
+    let mut comp = HeadlessCompositor::new(cfg, Some(comp_listener), Some(comp_ctrl)).unwrap();
+    let mut broker = PolicyBroker::new(
+        Some(broker_listener),
+        Some(broker_ctrl),
+        PolicyConfig::default(),
+    )
+    .unwrap();
+
+    // Run broker + compositor on a background pump thread while WaylandBridgeServer runs here.
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_bg = std::sync::Arc::clone(&stop);
+    let (hdr_tx, hdr_rx) = std::sync::mpsc::channel::<(bool, u32, Option<(ColorSpace, u32)>)>();
+    let bg = thread::spawn(move || {
+        while !stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
+            let _ = broker.poll_once();
+            let _ = comp.poll_once();
+            let _ = comp.step_frame();
+            let (any_hdr, peak) = comp.visible_hdr_state();
+            let first_layer = comp.gpu_direct_scene().and_then(|(_, layers, _)| {
+                layers.first().map(|l| {
+                    let fmt = match &l.source {
+                        aether_gpu::GpuLayerSource::DmaBuf { desc, .. } => desc.fourcc,
+                        _ => 0,
+                    };
+                    (l.color.color_space, fmt)
+                })
+            });
+            let _ = hdr_tx.send((any_hdr, peak, first_layer));
+            thread::sleep(Duration::from_millis(2));
+        }
+    });
+
+    let mut bridge = WaylandBridgeServer::bind(&wl_sock, &broker_sock, &comp_sock).unwrap();
+
+    let wl = UnixStreamFd::connect(&wl_sock).unwrap();
+    wl.set_nonblocking(true).unwrap();
+
+    // wl_display::get_registry(2)
+    let mut b = Vec::new();
+    wl_put_u32(&mut b, 2);
+    wl.send_bytes(&wl_encode_msg(WL_DISPLAY_ID, 1, &b), &[])
+        .unwrap();
+
+    // Bind wl_compositor(3), wl_output(4), zwp_linux_dmabuf_v1(5), wp_color_manager_v1(6).
+    for (global, iface, ver, id) in [
+        (GLOBAL_WL_COMPOSITOR, "wl_compositor", 4u32, 3u32),
+        (GLOBAL_WL_OUTPUT, "wl_output", 4u32, 4u32),
+        (GLOBAL_ZWP_LINUX_DMABUF, "zwp_linux_dmabuf_v1", 4u32, 5u32),
+        (GLOBAL_WP_COLOR_MANAGER, "wp_color_manager_v1", 1u32, 6u32),
+    ] {
+        let mut args = Vec::new();
+        wl_put_u32(&mut args, global);
+        wl_put_str(&mut args, iface);
+        wl_put_u32(&mut args, ver);
+        wl_put_u32(&mut args, id);
+        wl.send_bytes(&wl_encode_msg(2, 0, &args), &[]).unwrap();
+    }
+
+    // Query output HDR image description + info:
+    // wp_color_manager_v1::get_output(7, output=4)
+    let mut a = Vec::new();
+    wl_put_u32(&mut a, 7);
+    wl_put_u32(&mut a, 4);
+    wl.send_bytes(&wl_encode_msg(6, 1, &a), &[]).unwrap();
+    // wp_color_management_output_v1::get_image_description(8)
+    let mut a = Vec::new();
+    wl_put_u32(&mut a, 8);
+    wl.send_bytes(&wl_encode_msg(7, 1, &a), &[]).unwrap();
+    // wp_image_description_v1::get_information(9)
+    let mut a = Vec::new();
+    wl_put_u32(&mut a, 9);
+    wl.send_bytes(&wl_encode_msg(8, 1, &a), &[]).unwrap();
+
+    // Create surface(10), color_management_surface(11), parametric creator(12) -> 1200-nit BT.2020 PQ desc(13).
+    let mut a = Vec::new();
+    wl_put_u32(&mut a, 10);
+    wl.send_bytes(&wl_encode_msg(3, 0, &a), &[]).unwrap();
+    let mut a = Vec::new();
+    wl_put_u32(&mut a, 11);
+    wl_put_u32(&mut a, 10);
+    wl.send_bytes(&wl_encode_msg(6, 2, &a), &[]).unwrap();
+    let mut a = Vec::new();
+    wl_put_u32(&mut a, 12);
+    wl.send_bytes(&wl_encode_msg(6, 5, &a), &[]).unwrap(); // create_parametric_creator(12)
+    let mut a = Vec::new();
+    wl_put_u32(&mut a, 11); // st2084_pq
+    wl.send_bytes(&wl_encode_msg(12, 1, &a), &[]).unwrap(); // set_tf_named
+    let mut a = Vec::new();
+    wl_put_u32(&mut a, 6); // bt2020
+    wl.send_bytes(&wl_encode_msg(12, 3, &a), &[]).unwrap(); // set_primaries_named
+    let mut a = Vec::new();
+    wl_put_u32(&mut a, 50); // 0.005 nits
+    wl_put_u32(&mut a, 1200); // 1200 nits mastering peak
+    wl.send_bytes(&wl_encode_msg(12, 7, &a), &[]).unwrap(); // set_mastering_luminance
+    let mut a = Vec::new();
+    wl_put_u32(&mut a, 13);
+    wl.send_bytes(&wl_encode_msg(12, 0, &a), &[]).unwrap(); // create(13)
+    // set_image_description(13, intent=0)
+    let mut a = Vec::new();
+    wl_put_u32(&mut a, 13);
+    wl_put_u32(&mut a, 0);
+    wl.send_bytes(&wl_encode_msg(11, 1, &a), &[]).unwrap();
+
+    // Commit a 10-bit ABGR2101010 tiled DMA-BUF via zwp_linux_dmabuf_v1::create_params(14) -> create_immed(15).
+    const TILED_MOD: u64 = 0x0300_0000_0060_6014;
+    let dma_shm = ShmMemfd::create(64 * 64 * 4).unwrap();
+    let mut a = Vec::new();
+    wl_put_u32(&mut a, 14);
+    wl.send_bytes(&wl_encode_msg(5, 1, &a), &[]).unwrap(); // create_params(14)
+    let mut a = Vec::new();
+    wl_put_u32(&mut a, 0); // plane_idx
+    wl_put_u32(&mut a, 0); // offset
+    wl_put_u32(&mut a, 64 * 4); // stride
+    wl_put_u32(&mut a, (TILED_MOD >> 32) as u32);
+    wl_put_u32(&mut a, TILED_MOD as u32);
+    wl.send_bytes(&wl_encode_msg(14, 1, &a), &[dma_shm.as_fd()])
+        .unwrap(); // add
+    let mut a = Vec::new();
+    wl_put_u32(&mut a, 15); // buffer_id
+    wl_put_i32(&mut a, 64);
+    wl_put_i32(&mut a, 64);
+    wl_put_u32(&mut a, fourcc::ABGR2101010);
+    wl_put_u32(&mut a, 0); // flags
+    wl.send_bytes(&wl_encode_msg(14, 3, &a), &[]).unwrap(); // create_immed(15)
+    // wl_surface::attach(15, 0, 0) + commit()
+    let mut a = Vec::new();
+    wl_put_u32(&mut a, 15);
+    wl_put_i32(&mut a, 0);
+    wl_put_i32(&mut a, 0);
+    wl.send_bytes(&wl_encode_msg(10, 1, &a), &[]).unwrap();
+    wl.send_bytes(&wl_encode_msg(10, 6, &[]), &[]).unwrap();
+    // wl_display::sync(16)
+    let mut a = Vec::new();
+    wl_put_u32(&mut a, 16);
+    wl.send_bytes(&wl_encode_msg(WL_DISPLAY_ID, 0, &a), &[])
+        .unwrap();
+
+    let mut rx = Vec::new();
+    let mut tmp = [0u8; 4096];
+    let mut fds = Vec::new();
+    let mut events: Vec<(u32, u16)> = Vec::new();
+    let mut seen_hdr = false;
+    let mut last_obs = (false, 0u32, None);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        bridge.poll_once().unwrap();
+        if let Ok(n) = wl.recv_bytes(&mut tmp, &mut fds) {
+            if n > 0 {
+                rx.extend_from_slice(&tmp[..n]);
+                fds.clear();
+            }
+        }
+        while rx.len() >= 8 {
+            let oid = u32::from_le_bytes(rx[0..4].try_into().unwrap());
+            let w1 = u32::from_le_bytes(rx[4..8].try_into().unwrap());
+            let op = (w1 & 0xFFFF) as u16;
+            let sz = (w1 >> 16) as usize;
+            if rx.len() < sz {
+                break;
+            }
+            events.push((oid, op));
+            rx.drain(..sz);
+        }
+        while let Ok((any_hdr, peak, first_layer)) = hdr_rx.try_recv() {
+            last_obs = (any_hdr, peak, first_layer);
+            if any_hdr
+                && peak == 1200
+                && first_layer == Some((ColorSpace::Bt2020Pq, fourcc::ABGR2101010))
+            {
+                seen_hdr = true;
+            }
+        }
+        if seen_hdr && events.iter().any(|&(o, op)| o == 16 && op == 0) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    // Verify wp_color_manager_v1 capability events, image_description ready, info events, and compositor HDR state.
+    assert!(events.contains(&(6, 4)), "wp_color_manager_v1::done expected");
+    assert!(events.contains(&(8, 1)), "output image_description::ready expected");
+    assert!(events.contains(&(9, 2)), "image_description_info::primaries expected");
+    assert!(events.contains(&(9, 3)), "image_description_info::primaries_named expected");
+    assert!(events.contains(&(9, 5)), "image_description_info::tf_named expected");
+    assert!(events.contains(&(9, 6)), "image_description_info::luminances expected");
+    assert!(events.contains(&(9, 7)), "image_description_info::target_primaries expected");
+    assert!(events.contains(&(9, 8)), "image_description_info::target_luminance expected");
+    assert!(events.contains(&(9, 0)), "image_description_info::done expected");
+    assert!(events.contains(&(13, 1)), "parametric image_description::ready expected");
+    assert!(
+        seen_hdr,
+        "compositor must observe Bt2020Pq 1200-nit ABGR2101010 surface from wp_color_manager_v1 (last_obs={last_obs:?})"
+    );
+
+    // Unset image description and recommit -> compositor HDR state must drop back to SDR.
+    wl.send_bytes(&wl_encode_msg(11, 2, &[]), &[]).unwrap(); // unset_image_description
+    let mut a = Vec::new();
+    wl_put_u32(&mut a, 15);
+    wl_put_i32(&mut a, 0);
+    wl_put_i32(&mut a, 0);
+    wl.send_bytes(&wl_encode_msg(10, 1, &a), &[]).unwrap();
+    wl.send_bytes(&wl_encode_msg(10, 6, &[]), &[]).unwrap();
+
+    let mut back_to_sdr = false;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        bridge.poll_once().unwrap();
+        while let Ok((any_hdr, _, _)) = hdr_rx.try_recv() {
+            if !any_hdr {
+                back_to_sdr = true;
+            }
+        }
+        if back_to_sdr {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(back_to_sdr, "unset_image_description must return compositor to SDR");
+
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    drop(wl);
+    drop(bridge);
+    bg.join().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }

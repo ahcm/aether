@@ -11,7 +11,11 @@ pub mod fourcc {
     pub const ARGB8888: u32 = make_fourcc(b'A', b'R', b'2', b'4');
     pub const XBGR8888: u32 = make_fourcc(b'X', b'B', b'2', b'4');
     pub const ABGR8888: u32 = make_fourcc(b'A', b'B', b'2', b'4');
+    pub const XRGB2101010: u32 = make_fourcc(b'X', b'R', b'3', b'0');
+    pub const ARGB2101010: u32 = make_fourcc(b'A', b'R', b'3', b'0');
+    pub const XBGR2101010: u32 = make_fourcc(b'X', b'B', b'3', b'0');
     pub const ABGR2101010: u32 = make_fourcc(b'A', b'B', b'3', b'0');
+    pub const XBGR16161616F: u32 = make_fourcc(b'X', b'B', b'4', b'H');
     pub const ABGR16161616F: u32 = make_fourcc(b'A', b'B', b'4', b'H');
     pub const NV12: u32 = make_fourcc(b'N', b'V', b'1', b'2');
     pub const P010: u32 = make_fourcc(b'P', b'0', b'1', b'0');
@@ -91,6 +95,9 @@ fn format_geometry(code: u32) -> Option<FormatGeometry> {
         | fourcc::ARGB8888
         | fourcc::XBGR8888
         | fourcc::ABGR8888
+        | fourcc::XRGB2101010
+        | fourcc::ARGB2101010
+        | fourcc::XBGR2101010
         | fourcc::ABGR2101010 => Some(FormatGeometry {
             planes: 1,
             plane0_bpp: 4,
@@ -98,7 +105,7 @@ fn format_geometry(code: u32) -> Option<FormatGeometry> {
             plane1_height_div: 1,
             plane1_width_div: 1,
         }),
-        fourcc::ABGR16161616F => Some(FormatGeometry {
+        fourcc::XBGR16161616F | fourcc::ABGR16161616F => Some(FormatGeometry {
             planes: 1,
             plane0_bpp: 8,
             plane1_bpp: 0,

@@ -10,7 +10,7 @@ use crate::dmabuf::fourcc;
 use crate::drm_sys::{
     DRM_CAP_CURSOR_HEIGHT, DRM_CAP_CURSOR_WIDTH, DRM_CLIENT_CAP_UNIVERSAL_PLANES,
     DRM_MODE_CONNECTED, DRM_MODE_OBJECT_CONNECTOR, DRM_MODE_OBJECT_CRTC, DRM_MODE_TYPE_PREFERRED,
-    DrmModeCrtc, DrmModeModeInfo, DrmNode, DumbBufferMap,
+    DrmHdrOutputMetadata, DrmModeCrtc, DrmModeModeInfo, DrmNode, DumbBufferMap,
 };
 
 pub trait DisplaySink {
@@ -58,6 +58,14 @@ pub struct KmsScanoutSink {
     vrr_prop_id: Option<u32>,
     vrr_capable: bool,
     vrr_enabled: Option<bool>,
+    hdr_meta_prop_id: Option<u32>,
+    colorspace_prop_id: Option<u32>,
+    colorspace_bt2020_rgb: Option<u64>,
+    colorspace_default: Option<u64>,
+    max_bpc_prop_id: Option<u32>,
+    hdr_blob_id: Option<u32>,
+    hdr_enabled: bool,
+    hdr_max_nits: u32,
     buffers: [DumbFb; 2],
     front_idx: usize,
     buf_needs_full: [bool; 2],
@@ -240,6 +248,33 @@ impl KmsScanoutSink {
             .flatten()
             .map(|(pid, val)| (Some(pid), Some(val != 0)))
             .unwrap_or((None, None));
+        let hdr_meta_prop_id = node
+            .find_object_property(connector_id, DRM_MODE_OBJECT_CONNECTOR, "HDR_OUTPUT_METADATA")
+            .ok()
+            .flatten()
+            .map(|(pid, _)| pid);
+        let colorspace_prop_id = node
+            .find_object_property(connector_id, DRM_MODE_OBJECT_CONNECTOR, "Colorspace")
+            .ok()
+            .flatten()
+            .map(|(pid, _)| pid);
+        let colorspace_bt2020_rgb = colorspace_prop_id.and_then(|pid| {
+            node.find_property_enum_value(pid, "BT2020_RGB")
+                .ok()
+                .flatten()
+                .or_else(|| node.find_property_enum_value(pid, "BT2020_YCC").ok().flatten())
+        });
+        let colorspace_default = colorspace_prop_id.and_then(|pid| {
+            node.find_property_enum_value(pid, "Default").ok().flatten()
+        });
+        let max_bpc_prop_id = node
+            .find_object_property(connector_id, DRM_MODE_OBJECT_CONNECTOR, "max bpc")
+            .ok()
+            .flatten()
+            .map(|(pid, _)| pid);
+        if let Some(pid) = max_bpc_prop_id {
+            let _ = node.set_object_property(connector_id, DRM_MODE_OBJECT_CONNECTOR, pid, 10);
+        }
 
         let fb0 = alloc_dumb_fb(&node, w, h)?;
         let fb1 = alloc_dumb_fb(&node, w, h)?;
@@ -258,6 +293,14 @@ impl KmsScanoutSink {
             vrr_prop_id,
             vrr_capable,
             vrr_enabled,
+            hdr_meta_prop_id,
+            colorspace_prop_id,
+            colorspace_bt2020_rgb,
+            colorspace_default,
+            max_bpc_prop_id,
+            hdr_blob_id: None,
+            hdr_enabled: false,
+            hdr_max_nits: 1000,
             buffers: [fb0, fb1],
             front_idx: 0,
             buf_needs_full: [true, true],
@@ -340,6 +383,90 @@ impl KmsScanoutSink {
 
     pub fn vrr_enabled(&self) -> bool {
         self.vrr_enabled.unwrap_or(false)
+    }
+
+    pub fn hdr_capable(&self) -> bool {
+        self.hdr_meta_prop_id.is_some()
+            && self.colorspace_prop_id.is_some()
+            && self.colorspace_bt2020_rgb.is_some()
+    }
+
+    pub fn hdr_enabled(&self) -> bool {
+        self.hdr_enabled
+    }
+
+    /// Toggles HDMI/DP HDR10 (BT.2020 + SMPTE ST.2084 PQ) output metadata on the connector.
+    /// Returns `Ok(true)` if the state changed, `Ok(false)` if unchanged or unsupported.
+    pub fn set_hdr_enabled(&mut self, enable: bool, max_nits: u32) -> io::Result<bool> {
+        let Some(meta_pid) = self.hdr_meta_prop_id else {
+            return Ok(false);
+        };
+        if enable && !self.hdr_capable() {
+            return Ok(false);
+        }
+        let target_nits = max_nits.clamp(400, 10_000);
+        if self.hdr_enabled == enable && (!enable || self.hdr_max_nits == target_nits) {
+            return Ok(false);
+        }
+        if enable {
+            if let Some(pid) = self.max_bpc_prop_id {
+                let _ = self.node.set_object_property(
+                    self.connector_id,
+                    DRM_MODE_OBJECT_CONNECTOR,
+                    pid,
+                    10,
+                );
+            }
+            if let (Some(cs_pid), Some(bt2020)) =
+                (self.colorspace_prop_id, self.colorspace_bt2020_rgb)
+            {
+                self.node.set_object_property(
+                    self.connector_id,
+                    DRM_MODE_OBJECT_CONNECTOR,
+                    cs_pid,
+                    bt2020,
+                )?;
+            }
+            let meta = DrmHdrOutputMetadata::hdr10_bt2020(target_nits).to_bytes();
+            let blob_id = self.node.create_property_blob(&meta)?;
+            if let Err(e) = self.node.set_object_property(
+                self.connector_id,
+                DRM_MODE_OBJECT_CONNECTOR,
+                meta_pid,
+                u64::from(blob_id),
+            ) {
+                let _ = self.node.destroy_property_blob(blob_id);
+                return Err(e);
+            }
+            if let Some(old) = self.hdr_blob_id.replace(blob_id) {
+                let _ = self.node.destroy_property_blob(old);
+            }
+            self.hdr_enabled = true;
+            self.hdr_max_nits = target_nits;
+            Ok(true)
+        } else {
+            let _ = self.node.set_object_property(
+                self.connector_id,
+                DRM_MODE_OBJECT_CONNECTOR,
+                meta_pid,
+                0,
+            );
+            if let (Some(cs_pid), Some(def_val)) =
+                (self.colorspace_prop_id, self.colorspace_default)
+            {
+                let _ = self.node.set_object_property(
+                    self.connector_id,
+                    DRM_MODE_OBJECT_CONNECTOR,
+                    cs_pid,
+                    def_val,
+                );
+            }
+            if let Some(old) = self.hdr_blob_id.take() {
+                let _ = self.node.destroy_property_blob(old);
+            }
+            self.hdr_enabled = false;
+            Ok(true)
+        }
     }
 
     /// Toggles the DRM CRTC `VRR_ENABLED` software property without triggering an HDMI hotplug.
@@ -757,6 +884,9 @@ impl KmsScanoutSink {
 
     /// Restores the saved console CRTC and drops DRM master so another VT can take over display.
     pub fn suspend_for_vt_switch(&mut self) {
+        if self.hdr_enabled {
+            let _ = self.set_hdr_enabled(false, self.hdr_max_nits);
+        }
         if self.hw_cursor.is_some() {
             let _ = self.node.set_cursor_bo(self.crtc_id, 0, 0, 0, 0, 0);
         }
@@ -877,6 +1007,9 @@ impl DisplaySink for KmsScanoutSink {
 
 impl Drop for KmsScanoutSink {
     fn drop(&mut self) {
+        if self.hdr_enabled || self.hdr_blob_id.is_some() {
+            let _ = self.set_hdr_enabled(false, self.hdr_max_nits);
+        }
         if let Some(cur) = self.hw_cursor.take() {
             let _ = self.node.set_cursor_bo(self.crtc_id, 0, 0, 0, 0, 0);
             let _ = self.node.destroy_dumb(cur.handle);
