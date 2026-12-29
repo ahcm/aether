@@ -527,9 +527,13 @@ impl WaylandClientSession {
                     buf = &buf[n..];
                     first = false;
                 }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock && retries < 200 => {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock && retries < 280 => {
                     retries += 1;
-                    std::thread::yield_now();
+                    if retries <= 32 {
+                        std::thread::yield_now();
+                    } else {
+                        std::thread::sleep(std::time::Duration::from_micros(200));
+                    }
                 }
                 Err(_) => break,
             }
@@ -1253,7 +1257,7 @@ impl WaylandClientSession {
         }
 
         let now_ms = self.time_ms();
-        for _ in 0..16 {
+        for _ in 0..256 {
             let Ok(Some(deliv)) = self.aether_cc.poll_input() else {
                 break;
             };
@@ -1358,8 +1362,14 @@ impl WaylandClientSession {
                     } else if let Some(wl_sid) =
                         self.resolve_toplevel_wl_surface(deliv.target_surface_id)
                     {
+                        if pressed || self.keyboard_entered_surface.is_none() {
                             self.ensure_keyboard_entered(wl_sid);
-                            // Translate Aether modifier bits -> XKB mask (Shift=1, Ctrl=4, Mod1=8, Mod4=64, Mod5/AltGr=128).
+                        }
+                        if !pressed && self.keyboard_entered_surface != Some(wl_sid) {
+                            // Surface already received wl_keyboard::leave which released its keys.
+                            continue;
+                        }
+                        // Translate Aether modifier bits -> XKB mask (Shift=1, Ctrl=4, Mod1=8, Mod4=64, Mod5/AltGr=128).
                             let altgr_bit = if self.altgr_is_mod5 { 128 } else { 8 };
                             let xkb_mods = (if (modifiers & 1) != 0 { 1 } else { 0 })
                                 | (if (modifiers & 2) != 0 { 4 } else { 0 })

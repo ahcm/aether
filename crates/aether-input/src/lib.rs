@@ -19,6 +19,9 @@ pub const EV_KEY: u16 = 0x01;
 pub const EV_REL: u16 = 0x02;
 pub const EV_ABS: u16 = 0x03;
 
+pub const SYN_REPORT: u16 = 0x00;
+pub const SYN_DROPPED: u16 = 0x03;
+
 pub const REL_X: u16 = 0x00;
 pub const REL_Y: u16 = 0x01;
 pub const REL_HWHEEL: u16 = 0x06;
@@ -118,6 +121,8 @@ pub struct EvdevTranslator {
     /// Tracks left/right modifier keys individually so releasing one side does not clear the other.
     mod_keys: u8,
     modifiers: u16,
+    /// Tracks currently pressed keyboard keycodes so kernel `SYN_DROPPED` or VT switches can release them.
+    held_keys: Vec<u16>,
     natural_scroll: bool,
 }
 
@@ -141,6 +146,7 @@ impl EvdevTranslator {
             mt_last_y: None,
             mod_keys: 0,
             modifiers: 0,
+            held_keys: Vec::new(),
             natural_scroll: false,
         }
     }
@@ -156,6 +162,21 @@ impl EvdevTranslator {
     pub fn reset_modifiers(&mut self) {
         self.mod_keys = 0;
         self.modifiers = 0;
+        self.held_keys.clear();
+    }
+
+    /// Synthesizes key-up actions for all currently held keys and resets modifier state.
+    pub fn release_all_keys(&mut self, out: &mut Vec<InputAction>) {
+        let keys: Vec<u16> = self.held_keys.drain(..).collect();
+        self.mod_keys = 0;
+        self.modifiers = 0;
+        for code in keys {
+            out.push(InputAction::Compositor(InputEvent::Key {
+                keycode: u32::from(code),
+                modifiers: 0,
+                pressed: false,
+            }));
+        }
     }
 
     pub fn pointer_pos(&self) -> (i32, i32) {
@@ -242,6 +263,16 @@ impl EvdevTranslator {
                 _ => {}
             },
             EV_SYN => {
+                if ev.code == SYN_DROPPED {
+                    self.pending_dx = 0;
+                    self.pending_dy = 0;
+                    self.pending_wheel_v = 0;
+                    self.pending_wheel_h = 0;
+                    self.pending_hi_res_v = false;
+                    self.pending_hi_res_h = false;
+                    self.release_all_keys(out);
+                    return;
+                }
                 if self.pending_dx != 0 || self.pending_dy != 0 {
                     self.pointer_x = (self.pointer_x + self.pending_dx).clamp(0, self.output_width - 1);
                     self.pointer_y = (self.pointer_y + self.pending_dy).clamp(0, self.output_height - 1);
@@ -306,6 +337,13 @@ impl EvdevTranslator {
                         out.push(InputAction::SwitchVt(vt));
                         return;
                     }
+                }
+                if pressed {
+                    if !self.held_keys.contains(&ev.code) {
+                        self.held_keys.push(ev.code);
+                    }
+                } else {
+                    self.held_keys.retain(|&k| k != ev.code);
                 }
                 out.push(InputAction::Compositor(InputEvent::Key {
                     keycode: u32::from(ev.code),
@@ -439,6 +477,12 @@ impl EvdevHub {
 
     pub fn reset_modifiers(&mut self) {
         self.translator.reset_modifiers();
+    }
+
+    pub fn release_all_keys(&mut self) -> Vec<InputAction> {
+        let mut out = Vec::new();
+        self.translator.release_all_keys(&mut out);
+        out
     }
 
     pub fn set_natural_scroll(&mut self, enabled: bool) {
@@ -886,5 +930,38 @@ mod tests {
                 horizontal: -60,
             })
         );
+    }
+
+    #[test]
+    fn syn_dropped_releases_all_held_keys_and_clears_modifiers() {
+        let mut tr = EvdevTranslator::new(1920, 1080);
+        let mut out = Vec::new();
+        for (ty, code, val) in [
+            (EV_KEY, 17, 1),          // W down
+            (EV_KEY, KEY_LEFTALT, 1), // Alt down
+            (EV_SYN, SYN_DROPPED, 0), // kernel queue overflow
+        ] {
+            tr.feed_event(
+                RawEvdevEvent {
+                    tv_sec: 1,
+                    tv_usec: 0,
+                    ev_type: ty,
+                    code,
+                    value: val,
+                },
+                &mut out,
+            );
+        }
+        assert_eq!(tr.modifiers(), 0);
+        assert!(out.contains(&InputAction::Compositor(InputEvent::Key {
+            keycode: 17,
+            modifiers: 0,
+            pressed: false,
+        })));
+        assert!(out.contains(&InputAction::Compositor(InputEvent::Key {
+            keycode: u32::from(KEY_LEFTALT),
+            modifiers: 0,
+            pressed: false,
+        })));
     }
 }

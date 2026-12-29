@@ -233,6 +233,10 @@ pub struct HeadlessCompositor {
     capture_output_redacted: bool,
     capture_indicator_active: bool,
     focused_surface_id: Option<u64>,
+    /// Maps keycode -> (hotkey_owner_identity, hotkey_cap_handle) grabbed on key-down.
+    active_hotkey_keys: HashMap<u32, (IdentityId, Handle)>,
+    /// Maps keycode -> surface_id that received key-down so key-up always returns to the same surface.
+    pressed_key_owners: HashMap<u32, u64>,
     pointer_x: i32,
     pointer_y: i32,
     clipboard: Option<(String, Vec<u8>)>,
@@ -295,6 +299,8 @@ impl HeadlessCompositor {
             capture_output_redacted: false,
             capture_indicator_active: false,
             focused_surface_id: None,
+            active_hotkey_keys: HashMap::new(),
+            pressed_key_owners: HashMap::new(),
             pointer_x: init_px,
             pointer_y: init_py,
             clipboard: None,
@@ -1031,7 +1037,49 @@ impl HeadlessCompositor {
                 modifiers,
                 pressed,
             } => {
-                // Check active, non-revoked, non-expired scoped hotkey leases first.
+                if !pressed {
+                    // Release keys symmetrically: if grabbed by a hotkey on press, route release only
+                    // to that hotkey owner; otherwise always release on the surface that received press.
+                    if let Some((owner_id, handle)) = self.active_hotkey_keys.remove(&keycode) {
+                        if let Some(conn) = self
+                            .conns
+                            .iter_mut()
+                            .find(|c| c.identity == Some(owner_id))
+                        {
+                            Self::push_conn_input(
+                                conn,
+                                DeliveredInput {
+                                    target_surface_id: 0,
+                                    event: InputEvent::Key {
+                                        keycode,
+                                        modifiers,
+                                        pressed: false,
+                                    },
+                                    hotkey_cap_handle: Some(handle),
+                                },
+                            );
+                        }
+                        return;
+                    }
+                    let target_sid = self
+                        .pressed_key_owners
+                        .remove(&keycode)
+                        .filter(|sid| self.surfaces.contains_key(sid))
+                        .or(self.focused_surface_id);
+                    if let Some(sid) = target_sid {
+                        self.deliver_input_to_surface(
+                            sid,
+                            InputEvent::Key {
+                                keycode,
+                                modifiers,
+                                pressed: false,
+                            },
+                        );
+                    }
+                    return;
+                }
+
+                // Check active, non-revoked, non-expired scoped hotkey leases on key press only.
                 let mut delivered_hotkey = false;
                 for conn in &mut self.conns {
                     let mut matched: Option<Handle> = None;
@@ -1049,32 +1097,102 @@ impl HeadlessCompositor {
                         true
                     });
                     if let Some(h) = matched {
-                        if conn.input_queue.len() < 256 {
-                            conn.input_queue.push_back(DeliveredInput {
+                        if let Some(owner_id) = conn.identity {
+                            self.active_hotkey_keys.insert(keycode, (owner_id, h));
+                        }
+                        Self::push_conn_input(
+                            conn,
+                            DeliveredInput {
                                 target_surface_id: 0,
                                 event: InputEvent::Key {
                                     keycode,
                                     modifiers,
-                                    pressed,
+                                    pressed: true,
                                 },
                                 hotkey_cap_handle: Some(h),
-                            });
-                        }
+                            },
+                        );
                         delivered_hotkey = true;
                         break;
                     }
                 }
                 if !delivered_hotkey {
                     if let Some(sid) = self.focused_surface_id {
+                        self.pressed_key_owners.insert(keycode, sid);
                         self.deliver_input_to_surface(
                             sid,
                             InputEvent::Key {
                                 keycode,
                                 modifiers,
-                                pressed,
+                                pressed: true,
                             },
                         );
                     }
+                }
+            }
+        }
+    }
+
+    fn push_conn_input(conn: &mut ClientConn, item: DeliveredInput) {
+        // Coalesce consecutive pointer motion and axis deltas for the same target surface so
+        // 1000Hz gaming mice cannot bloat latency or overflow key/button releases.
+        match item.event {
+            InputEvent::PointerMove { x, y } => {
+                if let Some(back) = conn.input_queue.back_mut() {
+                    if back.target_surface_id == item.target_surface_id
+                        && back.hotkey_cap_handle == item.hotkey_cap_handle
+                    {
+                        if let InputEvent::PointerMove {
+                            x: ref mut bx,
+                            y: ref mut by,
+                        } = back.event
+                        {
+                            *bx = x;
+                            *by = y;
+                            return;
+                        }
+                    }
+                }
+                if conn.input_queue.len() < 256 {
+                    conn.input_queue.push_back(item);
+                }
+            }
+            InputEvent::PointerAxis {
+                vertical,
+                horizontal,
+            } => {
+                if let Some(back) = conn.input_queue.back_mut() {
+                    if back.target_surface_id == item.target_surface_id
+                        && back.hotkey_cap_handle == item.hotkey_cap_handle
+                    {
+                        if let InputEvent::PointerAxis {
+                            vertical: ref mut bv,
+                            horizontal: ref mut bh,
+                        } = back.event
+                        {
+                            *bv = bv.saturating_add(vertical);
+                            *bh = bh.saturating_add(horizontal);
+                            return;
+                        }
+                    }
+                }
+                if conn.input_queue.len() < 256 {
+                    conn.input_queue.push_back(item);
+                }
+            }
+            InputEvent::Key { .. } | InputEvent::PointerButton { .. } => {
+                // Never drop discrete key or button press/release events behind queued pointer moves.
+                if conn.input_queue.len() >= 256 {
+                    if let Some(pos) = conn
+                        .input_queue
+                        .iter()
+                        .position(|ev| matches!(ev.event, InputEvent::PointerMove { .. }))
+                    {
+                        conn.input_queue.remove(pos);
+                    }
+                }
+                if conn.input_queue.len() < 1024 {
+                    conn.input_queue.push_back(item);
                 }
             }
         }
@@ -1085,13 +1203,14 @@ impl HeadlessCompositor {
             return;
         };
         if let Some(conn) = self.conns.iter_mut().find(|c| c.identity == Some(owner)) {
-            if conn.input_queue.len() < 256 {
-                conn.input_queue.push_back(DeliveredInput {
+            Self::push_conn_input(
+                conn,
+                DeliveredInput {
                     target_surface_id: surface_id,
                     event,
                     hotkey_cap_handle: None,
-                });
-            }
+                },
+            );
         }
     }
 
@@ -1330,6 +1449,9 @@ impl HeadlessCompositor {
                 self.surfaces.retain(|_, s| s.owner != id);
                 if self.surfaces.len() != before {
                     self.damage_all();
+                    self.pressed_key_owners
+                        .retain(|_, sid| self.surfaces.contains_key(sid));
+                    self.active_hotkey_keys.retain(|_, (oid, _)| *oid != id);
                     if self
                         .focused_surface_id
                         .is_some_and(|f| !self.surfaces.contains_key(&f))
@@ -4021,5 +4143,146 @@ fn draw_cursor(fb: &mut [u32], fb_w: u32, fb_h: u32, px: i32, py: i32, scale: u3
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aether_wire::{CapabilityGrant, CapabilityId, CapabilityScope, Handle, SeqPacketStream};
+
+    fn make_test_conn(id: IdentityId) -> ClientConn {
+        let (a, _b) = SeqPacketStream::pair().unwrap();
+        ClientConn {
+            stream: a,
+            identity: Some(id),
+            handles: HandleTable::new(64),
+            surface_count: 0,
+            hotkeys: Vec::new(),
+            input_queue: VecDeque::new(),
+            req_ring: None,
+            rep_ring: None,
+        }
+    }
+
+    fn make_dummy_surface(id: u64, owner: IdentityId) -> SurfaceState {
+        SurfaceState {
+            id,
+            owner,
+            stratum: Stratum::Normal,
+            parent: None,
+            z_index: 0,
+            sync_with_parent: false,
+            layout_override: None,
+            direct_scanout_rejected: false,
+            last_rejected_modifier: 0,
+            pending: VecDeque::new(),
+            committed: None,
+            feedback: VecDeque::new(),
+        }
+    }
+
+    #[test]
+    fn input_queue_coalesces_pointer_moves_and_routes_key_releases_symmetrically() {
+        let mut comp = HeadlessCompositor::new(CompositorConfig::headless(640, 480), None, None)
+            .unwrap();
+        let game_id = IdentityId(1);
+        let shell_id = IdentityId(2);
+        let other_id = IdentityId(3);
+
+        let mut shell_conn = make_test_conn(shell_id);
+        let hk_cap = CapabilityId(10);
+        let hk_handle = Handle(1);
+        comp.grants.insert(
+            hk_cap,
+            CapabilityGrant {
+                cap_id: hk_cap,
+                identity: shell_id,
+                scope: CapabilityScope::RegisterHotkey {
+                    keycode: 16,  // Q
+                    modifiers: 4, // Alt
+                },
+                activation_token: [1u8; 16],
+                expires_at_frame: 0,
+            },
+        );
+        shell_conn.hotkeys.push((hk_cap, hk_handle, 16, 4));
+
+        comp.conns.push(make_test_conn(game_id));
+        comp.conns.push(shell_conn);
+        comp.conns.push(make_test_conn(other_id));
+        comp.surfaces.insert(1, make_dummy_surface(1, game_id));
+        comp.surfaces.insert(2, make_dummy_surface(2, other_id));
+        comp.focused_surface_id = Some(1);
+
+        // 1. Hold Q without Alt, press Alt, then flood 500 pointer moves, then release Q with Alt.
+        // Alt+Q hotkey must NOT swallow Q's release, and 500 PointerMoves must coalesce without dropping Q up.
+        comp.inject_hardware_input(InputEvent::Key {
+            keycode: 16,
+            modifiers: 0,
+            pressed: true,
+        });
+        for i in 0..500 {
+            comp.deliver_input_to_surface(
+                1,
+                InputEvent::PointerMove {
+                    x: i,
+                    y: i / 2,
+                },
+            );
+        }
+        comp.inject_hardware_input(InputEvent::Key {
+            keycode: 16,
+            modifiers: 4, // Alt now held
+            pressed: false,
+        });
+
+        let game_q = &comp.conns[0].input_queue;
+        assert_eq!(game_q.len(), 3, "500 moves must coalesce to 1 between key down and up");
+        assert_eq!(
+            game_q[0].event,
+            InputEvent::Key {
+                keycode: 16,
+                modifiers: 0,
+                pressed: true,
+            }
+        );
+        assert_eq!(game_q[1].event, InputEvent::PointerMove { x: 499, y: 249 });
+        assert_eq!(
+            game_q[2].event,
+            InputEvent::Key {
+                keycode: 16,
+                modifiers: 4,
+                pressed: false,
+            }
+        );
+        assert!(
+            comp.conns[1].input_queue.is_empty(),
+            "shell hotkey must not receive unmatched key-up"
+        );
+
+        // 2. Hold W on surface 1, change focus to surface 2, then release W -> release returns to surface 1.
+        comp.conns[0].input_queue.clear();
+        comp.inject_hardware_input(InputEvent::Key {
+            keycode: 17,
+            modifiers: 0,
+            pressed: true,
+        });
+        comp.focused_surface_id = Some(2);
+        comp.inject_hardware_input(InputEvent::Key {
+            keycode: 17,
+            modifiers: 0,
+            pressed: false,
+        });
+        assert_eq!(comp.conns[0].input_queue.len(), 2);
+        assert_eq!(
+            comp.conns[0].input_queue[1].event,
+            InputEvent::Key {
+                keycode: 17,
+                modifiers: 0,
+                pressed: false,
+            }
+        );
+        assert!(comp.conns[2].input_queue.is_empty());
     }
 }

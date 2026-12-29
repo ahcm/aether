@@ -474,6 +474,11 @@ fn main() -> std::io::Result<()> {
                     if current == Some(vt) {
                         continue;
                     }
+                    for rel_act in evdev.release_all_keys() {
+                        if let InputAction::Compositor(ev) = rel_act {
+                            compositor.inject_hardware_input(ev);
+                        }
+                    }
                     if let Some(ref mut sink) = kms_sink {
                         let _ = evdev.set_grab(false);
                         sink.suspend_for_vt_switch();
