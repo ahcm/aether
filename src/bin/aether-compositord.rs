@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use aether_compositor::{CompositorConfig, HeadlessCompositor};
 use aether_gpu::GpuKmsCompositor;
-use aether_input::{EvdevHub, InputAction};
+use aether_input::{EvdevHub, InputAction, ThreadedEvdevHub};
 use aether_kms::{DisplayColorCaps, DisplaySink, KmsScanoutSink};
 use aether_wire::{ColorSpace, Epoll, install_termination_handler};
 
@@ -260,6 +260,7 @@ fn main() -> std::io::Result<()> {
     if kms_sink.is_some() && !args.evdev_paths.is_empty() {
         let _ = evdev.set_grab(true);
     }
+    let evdev = ThreadedEvdevHub::start(evdev)?;
 
     let mut gpu_scanout: Option<GpuKmsCompositor> = None;
     if !args.no_gpu_scanout {
@@ -336,7 +337,7 @@ fn main() -> std::io::Result<()> {
     }
 
     let mut cfg = CompositorConfig::headless(args.width, args.height);
-    cfg.cursor_visible = kms_sink.is_some() || !evdev.fds().is_empty();
+    cfg.cursor_visible = kms_sink.is_some() || evdev.has_devices();
     cfg.hardware_cursor = kms_sink.as_ref().is_some_and(|s| s.has_hardware_cursor());
     cfg.use_gpu_renderer = args.use_gpu;
     cfg.kms_direct_scanout = kms_sink.is_some() && !args.no_direct_scanout;
@@ -373,7 +374,7 @@ fn main() -> std::io::Result<()> {
     while !terminate.load(Ordering::Acquire) {
         {
             let mut watched = compositor.watched_fds();
-            watched.extend(evdev.fds());
+            watched.push(evdev.wake_fd());
             let raw_changed = watched.len() != last_watched_fds.len()
                 || watched
                     .iter()
@@ -405,8 +406,8 @@ fn main() -> std::io::Result<()> {
         let _ = epoll.wait(wait_ms)?;
 
         if vt_state != VtState::Active {
-            // Drain evdev while inactive so keystrokes on other VTs do not queue into Aether.
-            let _ = evdev.poll_actions();
+            evdev.set_paused(true);
+            let _ = evdev.drain_actions();
             let _ = compositor.poll_once()?;
             let cur_vt = aether_wire::active_vt();
             match vt_state {
@@ -418,7 +419,7 @@ fn main() -> std::io::Result<()> {
                         // Kernel did not switch away; restore KMS and evdev grab so session is not stuck.
                         if let Some(ref mut sink) = kms_sink {
                             let _ = sink.resume_from_vt_switch();
-                            let _ = evdev.set_grab(true);
+                            evdev.set_grab(true);
                             compositor.mark_dirty();
                             if gpu_scanout.is_some() {
                                 let _ = sink.present_gpu_fb(gpu_slot);
@@ -427,6 +428,7 @@ fn main() -> std::io::Result<()> {
                             }
                         }
                         evdev.reset_modifiers();
+                        evdev.set_paused(false);
                         vt_state = VtState::Active;
                     }
                 }
@@ -434,8 +436,9 @@ fn main() -> std::io::Result<()> {
                     if session_vt.is_some() && cur_vt == session_vt {
                         if let Some(ref mut sink) = kms_sink {
                             if sink.resume_from_vt_switch().is_ok() {
-                                let _ = evdev.set_grab(true);
+                                evdev.set_grab(true);
                                 evdev.reset_modifiers();
+                                evdev.set_paused(false);
                                 vt_state = VtState::Active;
                                 compositor.mark_dirty();
                                 if gpu_scanout.is_some() {
@@ -446,6 +449,7 @@ fn main() -> std::io::Result<()> {
                             }
                         } else {
                             evdev.reset_modifiers();
+                            evdev.set_paused(false);
                             vt_state = VtState::Active;
                         }
                     }
@@ -456,7 +460,7 @@ fn main() -> std::io::Result<()> {
             continue;
         }
 
-        for action in evdev.poll_actions() {
+        for action in evdev.drain_actions() {
             match action {
                 InputAction::Compositor(ev) => {
                     if let aether_wire::InputEvent::PointerMove { x, y } = ev {
@@ -474,18 +478,15 @@ fn main() -> std::io::Result<()> {
                     if current == Some(vt) {
                         continue;
                     }
-                    for rel_act in evdev.release_all_keys() {
-                        if let InputAction::Compositor(ev) = rel_act {
-                            compositor.inject_hardware_input(ev);
-                        }
-                    }
+                    evdev.release_all_keys();
                     if let Some(ref mut sink) = kms_sink {
-                        let _ = evdev.set_grab(false);
+                        evdev.set_grab(false);
                         sink.suspend_for_vt_switch();
                         compositor.release_scanout_fences();
                     }
                     match aether_wire::switch_vt(vt) {
                         Ok(()) => {
+                            evdev.set_paused(true);
                             vt_state = VtState::Leaving {
                                 started: Instant::now(),
                             };
@@ -495,7 +496,7 @@ fn main() -> std::io::Result<()> {
                             eprintln!("aether-compositord: switch_vt({vt}) failed: {e}");
                             if let Some(ref mut sink) = kms_sink {
                                 let _ = sink.resume_from_vt_switch();
-                                let _ = evdev.set_grab(true);
+                                evdev.set_grab(true);
                                 compositor.mark_dirty();
                             }
                         }
@@ -660,8 +661,21 @@ fn main() -> std::io::Result<()> {
                         }
                     }
                 }
-                // Immediately service any client IPC (such as Wayland bridge poll_input/sync)
+                // Immediately drain any input + client IPC (such as Wayland bridge poll_input/sync)
                 // that arrived while step_frame() or KMS present was executing.
+                for action in evdev.drain_actions() {
+                    if let InputAction::Compositor(ev) = action {
+                        if let aether_wire::InputEvent::PointerMove { x, y } = ev {
+                            if let Some(ref mut sink) = kms_sink {
+                                sink.move_hardware_cursor(x, y);
+                            }
+                        }
+                        compositor.inject_hardware_input(ev);
+                    } else if matches!(action, InputAction::TerminateSession) {
+                        terminate.store(true, Ordering::SeqCst);
+                        break;
+                    }
+                }
                 let _ = compositor.poll_once()?;
             }
             next_frame += frame_period;
@@ -672,7 +686,7 @@ fn main() -> std::io::Result<()> {
     }
 
     if kms_sink.is_some() {
-        let _ = evdev.set_grab(false);
+        evdev.set_grab(false);
     }
     let _ = fs::remove_file(&args.comp_sock);
     let _ = fs::remove_file(&args.control_sock);

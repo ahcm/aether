@@ -323,10 +323,29 @@ fn main() -> std::io::Result<()> {
 
     thread::sleep(Duration::from_millis(15));
     let (_, out_w, out_h) = cc.hello(session_token).expect("shell hello");
-    let surf_cap_h = cc.activate_capability(bar_stratum.1).expect("activate bar cap");
-    let lay_cap_h = cc.activate_capability(lay_tok).expect("activate layout cap");
+    let mut activate_retry = |tok| -> Result<aether_wire::Handle, _> {
+        let mut last_err = None;
+        for _ in 0..25 {
+            match cc.activate_capability(tok) {
+                Ok(h) => return Ok(h),
+                Err(e) => {
+                    last_err = Some(e);
+                    thread::sleep(Duration::from_millis(4));
+                }
+            }
+        }
+        Err(last_err.unwrap())
+    };
+    let surf_cap_h = activate_retry(bar_stratum.1).expect("activate bar cap");
+    let lay_cap_h = activate_retry(lay_tok).expect("activate layout cap");
+    let mut failed_hotkeys = 0usize;
     for tok in hotkey_tokens {
-        let _ = cc.activate_capability(tok);
+        if activate_retry(tok).is_err() {
+            failed_hotkeys += 1;
+        }
+    }
+    if failed_hotkeys > 0 {
+        eprintln!("aether-shelld: warning: {failed_hotkeys} hotkey activations failed");
     }
 
     let (bar_handle, _bar_sid) = cc

@@ -49,6 +49,8 @@ const VT_GETSTATE: u64 = 0x5603;
 const VT_ACTIVATE: u64 = 0x5606;
 // _IOW('E', 0x90, int): Linux evdev passes 1/0 directly as the ioctl scalar argument.
 const EVIOCGRAB: u64 = (1u64 << 30) | (4u64 << 16) | ((b'E' as u64) << 8) | 0x90;
+// _IOR('E', 0x18, 96): reads live 768-bit kernel key state for SYN_DROPPED recovery.
+const EVIOCGKEY_96: u64 = (2u64 << 30) | (96u64 << 16) | ((b'E' as u64) << 8) | 0x18;
 
 #[repr(C)]
 struct VtStat {
@@ -140,6 +142,7 @@ unsafe extern "C" {
     fn munmap(addr: *mut c_void, length: usize) -> i32;
     fn eventfd(initval: u32, flags: i32) -> i32;
     fn poll(fds: *mut PollFd, nfds: usize, timeout: i32) -> i32;
+    fn read(fd: i32, buf: *mut c_void, count: usize) -> isize;
     fn write(fd: i32, buf: *const c_void, count: usize) -> isize;
     fn getrandom(buf: *mut c_void, buflen: usize, flags: u32) -> isize;
     fn epoll_create1(flags: i32) -> i32;
@@ -683,6 +686,26 @@ impl SyncFence {
         }
         Ok(rc > 0 && (pfd.revents & POLLIN) != 0)
     }
+
+    /// Drains and returns the non-blocking `eventfd` counter (`Ok(0)` on `WouldBlock`).
+    pub fn drain(&self) -> io::Result<u64> {
+        let mut val: u64 = 0;
+        let rc = unsafe {
+            read(
+                self.fd.as_raw_fd(),
+                (&mut val as *mut u64).cast::<c_void>(),
+                size_of::<u64>(),
+            )
+        };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::WouldBlock {
+                return Ok(0);
+            }
+            return Err(err);
+        }
+        Ok(val)
+    }
 }
 
 impl AsFd for SyncFence {
@@ -800,6 +823,16 @@ pub fn send_sigterm(pid: u32) -> io::Result<()> {
 pub fn evdev_set_grab(fd: BorrowedFd<'_>, grab: bool) -> io::Result<()> {
     let arg: usize = if grab { 1 } else { 0 };
     let rc = unsafe { ioctl(fd.as_raw_fd(), EVIOCGRAB, arg) };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Queries live kernel key-state bitmask (`EVIOCGKEY`, 768 key bits) for `SYN_DROPPED` recovery.
+pub fn evdev_get_key_state(fd: BorrowedFd<'_>, out: &mut [u8; 96]) -> io::Result<()> {
+    out.fill(0);
+    let rc = unsafe { ioctl(fd.as_raw_fd(), EVIOCGKEY_96, out.as_mut_ptr() as usize) };
     if rc < 0 {
         return Err(io::Error::last_os_error());
     }

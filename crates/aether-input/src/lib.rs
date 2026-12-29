@@ -3,13 +3,17 @@
 //! Linux `evdev` (`/dev/input/event*`) hardware input ingestion, pointer clamping,
 //! modifier tracking, VT-switch chord detection, and US QWERTY keymap translation.
 
+use std::collections::{HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read};
 use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
 
-use aether_wire::InputEvent;
+use aether_wire::{Epoll, InputEvent, SyncFence, evdev_get_key_state, evdev_set_grab};
 
 /// Size of Linux 64-bit `struct input_event` (tv_sec: i64, tv_usec: i64, type: u16, code: u16, value: i32).
 pub const EVDEV_EVENT_SIZE: usize = 24;
@@ -121,8 +125,8 @@ pub struct EvdevTranslator {
     /// Tracks left/right modifier keys individually so releasing one side does not clear the other.
     mod_keys: u8,
     modifiers: u16,
-    /// Tracks currently pressed keyboard keycodes so kernel `SYN_DROPPED` or VT switches can release them.
-    held_keys: Vec<u16>,
+    /// Per-device pressed keyboard keycodes so a mouse `SYN_DROPPED` never clears keyboard state.
+    dev_held_keys: HashMap<usize, Vec<u16>>,
     natural_scroll: bool,
 }
 
@@ -146,7 +150,7 @@ impl EvdevTranslator {
             mt_last_y: None,
             mod_keys: 0,
             modifiers: 0,
-            held_keys: Vec::new(),
+            dev_held_keys: HashMap::new(),
             natural_scroll: false,
         }
     }
@@ -162,20 +166,106 @@ impl EvdevTranslator {
     pub fn reset_modifiers(&mut self) {
         self.mod_keys = 0;
         self.modifiers = 0;
-        self.held_keys.clear();
+        self.dev_held_keys.clear();
     }
 
-    /// Synthesizes key-up actions for all currently held keys and resets modifier state.
+    /// Synthesizes key-up actions for all currently held keys across all devices and resets modifiers.
     pub fn release_all_keys(&mut self, out: &mut Vec<InputAction>) {
-        let keys: Vec<u16> = self.held_keys.drain(..).collect();
+        let mut released: Vec<u16> = Vec::new();
+        for keys in self.dev_held_keys.values_mut() {
+            for code in keys.drain(..) {
+                if !released.contains(&code) {
+                    released.push(code);
+                }
+            }
+        }
         self.mod_keys = 0;
         self.modifiers = 0;
-        for code in keys {
+        for code in released {
             out.push(InputAction::Compositor(InputEvent::Key {
                 keycode: u32::from(code),
                 modifiers: 0,
                 pressed: false,
             }));
+        }
+    }
+
+    fn key_held_on_other_device(&self, exclude_dev: usize, code: u16) -> bool {
+        self.dev_held_keys
+            .iter()
+            .any(|(&did, keys)| did != exclude_dev && keys.contains(&code))
+    }
+
+    fn recompute_modifiers_from_held(&mut self) {
+        let mut bits = 0u8;
+        for keys in self.dev_held_keys.values() {
+            for &code in keys {
+                bits |= modifier_key_bit(code);
+            }
+        }
+        self.mod_keys = bits;
+        self.modifiers = mod_bits_to_mask(bits);
+    }
+
+    /// Reconciles one device's held keyboard keys after `SYN_DROPPED` without disturbing other devices.
+    /// When `kernel_keybits` (`EVIOCGKEY`) is available, synchronizes to exact kernel state; otherwise
+    /// releases only keys previously held on `dev_id`.
+    pub fn reconcile_device_keys(
+        &mut self,
+        dev_id: usize,
+        kernel_keybits: Option<&[u8; 96]>,
+        out: &mut Vec<InputAction>,
+    ) {
+        let prev = self.dev_held_keys.remove(&dev_id).unwrap_or_default();
+        let mut next_held = Vec::new();
+        let mut to_release = Vec::new();
+        let mut to_press = Vec::new();
+
+        if let Some(bits) = kernel_keybits {
+            for &code in &prev {
+                let idx = usize::from(code);
+                let still_down = idx < bits.len() * 8 && (bits[idx / 8] & (1u8 << (idx % 8))) != 0;
+                if still_down {
+                    next_held.push(code);
+                } else {
+                    to_release.push(code);
+                }
+            }
+            // Scan standard keyboard keycodes (1..248) for newly pressed keys missed during drop.
+            for code in 1u16..248 {
+                let idx = usize::from(code);
+                let is_down = (bits[idx / 8] & (1u8 << (idx % 8))) != 0;
+                if is_down && !next_held.contains(&code) {
+                    next_held.push(code);
+                    to_press.push(code);
+                }
+            }
+        } else {
+            to_release = prev;
+        }
+
+        if !next_held.is_empty() {
+            self.dev_held_keys.insert(dev_id, next_held);
+        }
+        self.recompute_modifiers_from_held();
+
+        for code in to_release {
+            if !self.key_held_on_other_device(dev_id, code) {
+                out.push(InputAction::Compositor(InputEvent::Key {
+                    keycode: u32::from(code),
+                    modifiers: self.modifiers,
+                    pressed: false,
+                }));
+            }
+        }
+        for code in to_press {
+            if !self.key_held_on_other_device(dev_id, code) {
+                out.push(InputAction::Compositor(InputEvent::Key {
+                    keycode: u32::from(code),
+                    modifiers: self.modifiers,
+                    pressed: true,
+                }));
+            }
         }
     }
 
@@ -188,6 +278,18 @@ impl EvdevTranslator {
     }
 
     pub fn feed_event(&mut self, ev: RawEvdevEvent, out: &mut Vec<InputAction>) {
+        self.feed_event_from(0, ev, None, out);
+    }
+
+    /// Translates one evdev event tagged with source device index `dev_id`.
+    /// When `SYN_DROPPED` is observed, reconciles only `dev_id` using `kernel_keybits` (if given).
+    pub fn feed_event_from(
+        &mut self,
+        dev_id: usize,
+        ev: RawEvdevEvent,
+        kernel_keybits: Option<&[u8; 96]>,
+        out: &mut Vec<InputAction>,
+    ) {
         match ev.ev_type {
             EV_REL => match ev.code {
                 REL_X => self.pending_dx = self.pending_dx.saturating_add(ev.value),
@@ -270,7 +372,7 @@ impl EvdevTranslator {
                     self.pending_wheel_h = 0;
                     self.pending_hi_res_v = false;
                     self.pending_hi_res_h = false;
-                    self.release_all_keys(out);
+                    self.reconcile_device_keys(dev_id, kernel_keybits, out);
                     return;
                 }
                 if self.pending_dx != 0 || self.pending_dy != 0 {
@@ -323,7 +425,15 @@ impl EvdevTranslator {
                     }));
                     return;
                 }
-                self.update_modifiers(ev.code, pressed);
+                if pressed {
+                    let dev_keys = self.dev_held_keys.entry(dev_id).or_default();
+                    if !dev_keys.contains(&ev.code) {
+                        dev_keys.push(ev.code);
+                    }
+                } else if let Some(dev_keys) = self.dev_held_keys.get_mut(&dev_id) {
+                    dev_keys.retain(|&k| k != ev.code);
+                }
+                self.recompute_modifiers_from_held();
 
                 // Detect Ctrl+Alt+Backspace (session kill) and Ctrl+Alt+F1..F12 (VT switch).
                 let has_ctrl = (self.modifiers & MOD_CTRL) != 0;
@@ -337,13 +447,6 @@ impl EvdevTranslator {
                         out.push(InputAction::SwitchVt(vt));
                         return;
                     }
-                }
-                if pressed {
-                    if !self.held_keys.contains(&ev.code) {
-                        self.held_keys.push(ev.code);
-                    }
-                } else {
-                    self.held_keys.retain(|&k| k != ev.code);
                 }
                 out.push(InputAction::Compositor(InputEvent::Key {
                     keycode: u32::from(ev.code),
@@ -363,42 +466,40 @@ impl EvdevTranslator {
         }
         out
     }
+}
 
-    fn update_modifiers(&mut self, code: u16, pressed: bool) {
-        let key_bit: u8 = match code {
-            KEY_LEFTSHIFT => 1 << 0,
-            KEY_RIGHTSHIFT => 1 << 1,
-            KEY_LEFTCTRL => 1 << 2,
-            KEY_RIGHTCTRL => 1 << 3,
-            KEY_LEFTALT => 1 << 4,
-            KEY_RIGHTALT => 1 << 5,
-            KEY_LEFTMETA => 1 << 6,
-            KEY_RIGHTMETA => 1 << 7,
-            _ => return,
-        };
-        if pressed {
-            self.mod_keys |= key_bit;
-        } else {
-            self.mod_keys &= !key_bit;
-        }
-        let mut m = 0u16;
-        if (self.mod_keys & ((1 << 0) | (1 << 1))) != 0 {
-            m |= MOD_SHIFT;
-        }
-        if (self.mod_keys & ((1 << 2) | (1 << 3))) != 0 {
-            m |= MOD_CTRL;
-        }
-        if (self.mod_keys & (1 << 4)) != 0 {
-            m |= MOD_ALT;
-        }
-        if (self.mod_keys & (1 << 5)) != 0 {
-            m |= MOD_ALTGR;
-        }
-        if (self.mod_keys & ((1 << 6) | (1 << 7))) != 0 {
-            m |= MOD_SUPER;
-        }
-        self.modifiers = m;
+fn modifier_key_bit(code: u16) -> u8 {
+    match code {
+        KEY_LEFTSHIFT => 1 << 0,
+        KEY_RIGHTSHIFT => 1 << 1,
+        KEY_LEFTCTRL => 1 << 2,
+        KEY_RIGHTCTRL => 1 << 3,
+        KEY_LEFTALT => 1 << 4,
+        KEY_RIGHTALT => 1 << 5,
+        KEY_LEFTMETA => 1 << 6,
+        KEY_RIGHTMETA => 1 << 7,
+        _ => 0,
     }
+}
+
+fn mod_bits_to_mask(bits: u8) -> u16 {
+    let mut m = 0u16;
+    if (bits & ((1 << 0) | (1 << 1))) != 0 {
+        m |= MOD_SHIFT;
+    }
+    if (bits & ((1 << 2) | (1 << 3))) != 0 {
+        m |= MOD_CTRL;
+    }
+    if (bits & (1 << 4)) != 0 {
+        m |= MOD_ALT;
+    }
+    if (bits & (1 << 5)) != 0 {
+        m |= MOD_ALTGR;
+    }
+    if (bits & ((1 << 6) | (1 << 7))) != 0 {
+        m |= MOD_SUPER;
+    }
+    m
 }
 
 fn fn_key_to_vt(code: u16) -> Option<u8> {
@@ -494,7 +595,7 @@ impl EvdevHub {
     pub fn set_grab(&self, grab: bool) -> usize {
         let mut count = 0usize;
         for dev in &self.devices {
-            if aether_wire::evdev_set_grab(dev.as_fd(), grab).is_ok() {
+            if evdev_set_grab(dev.as_fd(), grab).is_ok() {
                 count += 1;
             }
         }
@@ -503,14 +604,26 @@ impl EvdevHub {
 
     pub fn poll_actions(&mut self) -> Vec<InputAction> {
         let mut actions = Vec::new();
-        let mut buf = [0u8; EVDEV_EVENT_SIZE * 16];
-        for dev in &mut self.devices {
+        let mut buf = [0u8; EVDEV_EVENT_SIZE * 64];
+        let mut keybits = [0u8; 96];
+        for (dev_idx, dev) in self.devices.iter_mut().enumerate() {
             loop {
                 match dev.read(&mut buf) {
                     Ok(0) => break,
                     Ok(n) => {
-                        let parsed = self.translator.feed_bytes(&buf[..n]);
-                        actions.extend(parsed);
+                        for chunk in buf[..n].chunks_exact(EVDEV_EVENT_SIZE) {
+                            let arr: &[u8; EVDEV_EVENT_SIZE] = chunk.try_into().unwrap();
+                            let ev = RawEvdevEvent::from_bytes(arr);
+                            let live_bits = if ev.ev_type == EV_SYN && ev.code == SYN_DROPPED {
+                                evdev_get_key_state(dev.as_fd(), &mut keybits)
+                                    .ok()
+                                    .map(|()| &keybits)
+                            } else {
+                                None
+                            };
+                            self.translator
+                                .feed_event_from(dev_idx, ev, live_bits, &mut actions);
+                        }
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                     Err(_) => break,
@@ -581,6 +694,205 @@ impl EvdevHub {
             }
         }
         actions
+    }
+}
+
+enum EvdevCmd {
+    SetGrab(bool),
+    ResetModifiers,
+    ReleaseAllKeys,
+}
+
+fn push_coalesced_action(queue: &mut VecDeque<InputAction>, action: InputAction) {
+    match action {
+        InputAction::Compositor(InputEvent::PointerMove { x, y }) => {
+            if let Some(InputAction::Compositor(InputEvent::PointerMove { x: bx, y: by })) =
+                queue.back_mut()
+            {
+                *bx = x;
+                *by = y;
+                return;
+            }
+            if queue.len() < 512 {
+                queue.push_back(action);
+            }
+        }
+        InputAction::Compositor(InputEvent::PointerAxis {
+            vertical,
+            horizontal,
+        }) => {
+            if let Some(InputAction::Compositor(InputEvent::PointerAxis {
+                vertical: bv,
+                horizontal: bh,
+            })) = queue.back_mut()
+            {
+                *bv = bv.saturating_add(vertical);
+                *bh = bh.saturating_add(horizontal);
+                return;
+            }
+            if queue.len() < 512 {
+                queue.push_back(action);
+            }
+        }
+        _ => {
+            if queue.len() >= 512 {
+                if let Some(pos) = queue
+                    .iter()
+                    .position(|a| matches!(a, InputAction::Compositor(InputEvent::PointerMove { .. })))
+                {
+                    queue.remove(pos);
+                }
+            }
+            if queue.len() < 2048 {
+                queue.push_back(action);
+            }
+        }
+    }
+}
+
+/// Real-time background `evdev` reader thread isolated from Vulkan/KMS present stalls.
+///
+/// Continuously drains `/dev/input/event*` via its own `epoll` instance so 4000–8000 Hz gaming
+/// mice and keyboards never overflow the kernel 64-event ring buffer during 4K frame composition.
+pub struct ThreadedEvdevHub {
+    queue: Arc<Mutex<VecDeque<InputAction>>>,
+    cmds: Arc<Mutex<VecDeque<EvdevCmd>>>,
+    paused: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    cmd_wake: Arc<SyncFence>,
+    out_wake: Arc<SyncFence>,
+    has_devices: bool,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl ThreadedEvdevHub {
+    pub fn start(mut hub: EvdevHub) -> io::Result<Self> {
+        let has_devices = !hub.fds().is_empty();
+        let queue = Arc::new(Mutex::new(VecDeque::with_capacity(64)));
+        let cmds = Arc::new(Mutex::new(VecDeque::new()));
+        let paused = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let cmd_wake = Arc::new(SyncFence::create()?);
+        let out_wake = Arc::new(SyncFence::create()?);
+
+        let q_bg = Arc::clone(&queue);
+        let cmds_bg = Arc::clone(&cmds);
+        let paused_bg = Arc::clone(&paused);
+        let stop_bg = Arc::clone(&stop);
+        let cmd_wake_bg = Arc::clone(&cmd_wake);
+        let out_wake_bg = Arc::clone(&out_wake);
+
+        let worker = thread::Builder::new()
+            .name("aether-evdev".to_owned())
+            .spawn(move || {
+                let Ok(mut epoll) = Epoll::create() else {
+                    return;
+                };
+                {
+                    let mut fds = hub.fds();
+                    fds.push(cmd_wake_bg.as_fd());
+                    let _ = epoll.sync_fds(&fds);
+                }
+                while !stop_bg.load(Ordering::Acquire) {
+                    let _ = epoll.wait(25);
+                    let _ = cmd_wake_bg.drain();
+
+                    let pending_cmds: Vec<EvdevCmd> = cmds_bg
+                        .lock()
+                        .map(|mut c| c.drain(..).collect())
+                        .unwrap_or_default();
+                    let mut emitted = Vec::new();
+                    for cmd in pending_cmds {
+                        match cmd {
+                            EvdevCmd::SetGrab(g) => {
+                                let _ = hub.set_grab(g);
+                            }
+                            EvdevCmd::ResetModifiers => hub.reset_modifiers(),
+                            EvdevCmd::ReleaseAllKeys => {
+                                emitted.extend(hub.release_all_keys());
+                            }
+                        }
+                    }
+
+                    let polled = hub.poll_actions();
+                    if !paused_bg.load(Ordering::Acquire) {
+                        emitted.extend(polled);
+                    }
+
+                    if !emitted.is_empty() {
+                        if let Ok(mut q) = q_bg.lock() {
+                            for act in emitted {
+                                push_coalesced_action(&mut q, act);
+                            }
+                        }
+                        let _ = out_wake_bg.signal();
+                    }
+                }
+            })?;
+
+        Ok(Self {
+            queue,
+            cmds,
+            paused,
+            stop,
+            cmd_wake,
+            out_wake,
+            has_devices,
+            worker: Some(worker),
+        })
+    }
+
+    pub fn has_devices(&self) -> bool {
+        self.has_devices
+    }
+
+    pub fn wake_fd(&self) -> BorrowedFd<'_> {
+        self.out_wake.as_fd()
+    }
+
+    /// When paused (e.g., while switched to another VT), evdev devices continue to be drained
+    /// and discarded so foreign VT keystrokes do not queue into Aether.
+    pub fn set_paused(&self, paused: bool) {
+        self.paused.store(paused, Ordering::Release);
+    }
+
+    pub fn set_grab(&self, grab: bool) {
+        if let Ok(mut c) = self.cmds.lock() {
+            c.push_back(EvdevCmd::SetGrab(grab));
+        }
+        let _ = self.cmd_wake.signal();
+    }
+
+    pub fn reset_modifiers(&self) {
+        if let Ok(mut c) = self.cmds.lock() {
+            c.push_back(EvdevCmd::ResetModifiers);
+        }
+        let _ = self.cmd_wake.signal();
+    }
+
+    pub fn release_all_keys(&self) {
+        if let Ok(mut c) = self.cmds.lock() {
+            c.push_back(EvdevCmd::ReleaseAllKeys);
+        }
+        let _ = self.cmd_wake.signal();
+    }
+
+    pub fn drain_actions(&self) -> Vec<InputAction> {
+        let _ = self.out_wake.drain();
+        self.queue
+            .lock()
+            .map(|mut q| q.drain(..).collect())
+            .unwrap_or_default()
+    }
+}
+
+impl Drop for ThreadedEvdevHub {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        let _ = self.cmd_wake.signal();
+        if let Some(h) = self.worker.take() {
+            let _ = h.join();
+        }
     }
 }
 
@@ -963,5 +1275,42 @@ mod tests {
             modifiers: 0,
             pressed: false,
         })));
+    }
+
+    #[test]
+    fn mouse_syn_dropped_does_not_release_keyboard_keys_and_eviocgkey_resyncs_precisely() {
+        let mut tr = EvdevTranslator::new(3840, 2160);
+        let mut out = Vec::new();
+        let mk = |ev_type, code, value| RawEvdevEvent {
+            tv_sec: 1,
+            tv_usec: 0,
+            ev_type,
+            code,
+            value,
+        };
+        // Device 0 (keyboard) presses Super + W.
+        tr.feed_event_from(0, mk(EV_KEY, KEY_LEFTMETA, 1), None, &mut out);
+        tr.feed_event_from(0, mk(EV_KEY, 17, 1), None, &mut out);
+        assert_eq!(tr.modifiers(), MOD_SUPER);
+        out.clear();
+
+        // Device 1 (8000Hz mouse) overflows with SYN_DROPPED -> must NOT release keyboard's Super or W!
+        tr.feed_event_from(1, mk(EV_SYN, SYN_DROPPED, 0), None, &mut out);
+        assert!(out.is_empty(), "mouse SYN_DROPPED must not synthesize keyboard key-up");
+        assert_eq!(tr.modifiers(), MOD_SUPER, "keyboard MOD_SUPER must survive mouse SYN_DROPPED");
+
+        // Device 0 (keyboard) overflows with SYN_DROPPED while EVIOCGKEY shows Super still down, W released.
+        let mut bits = [0u8; 96];
+        bits[usize::from(KEY_LEFTMETA) / 8] |= 1u8 << (usize::from(KEY_LEFTMETA) % 8);
+        tr.feed_event_from(0, mk(EV_SYN, SYN_DROPPED, 0), Some(&bits), &mut out);
+        assert_eq!(tr.modifiers(), MOD_SUPER);
+        assert_eq!(
+            out,
+            vec![InputAction::Compositor(InputEvent::Key {
+                keycode: 17,
+                modifiers: MOD_SUPER,
+                pressed: false,
+            })]
+        );
     }
 }

@@ -824,21 +824,39 @@ impl PolicyBroker {
 
     fn send_control(&mut self, msg: &ControlMsg) -> io::Result<()> {
         self.drain_control_acks();
-        let Some(ref link) = self.control_link else {
-            return Err(io::Error::new(
-                io::ErrorKind::NotConnected,
-                "broker control link disconnected",
-            ));
-        };
         let bytes = msg
             .encode()
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-        if let Err(e) = link.send_packet(&bytes, &[]) {
-            if e.kind() != io::ErrorKind::WouldBlock {
-                self.control_link = None;
+        // Linux net.unix.max_dgram_qlen defaults to 10; retry briefly on WouldBlock while
+        // the compositor drains burst control-plane updates (e.g. shell hotkey registration).
+        for attempt in 0..80u32 {
+            let Some(ref link) = self.control_link else {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    "broker control link disconnected",
+                ));
+            };
+            match link.send_packet(&bytes, &[]) {
+                Ok(_) => return Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock && attempt + 1 < 80 => {
+                    if attempt < 16 {
+                        std::thread::yield_now();
+                    } else {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                    self.drain_control_acks();
+                }
+                Err(e) => {
+                    if e.kind() != io::ErrorKind::WouldBlock {
+                        self.control_link = None;
+                    }
+                    return Err(e);
+                }
             }
-            return Err(e);
         }
-        Ok(())
+        Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "compositor control channel queue full",
+        ))
     }
 }
