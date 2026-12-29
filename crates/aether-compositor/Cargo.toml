@@ -3,6 +3,7 @@ name = "aether-compositor"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Data-plane retained scene graph and explicit-sync compositor core for Aether"
 keywords.workspace = true
 categories.workspace = true

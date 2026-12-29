@@ -3,6 +3,7 @@ name = "aether-wayland-bridge"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Isolated rootless Wayland compatibility bridge and Xwayland EWMH window manager for Aether"
 keywords.workspace = true
 categories.workspace = true

@@ -3,6 +3,7 @@ name = "aether-term"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "VT100/ANSI grid, PTY shell, and FreeType2 + geometric glyph renderer for aether-term"
 keywords.workspace = true
 categories.workspace = true

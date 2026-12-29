@@ -3,6 +3,7 @@ name = "aether-wire"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Zero-dependency binary wire protocol, OCap handle table, epoll, SHM memfd, and sync fence primitives for Aether"
 keywords.workspace = true
 categories.workspace = true

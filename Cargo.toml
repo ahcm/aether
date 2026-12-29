@@ -18,6 +18,7 @@ members = [
 version = "0.1.0"
 edition = "2024"
 license = "GPL-2.0-or-later"
+repository = "https://github.com/ahcm/aether"
 keywords = ["display-server", "compositor", "wayland", "kms", "linux"]
 categories = ["gui", "os::linux-apis"]
 
@@ -39,6 +40,7 @@ name = "aether-display"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Capability-based Linux display server, DRM/KMS + Vulkan compositor, Wayland/Xwayland bridge, tiling shell, and native terminal"
 readme = "README.md"
 keywords.workspace = true

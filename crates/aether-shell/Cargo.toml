@@ -3,6 +3,7 @@ name = "aether-shell"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Multi-workspace master-stack and monocle tiling WM, HiDPI status bar, and PNG screenshot encoder for Aether"
 keywords.workspace = true
 categories.workspace = true

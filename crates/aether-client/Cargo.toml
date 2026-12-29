@@ -3,6 +3,7 @@ name = "aether-client"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Native OCap client SDK for connecting to Aether broker and compositor daemons"
 keywords.workspace = true
 categories.workspace = true
