@@ -16,6 +16,8 @@
 //! - `Alt+Left/Right` / `Super+Left/Right`: previous/next workspace (+Shift moves window & follows)
 //! - `Alt+Q` / `Super+Q`: close focused window
 //! - `PrintScreen` / `Alt+P` / `Super+P`: capture capability-gated PNG screenshot
+//! - `VolumeUp/Down/Mute/MicMute`: PipeWire (`wpctl`) / PulseAudio (`pactl`) volume control
+//! - `PlayPause/Next/Prev/Stop`: built-in D-Bus MPRIS2 media player control
 
 use std::collections::HashMap;
 use std::env;
@@ -27,9 +29,13 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aether_client::{BrokerClient, CommitParams, CompositorClient};
-use aether_input::{MOD_ALT, MOD_SHIFT, MOD_SUPER};
+use aether_input::{
+    KEY_MICMUTE, KEY_MUTE, KEY_NEXTSONG, KEY_PAUSE, KEY_PLAY, KEY_PLAYPAUSE, KEY_PREVIOUSSONG,
+    KEY_STOP, KEY_STOPCD, KEY_VOLUMEDOWN, KEY_VOLUMEUP, MOD_ALT, MOD_ANY, MOD_SHIFT, MOD_SUPER,
+};
 use aether_shell::{
-    MasterStackTiler, WORKSPACE_COUNT, encode_argb8888_png, render_status_bar_with_workspaces,
+    MasterStackTiler, MprisCommand, VolumeAction, WORKSPACE_COUNT, apply_volume_action,
+    encode_argb8888_png, render_status_bar_with_workspaces, send_mpris_command,
 };
 use aether_wire::{
     CapabilityScope, ColorMeta, InputEvent, ProtectionFlags, Rect, ShmMemfd, Stratum, Transform2D,
@@ -344,6 +350,30 @@ fn main() -> std::io::Result<()> {
             hotkey_tokens.push(tok);
         }
     }
+    // Register modifier-agnostic audio & media transport keys (work even while holding game keys).
+    for media_kc in [
+        KEY_MUTE,
+        KEY_VOLUMEDOWN,
+        KEY_VOLUMEUP,
+        KEY_PAUSE,
+        KEY_STOP,
+        KEY_MICMUTE,
+        KEY_PLAYPAUSE,
+        KEY_PLAY,
+        KEY_NEXTSONG,
+        KEY_PREVIOUSSONG,
+        KEY_STOPCD,
+    ] {
+        if let Ok((_, _, tok)) = bc.request_capability(
+            CapabilityScope::RegisterHotkey {
+                keycode: u32::from(media_kc),
+                modifiers: MOD_ANY,
+            },
+            0,
+        ) {
+            hotkey_tokens.push(tok);
+        }
+    }
 
     thread::sleep(Duration::from_millis(15));
     let (_, out_w, out_h) = cc.hello(session_token).expect("shell hello");
@@ -381,11 +411,35 @@ fn main() -> std::io::Result<()> {
     let mut last_applied: HashMap<u64, Rect> = HashMap::new();
     let mut last_bar_state: Option<(usize, [usize; WORKSPACE_COUNT], String, bool)> = None;
     let mut status_notice: Option<(String, Instant)> = None;
+    let mut held_vol_key: Option<(u32, Instant)> = None;
+
+    const VOL_UP_KC: u32 = KEY_VOLUMEUP as u32;
+    const VOL_DN_KC: u32 = KEY_VOLUMEDOWN as u32;
+    const VOL_MUTE_KC: u32 = KEY_MUTE as u32;
+    const MIC_MUTE_KC: u32 = KEY_MICMUTE as u32;
+    const PLAY_PAUSE_KC: u32 = KEY_PLAYPAUSE as u32;
+    const PLAY_KC: u32 = KEY_PLAY as u32;
+    const PAUSE_KC: u32 = KEY_PAUSE as u32;
+    const NEXT_SONG_KC: u32 = KEY_NEXTSONG as u32;
+    const PREV_SONG_KC: u32 = KEY_PREVIOUSSONG as u32;
+    const STOP_CD_KC: u32 = KEY_STOPCD as u32;
+    const STOP_KC: u32 = KEY_STOP as u32;
 
     while !terminate.load(Ordering::Acquire) {
         let mut layout_dirty = false;
         while let Ok(Some(deliv)) = cc.poll_input() {
             if deliv.hotkey_cap_handle.is_none() {
+                continue;
+            }
+            if let InputEvent::Key {
+                keycode,
+                pressed: false,
+                ..
+            } = deliv.event
+            {
+                if held_vol_key.is_some_and(|(kc, _)| kc == keycode) {
+                    held_vol_key = None;
+                }
                 continue;
             }
             if let InputEvent::Key {
@@ -507,8 +561,61 @@ fn main() -> std::io::Result<()> {
                             ));
                         }
                     },
+                    VOL_UP_KC | VOL_DN_KC | VOL_MUTE_KC | MIC_MUTE_KC => {
+                        let action = match keycode {
+                            VOL_UP_KC => {
+                                held_vol_key =
+                                    Some((keycode, Instant::now() + Duration::from_millis(250)));
+                                VolumeAction::Up(5)
+                            }
+                            VOL_DN_KC => {
+                                held_vol_key =
+                                    Some((keycode, Instant::now() + Duration::from_millis(250)));
+                                VolumeAction::Down(5)
+                            }
+                            VOL_MUTE_KC => VolumeAction::ToggleMute,
+                            _ => VolumeAction::ToggleMicMute,
+                        };
+                        let label = match apply_volume_action(action) {
+                            Ok(s) => s,
+                            Err(e) => e,
+                        };
+                        status_notice = Some((label, Instant::now() + Duration::from_secs(2)));
+                    }
+                    PLAY_PAUSE_KC | PLAY_KC | PAUSE_KC | NEXT_SONG_KC | PREV_SONG_KC
+                    | STOP_CD_KC | STOP_KC => {
+                        let cmd = match keycode {
+                            PLAY_PAUSE_KC => MprisCommand::PlayPause,
+                            PLAY_KC => MprisCommand::Play,
+                            PAUSE_KC => MprisCommand::Pause,
+                            NEXT_SONG_KC => MprisCommand::Next,
+                            PREV_SONG_KC => MprisCommand::Previous,
+                            _ => MprisCommand::Stop,
+                        };
+                        let label = match send_mpris_command(cmd) {
+                            Ok(player) => format!("MEDIA {}: {}", cmd.label(), player),
+                            Err(_) => format!("MEDIA {}: NO PLAYER", cmd.label()),
+                        };
+                        status_notice = Some((label, Instant::now() + Duration::from_secs(2)));
+                    }
                     _ => {}
                 }
+            }
+        }
+        if let Some((kc, next_at)) = held_vol_key {
+            let now = Instant::now();
+            if now >= next_at {
+                let action = if kc == VOL_UP_KC {
+                    VolumeAction::Up(5)
+                } else {
+                    VolumeAction::Down(5)
+                };
+                let label = match apply_volume_action(action) {
+                    Ok(s) => s,
+                    Err(e) => e,
+                };
+                status_notice = Some((label, now + Duration::from_secs(2)));
+                held_vol_key = Some((kc, now + Duration::from_millis(75)));
             }
         }
 

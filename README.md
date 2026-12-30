@@ -95,6 +95,8 @@ Modifier is `Alt` or `Super`:
 | `Mod + Shift + H` | Toggle live KMS HDR10 output (`HDR` badge in status bar) |
 | `Mod + Q` | Close focused window |
 | `PrintScreen` / `Mod + P` | Save PNG screenshot to `~/Pictures` |
+| `Volume Up / Down / Mute / MicMute` | PipeWire (`wpctl`) / PulseAudio (`pactl`) volume control with OSD |
+| `Play/Pause / Next / Prev / Stop` | Native D-Bus MPRIS2 media player control with OSD |
 | `Ctrl + Alt + F1..F12` | Switch Linux VT |
 | `Ctrl + Alt + Backspace` | Terminate session |
 

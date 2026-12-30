@@ -1161,7 +1161,7 @@ impl HeadlessCompositor {
                         if !active {
                             return false;
                         }
-                        if *kc == keycode && *mods == modifiers && matched.is_none() {
+                        if *kc == keycode && (*mods == 0xFFFF || *mods == modifiers) && matched.is_none() {
                             matched = Some(*handle);
                         }
                         true

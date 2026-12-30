@@ -9,7 +9,11 @@ use std::collections::HashMap;
 
 use aether_wire::{Rect, Stratum, SurfaceInfo};
 
+pub mod audio;
+pub mod mpris;
 pub mod png;
+pub use audio::{VolumeAction, apply_volume_action};
+pub use mpris::{MprisCommand, send_mpris_command};
 pub use png::encode_argb8888_png;
 
 pub const WORKSPACE_COUNT: usize = 9;

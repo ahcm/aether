@@ -55,14 +55,27 @@ pub const KEY_LEFTCTRL: u16 = 29;
 pub const KEY_RIGHTCTRL: u16 = 97;
 pub const KEY_LEFTALT: u16 = 56;
 pub const KEY_RIGHTALT: u16 = 100;
+pub const KEY_MUTE: u16 = 113;
+pub const KEY_VOLUMEDOWN: u16 = 114;
+pub const KEY_VOLUMEUP: u16 = 115;
+pub const KEY_PAUSE: u16 = 119;
 pub const KEY_LEFTMETA: u16 = 125;
 pub const KEY_RIGHTMETA: u16 = 126;
+pub const KEY_STOP: u16 = 128;
+pub const KEY_NEXTSONG: u16 = 163;
+pub const KEY_PLAYPAUSE: u16 = 164;
+pub const KEY_PREVIOUSSONG: u16 = 165;
+pub const KEY_STOPCD: u16 = 166;
+pub const KEY_PLAY: u16 = 207;
+pub const KEY_MICMUTE: u16 = 248;
 
 pub const MOD_SHIFT: u16 = 1 << 0;
 pub const MOD_CTRL: u16 = 1 << 1;
 pub const MOD_ALT: u16 = 1 << 2;
 pub const MOD_SUPER: u16 = 1 << 3;
 pub const MOD_ALTGR: u16 = 1 << 4;
+/// Wildcard modifier mask for `RegisterHotkey`: matches the keycode regardless of held modifiers.
+pub const MOD_ANY: u16 = 0xFFFF;
 
 const O_NONBLOCK: i32 = 0o4000;
 
