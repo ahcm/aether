@@ -10,6 +10,36 @@ pub enum VolumeAction {
     ToggleMicMute,
 }
 
+/// Queries the current default audio sink volume/mute state for permanent status-bar display.
+pub fn query_volume_status() -> Option<String> {
+    if let Ok(out) = Command::new("wpctl")
+        .args(["get-volume", "@DEFAULT_AUDIO_SINK@"])
+        .output()
+    {
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            return Some(format_wpctl_status(&text, false));
+        }
+    }
+    if let Ok(vol_out) = Command::new("pactl")
+        .args(["get-sink-volume", "@DEFAULT_SINK@"])
+        .output()
+    {
+        if vol_out.status.success() {
+            let mute_out = Command::new("pactl")
+                .args(["get-sink-mute", "@DEFAULT_SINK@"])
+                .output()
+                .ok();
+            let muted = mute_out
+                .as_ref()
+                .is_some_and(|o| String::from_utf8_lossy(&o.stdout).contains("yes"));
+            let text = String::from_utf8_lossy(&vol_out.stdout);
+            return Some(format_pactl_status(&text, muted));
+        }
+    }
+    None
+}
+
 /// Applies `action` to the default audio sink/source and returns a concise uppercase OSD label
 /// (e.g. `VOL 65%`, `VOL 65% MUTE`, `MIC MUTE`, `MIC ON`).
 pub fn apply_volume_action(action: VolumeAction) -> Result<String, String> {

@@ -67,6 +67,7 @@ Example 4K@120 Hz session with German layout, natural scroll, and startup termin
   --kms /dev/dri/card0 \
   --evdev-auto \
   --natural-scroll \
+  --super-only \
   --kb-layout de \
   --kb-variant nodeadkeys \
   --exec aether-term
@@ -79,10 +80,11 @@ Session environment variables exported to launched apps:
 
 ## Keybindings
 
-Modifier is `Alt` or `Super`:
+Modifier is `Alt` or `Super` by default (pass `--super-only` or `--mod-key super` to use `Super` exclusively and leave `Alt` free for apps/games):
 
 | Shortcut | Action |
 |---|---|
+| `Mod + D` / `Mod + Space` | Open builtin application/command runner (`Enter` runs, `Esc` closes) |
 | `Mod + Enter` | Launch `aether-term` (fallbacks: `$TERMINAL`, `foot`, `aether-demo-app`) |
 | `Mod + 1..9` | Switch to workspace `1..9` |
 | `Mod + Shift + 1..9` | Move focused window to workspace `1..9` |

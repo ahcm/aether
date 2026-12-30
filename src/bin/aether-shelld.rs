@@ -1,21 +1,19 @@
 #![forbid(unsafe_code)]
 
-//! `aether-shelld`: Trusted Shell HiDPI status bar + Interactive Master-Stack/Monocle Tiling WM.
+//! `aether-shelld`: Trusted Shell HiDPI status bar + Interactive Master-Stack/Monocle Tiling WM + Builtin Runner.
 //!
-//! Global capability-gated hotkeys (`Alt` or `Super`):
-//! - `Alt+Enter` / `Super+Enter`: launch native `aether-term` (fallbacks: `$TERMINAL`, `foot`, `aether-demo-app`)
-//! - `Alt+J` / `Super+J`: focus next window
-//! - `Alt+K` / `Super+K`: focus previous window
-//! - `Alt+H` / `Super+H`: shrink master pane (-5%)
-//! - `Alt+L` / `Super+L`: grow master pane (+5%)
-//! - `Alt+M` / `Super+M`: swap/promote focused window to master
-//! - `Alt+F` / `Super+F`: toggle monocle layout
-//! - `Alt+Shift+F` / `Super+Shift+F`: toggle true borderless fullscreen (hides top bar)
-//! - `Alt+1..9` / `Super+1..9`: switch to workspace 1..9
-//! - `Alt+Shift+1..9` / `Super+Shift+1..9`: move focused window to workspace 1..9
-//! - `Alt+Left/Right` / `Super+Left/Right`: previous/next workspace (+Shift moves window & follows)
-//! - `Alt+Q` / `Super+Q`: close focused window
-//! - `PrintScreen` / `Alt+P` / `Super+P`: capture capability-gated PNG screenshot
+//! Global capability-gated hotkeys (`Alt`, `Super`, or both via `--mod-key`):
+//! - `Mod+D` / `Mod+Space`: open builtin application/command runner
+//! - `Mod+Enter`: launch native `aether-term` (fallbacks: `$TERMINAL`, `foot`, `aether-demo-app`)
+//! - `Mod+J` / `Mod+K` / `Mod+Tab`: cycle window focus
+//! - `Mod+H` / `Mod+L`: shrink / grow master pane (5%)
+//! - `Mod+M`: swap/promote focused window to master (or next in monocle)
+//! - `Mod+F`: toggle monocle layout
+//! - `Mod+Shift+F`: toggle true borderless fullscreen (hides top bar)
+//! - `Mod+Shift+H`: toggle live KMS HDR10 output
+//! - `Mod+1..9` / `Mod+Left/Right`: switch workspace (+Shift moves focused window)
+//! - `Mod+Q`: close focused window
+//! - `PrintScreen` / `Mod+P`: capture capability-gated PNG screenshot
 //! - `VolumeUp/Down/Mute/MicMute`: PipeWire (`wpctl`) / PulseAudio (`pactl`) volume control
 //! - `PlayPause/Next/Prev/Stop`: built-in D-Bus MPRIS2 media player control
 
@@ -23,53 +21,105 @@ use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aether_client::{BrokerClient, CommitParams, CompositorClient};
 use aether_input::{
-    KEY_MICMUTE, KEY_MUTE, KEY_NEXTSONG, KEY_PAUSE, KEY_PLAY, KEY_PLAYPAUSE, KEY_PREVIOUSSONG,
-    KEY_STOP, KEY_STOPCD, KEY_VOLUMEDOWN, KEY_VOLUMEUP, MOD_ALT, MOD_ANY, MOD_SHIFT, MOD_SUPER,
+    BTN_LEFT, KEY_BACKSPACE, KEY_MICMUTE, KEY_MUTE, KEY_NEXTSONG, KEY_PAUSE, KEY_PLAY,
+    KEY_PLAYPAUSE, KEY_PREVIOUSSONG, KEY_STOP, KEY_STOPCD, KEY_VOLUMEDOWN, KEY_VOLUMEUP, MOD_ALT,
+    MOD_ANY, MOD_CTRL, MOD_SHIFT, MOD_SUPER,
 };
 use aether_shell::{
-    MasterStackTiler, MprisCommand, VolumeAction, WORKSPACE_COUNT, apply_volume_action,
-    encode_argb8888_png, render_status_bar_with_workspaces, send_mpris_command,
+    LauncherState, MasterStackTiler, MprisCommand, VolumeAction, WORKSPACE_COUNT,
+    apply_volume_action, discover_entries, encode_argb8888_png, hit_test_launcher_row,
+    launcher_geometry, query_volume_status, render_launcher, render_status_bar_full,
+    send_mpris_command,
 };
+use aether_term::{KeyboardLayout, evdev_key_to_ansi_layout};
 use aether_wire::{
-    CapabilityScope, ColorMeta, InputEvent, ProtectionFlags, Rect, ShmMemfd, Stratum, Transform2D,
-    install_termination_handler,
+    CapabilityScope, ColorMeta, Handle, InputEvent, ProtectionFlags, Rect, ShmMemfd, Stratum,
+    Transform2D, install_termination_handler,
 };
 
+const KEY_ESC: u32 = 1;
 const KEY_1: u32 = 2;
 const KEY_9: u32 = 10;
 const KEY_TAB: u32 = 15;
 const KEY_Q: u32 = 16;
+const KEY_U: u32 = 22;
 const KEY_P: u32 = 25;
 const KEY_ENTER: u32 = 28;
+const KEY_D: u32 = 32;
 const KEY_F: u32 = 33;
 const KEY_H: u32 = 35;
 const KEY_J: u32 = 36;
 const KEY_K: u32 = 37;
 const KEY_L: u32 = 38;
 const KEY_M: u32 = 50;
+const KEY_SPACE: u32 = 57;
+const KEY_KPENTER: u32 = 96;
 const KEY_SYSRQ: u32 = 99;
+const KEY_UP: u32 = 103;
 const KEY_LEFT: u32 = 105;
 const KEY_RIGHT: u32 = 106;
+const KEY_DOWN: u32 = 108;
 const KEY_PRINT: u32 = 210;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ModKeyMode {
+    Both,
+    Super,
+    Alt,
+}
+
+impl ModKeyMode {
+    fn parse(s: &str) -> Self {
+        match s.to_ascii_lowercase().as_str() {
+            "super" | "meta" | "logo" | "win" => Self::Super,
+            "alt" => Self::Alt,
+            _ => Self::Both,
+        }
+    }
+
+    fn base_mods(self) -> &'static [u16] {
+        match self {
+            Self::Both => &[MOD_ALT, MOD_SUPER],
+            Self::Super => &[MOD_SUPER],
+            Self::Alt => &[MOD_ALT],
+        }
+    }
+
+    fn shift_mods(self) -> &'static [u16] {
+        match self {
+            Self::Both => &[MOD_ALT | MOD_SHIFT, MOD_SUPER | MOD_SHIFT],
+            Self::Super => &[MOD_SUPER | MOD_SHIFT],
+            Self::Alt => &[MOD_ALT | MOD_SHIFT],
+        }
+    }
+
+    fn short_label(self) -> &'static str {
+        match self {
+            Self::Super => "SUP",
+            Self::Alt | Self::Both => "ALT",
+        }
+    }
+}
 
 struct ShellArgs {
     broker_sock: PathBuf,
     client_broker_sock: PathBuf,
     comp_sock: PathBuf,
     runtime_dir: PathBuf,
+    mod_key: ModKeyMode,
 }
 
 fn print_help() {
     print!(
         "\
-aether-shelld - Aether trusted shell status bar and master-stack/monocle tiling WM
+aether-shelld - Aether trusted shell status bar, tiling WM, and builtin app runner
 
 USAGE:
     aether-shelld [OPTIONS]
@@ -79,6 +129,8 @@ OPTIONS:
     --client-broker-socket <PATH>  Standard client broker socket passed to launched apps
     --compositor-socket <PATH>     Compositor socket path (default: /tmp/aether-compositor.sock)
     --runtime-dir <DIR>            XDG_RUNTIME_DIR exported to launched apps
+    --mod-key <both|super|alt>     WM hotkey modifier (default: $AETHER_MOD_KEY or both)
+    --super-only                   Shorthand for --mod-key super (disables Alt WM hotkeys)
     -h, --help                     Print this help text and exit
 "
     );
@@ -95,6 +147,9 @@ fn parse_args() -> ShellArgs {
     let mut client_broker_sock: Option<PathBuf> = None;
     let mut comp_sock = PathBuf::from("/tmp/aether-compositor.sock");
     let mut runtime_dir: Option<PathBuf> = None;
+    let mut mod_key = env::var("AETHER_MOD_KEY")
+        .map(|v| ModKeyMode::parse(&v))
+        .unwrap_or(ModKeyMode::Both);
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -118,6 +173,14 @@ fn parse_args() -> ShellArgs {
                     runtime_dir = Some(PathBuf::from(v));
                 }
             }
+            "--mod-key" => {
+                if let Some(v) = args.next() {
+                    mod_key = ModKeyMode::parse(&v);
+                }
+            }
+            "--super-only" => {
+                mod_key = ModKeyMode::Super;
+            }
             _ => {}
         }
     }
@@ -133,7 +196,89 @@ fn parse_args() -> ShellArgs {
         client_broker_sock,
         comp_sock,
         runtime_dir,
+        mod_key,
     }
+}
+
+fn format_local_datetime() -> String {
+    Command::new("date")
+        .env("LC_TIME", "C")
+        .arg("+%d %b %H:%M")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_ascii_uppercase())
+        .unwrap_or_default()
+}
+
+fn launch_command(args: &ShellArgs, cmd: &str) -> Result<(), String> {
+    let wl_display = env::var("WAYLAND_DISPLAY").unwrap_or_else(|_| "wayland-0".to_owned());
+    Command::new("sh")
+        .args(["-c", cmd])
+        .stdin(Stdio::null())
+        .env("XDG_RUNTIME_DIR", &args.runtime_dir)
+        .env("WAYLAND_DISPLAY", &wl_display)
+        .env("AETHER_BROKER_SOCKET", &args.client_broker_sock)
+        .env("AETHER_COMPOSITOR_SOCKET", &args.comp_sock)
+        .spawn()
+        .map(|_| {
+            eprintln!("aether-shelld: runner launched `{cmd}`");
+        })
+        .map_err(|e| format!("spawn failed: {e}"))
+}
+
+struct ActiveLauncher {
+    handle: Handle,
+    surface_id: u64,
+    width: u32,
+    height: u32,
+    pos_x: i32,
+    pos_y: i32,
+    state: LauncherState,
+    dirty: bool,
+    last_pointer_y: i32,
+}
+
+fn commit_launcher(
+    cc: &mut CompositorClient,
+    launcher: &mut ActiveLauncher,
+    scale: u32,
+) -> std::io::Result<()> {
+    let shm = ShmMemfd::create((launcher.width as usize) * (launcher.height as usize) * 4)?;
+    {
+        let mut map = shm.map_mut()?;
+        render_launcher(
+            &launcher.state,
+            launcher.width,
+            launcher.height,
+            scale,
+            map.as_mut_slice(),
+        );
+    }
+    let _ = cc.commit_surface(CommitParams {
+        surface_handle: launcher.handle,
+        width: launcher.width,
+        height: launcher.height,
+        stride: launcher.width * 4,
+        pos_x: launcher.pos_x,
+        pos_y: launcher.pos_y,
+        damage: Rect {
+            x: 0,
+            y: 0,
+            width: launcher.width,
+            height: launcher.height,
+        },
+        clip: None,
+        transform: Transform2D::default(),
+        color: ColorMeta::default(),
+        protection: ProtectionFlags::default(),
+        semantics: Vec::new(),
+        buffer: Some(&shm),
+        acquire_fence: None,
+        release_fence: None,
+    });
+    launcher.dirty = false;
+    Ok(())
 }
 
 fn sibling_bin(name: &str) -> PathBuf {
@@ -286,13 +431,16 @@ fn main() -> std::io::Result<()> {
         .request_capability(CapabilityScope::LayoutControl, 0)
         .expect("shell layout cap");
 
-    // Register scoped global WM hotkeys (Alt + key, Super + key, Shift+F fullscreen, Shift+Tab reverse, PrintScreen).
+    // Register scoped global WM hotkeys using configured modifier mode (both, super-only, or alt-only).
     let wm_keys = [
-        KEY_TAB, KEY_ENTER, KEY_J, KEY_K, KEY_H, KEY_L, KEY_M, KEY_F, KEY_Q, KEY_P,
+        KEY_TAB, KEY_ENTER, KEY_D, KEY_SPACE, KEY_J, KEY_K, KEY_H, KEY_L, KEY_M, KEY_F, KEY_Q,
+        KEY_P,
     ];
+    let base_mods = args.mod_key.base_mods();
+    let shift_mods = args.mod_key.shift_mods();
     let mut hotkey_tokens = Vec::new();
     for kc in wm_keys {
-        for mods in [MOD_ALT, MOD_SUPER] {
+        for &mods in base_mods {
             if let Ok((_, _, tok)) = bc.request_capability(
                 CapabilityScope::RegisterHotkey {
                     keycode: kc,
@@ -305,7 +453,7 @@ fn main() -> std::io::Result<()> {
         }
     }
     for kc in [KEY_F, KEY_H, KEY_TAB] {
-        for mods in [MOD_ALT | MOD_SHIFT, MOD_SUPER | MOD_SHIFT] {
+        for &mods in shift_mods {
             if let Ok((_, _, tok)) = bc.request_capability(
                 CapabilityScope::RegisterHotkey {
                     keycode: kc,
@@ -317,17 +465,12 @@ fn main() -> std::io::Result<()> {
             }
         }
     }
-    // Register workspace switching (Alt/Super + 1..9, Left/Right) and move-window (+Shift).
+    // Register workspace switching (Mod + 1..9, Left/Right) and move-window (+Shift).
     let mut ws_keys: Vec<u32> = (KEY_1..=KEY_9).collect();
     ws_keys.push(KEY_LEFT);
     ws_keys.push(KEY_RIGHT);
     for kc in ws_keys {
-        for mods in [
-            MOD_ALT,
-            MOD_SUPER,
-            MOD_ALT | MOD_SHIFT,
-            MOD_SUPER | MOD_SHIFT,
-        ] {
+        for &mods in base_mods.iter().chain(shift_mods.iter()) {
             if let Ok((_, _, tok)) = bc.request_capability(
                 CapabilityScope::RegisterHotkey {
                     keycode: kc,
@@ -408,10 +551,19 @@ fn main() -> std::io::Result<()> {
 
     let mut tiler = MasterStackTiler::new(out_w, out_h);
     let bar_h = tiler.bar_height.max(1);
+    let kb_layout = KeyboardLayout::from_env();
+    let exe_dir = env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
     let mut last_applied: HashMap<u64, Rect> = HashMap::new();
-    let mut last_bar_state: Option<(usize, [usize; WORKSPACE_COUNT], String, bool)> = None;
+    let mut last_bar_state: Option<(usize, [usize; WORKSPACE_COUNT], String, String, bool)> = None;
     let mut status_notice: Option<(String, Instant)> = None;
     let mut held_vol_key: Option<(u32, Instant)> = None;
+    let mut launcher: Option<ActiveLauncher> = None;
+    let mut cached_vol = query_volume_status();
+    let mut cached_clock = format_local_datetime();
+    let mut last_vol_poll = Instant::now();
+    let mut last_clock_poll = Instant::now();
 
     const VOL_UP_KC: u32 = KEY_VOLUMEUP as u32;
     const VOL_DN_KC: u32 = KEY_VOLUMEDOWN as u32;
@@ -424,11 +576,132 @@ fn main() -> std::io::Result<()> {
     const PREV_SONG_KC: u32 = KEY_PREVIOUSSONG as u32;
     const STOP_CD_KC: u32 = KEY_STOPCD as u32;
     const STOP_KC: u32 = KEY_STOP as u32;
+    const BS_KC: u32 = KEY_BACKSPACE as u32;
 
     while !terminate.load(Ordering::Acquire) {
         let mut layout_dirty = false;
         while let Ok(Some(deliv)) = cc.poll_input() {
             if deliv.hotkey_cap_handle.is_none() {
+                // Direct input delivered to the active builtin launcher overlay.
+                let mut close_launcher = false;
+                let mut run_cmd: Option<(String, String)> = None;
+                if let Some(ref mut l) = launcher {
+                    if deliv.target_surface_id == l.surface_id {
+                        match deliv.event {
+                            InputEvent::Key {
+                                keycode,
+                                modifiers,
+                                pressed: true,
+                            } => match keycode {
+                                KEY_ESC => close_launcher = true,
+                                KEY_ENTER | KEY_KPENTER => {
+                                    run_cmd = l.state.resolve_command();
+                                    close_launcher = true;
+                                }
+                                KEY_UP => {
+                                    l.state.move_up();
+                                    l.dirty = true;
+                                }
+                                KEY_DOWN => {
+                                    l.state.move_down();
+                                    l.dirty = true;
+                                }
+                                KEY_TAB => {
+                                    if (modifiers & MOD_SHIFT) != 0 {
+                                        l.state.move_up();
+                                    } else {
+                                        l.state.move_down();
+                                    }
+                                    l.dirty = true;
+                                }
+                                BS_KC => {
+                                    l.state.backspace();
+                                    l.dirty = true;
+                                }
+                                KEY_U if (modifiers & MOD_CTRL) != 0 => {
+                                    l.state.clear();
+                                    l.dirty = true;
+                                }
+                                _ => {
+                                    if (modifiers & (MOD_CTRL | MOD_ALT | MOD_SUPER)) == 0 {
+                                        if let Some(bytes) = evdev_key_to_ansi_layout(
+                                            keycode, modifiers, false, kb_layout,
+                                        ) {
+                                            if let Ok(text) = std::str::from_utf8(&bytes) {
+                                                if !text.starts_with('\x1b') {
+                                                    for ch in text.chars() {
+                                                        if !ch.is_control() {
+                                                            l.state.push_char(ch);
+                                                            l.dirty = true;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            },
+                            InputEvent::PointerMove { y, .. } => {
+                                l.last_pointer_y = y;
+                                if let Some(row) = hit_test_launcher_row(y, tiler.scale) {
+                                    if l.state.select_visible_row(row) {
+                                        l.dirty = true;
+                                    }
+                                }
+                            }
+                            InputEvent::PointerButton {
+                                button,
+                                pressed: true,
+                            } if button == u32::from(BTN_LEFT) => {
+                                if let Some(row) =
+                                    hit_test_launcher_row(l.last_pointer_y, tiler.scale)
+                                {
+                                    if l.state.select_visible_row(row) {
+                                        run_cmd = l.state.resolve_command();
+                                        close_launcher = true;
+                                    }
+                                }
+                            }
+                            InputEvent::PointerAxis { vertical, .. } => {
+                                if vertical > 0 {
+                                    l.state.move_down();
+                                    l.dirty = true;
+                                } else if vertical < 0 {
+                                    l.state.move_up();
+                                    l.dirty = true;
+                                }
+                            }
+                            _ => {}
+                        }
+                    } else if matches!(
+                        deliv.event,
+                        InputEvent::PointerButton { pressed: true, .. }
+                    ) {
+                        close_launcher = true;
+                    }
+                }
+                if close_launcher {
+                    if let Some(l) = launcher.take() {
+                        let _ = cc.destroy_surface(l.handle);
+                        let _ = cc.focus_surface(lay_cap_h, tiler.focused.unwrap_or(0));
+                    }
+                    if let Some((name, cmd)) = run_cmd {
+                        match launch_command(&args, &cmd) {
+                            Ok(()) => {
+                                status_notice = Some((
+                                    format!("RUN {}", name.to_ascii_uppercase()),
+                                    Instant::now() + Duration::from_secs(2),
+                                ));
+                            }
+                            Err(e) => {
+                                status_notice = Some((
+                                    format!("RUN ERR: {e}"),
+                                    Instant::now() + Duration::from_secs(3),
+                                ));
+                            }
+                        }
+                    }
+                }
                 continue;
             }
             if let InputEvent::Key {
@@ -448,7 +721,48 @@ fn main() -> std::io::Result<()> {
                 pressed: true,
             } = deliv.event
             {
+                if matches!(
+                    keycode,
+                    KEY_ENTER
+                        | KEY_TAB
+                        | KEY_J
+                        | KEY_K
+                        | KEY_F
+                        | KEY_Q
+                        | KEY_1..=KEY_9
+                        | KEY_LEFT
+                        | KEY_RIGHT
+                ) {
+                    if let Some(l) = launcher.take() {
+                        let _ = cc.destroy_surface(l.handle);
+                    }
+                }
                 match keycode {
+                    KEY_D | KEY_SPACE => {
+                        if let Some(l) = launcher.take() {
+                            let _ = cc.destroy_surface(l.handle);
+                            let _ = cc.focus_surface(lay_cap_h, tiler.focused.unwrap_or(0));
+                        } else if let Ok((lh, lsid)) = cc.create_surface(surf_cap_h, bar_stratum.0)
+                        {
+                            let entries = discover_entries(exe_dir.as_deref());
+                            let (lw, lh_px, lx, ly) =
+                                launcher_geometry(out_w, out_h, tiler.scale);
+                            let mut active = ActiveLauncher {
+                                handle: lh,
+                                surface_id: lsid,
+                                width: lw,
+                                height: lh_px,
+                                pos_x: lx,
+                                pos_y: ly,
+                                state: LauncherState::new(entries),
+                                dirty: true,
+                                last_pointer_y: -1,
+                            };
+                            let _ = commit_launcher(&mut cc, &mut active, tiler.scale);
+                            let _ = cc.focus_surface(lay_cap_h, lsid);
+                            launcher = Some(active);
+                        }
+                    }
                     KEY_ENTER => launch_terminal(&args),
                     KEY_TAB => {
                         let next = if (modifiers & MOD_SHIFT) != 0 {
@@ -576,11 +890,20 @@ fn main() -> std::io::Result<()> {
                             VOL_MUTE_KC => VolumeAction::ToggleMute,
                             _ => VolumeAction::ToggleMicMute,
                         };
-                        let label = match apply_volume_action(action) {
-                            Ok(s) => s,
-                            Err(e) => e,
-                        };
-                        status_notice = Some((label, Instant::now() + Duration::from_secs(2)));
+                        match apply_volume_action(action) {
+                            Ok(s) => {
+                                if keycode == MIC_MUTE_KC {
+                                    status_notice =
+                                        Some((s, Instant::now() + Duration::from_secs(2)));
+                                } else {
+                                    cached_vol = Some(s);
+                                    last_vol_poll = Instant::now();
+                                }
+                            }
+                            Err(e) => {
+                                status_notice = Some((e, Instant::now() + Duration::from_secs(2)));
+                            }
+                        }
                     }
                     PLAY_PAUSE_KC | PLAY_KC | PAUSE_KC | NEXT_SONG_KC | PREV_SONG_KC
                     | STOP_CD_KC | STOP_KC => {
@@ -610,19 +933,38 @@ fn main() -> std::io::Result<()> {
                 } else {
                     VolumeAction::Down(5)
                 };
-                let label = match apply_volume_action(action) {
-                    Ok(s) => s,
-                    Err(e) => e,
-                };
-                status_notice = Some((label, now + Duration::from_secs(2)));
+                match apply_volume_action(action) {
+                    Ok(s) => {
+                        cached_vol = Some(s);
+                        last_vol_poll = now;
+                    }
+                    Err(e) => {
+                        status_notice = Some((e, now + Duration::from_secs(2)));
+                    }
+                }
                 held_vol_key = Some((kc, now + Duration::from_millis(75)));
             }
+        }
+
+        if let Some(ref mut l) = launcher {
+            if l.dirty {
+                let _ = commit_launcher(&mut cc, l, tiler.scale);
+            }
+        }
+
+        if last_vol_poll.elapsed() >= Duration::from_secs(2) {
+            cached_vol = query_volume_status();
+            last_vol_poll = Instant::now();
+        }
+        if last_clock_poll.elapsed() >= Duration::from_secs(5) {
+            cached_clock = format_local_datetime();
+            last_clock_poll = Instant::now();
         }
 
         if let Ok(surfaces) = cc.list_surfaces(lay_cap_h) {
             let prev_focused = tiler.focused;
             tiler.sync_windows(&surfaces);
-            if tiler.focused != prev_focused {
+            if launcher.is_none() && tiler.focused != prev_focused {
                 let _ = cc.focus_surface(lay_cap_h, tiler.focused.unwrap_or(0));
             }
 
@@ -646,35 +988,50 @@ fn main() -> std::io::Result<()> {
             };
             let hdr_on = cc.get_hdr_state().map(|(on, _)| on).unwrap_or(false);
             let hdr_tag = if hdr_on { " | HDR" } else { "" };
+            let mod_tag = args.mod_key.short_label();
             let bar_label = if let Some((ref msg, _)) = status_notice {
                 format!("| W:{}{} | {} | {}", pos_tag, hdr_tag, mode, msg)
             } else if out_w >= 1200 {
                 format!(
-                    "| W:{}{} | {} {}% | ALT+1-9:WS  RET:TERM  TAB/J/K:FOC  H/L:SIZE  M:SWAP  F:MONO  SHFT+F:FULL  SHFT+H:HDR  Q:CLOSE  PRTSC:SHOT",
+                    "| W:{}{} | {} {}% | {}+D:RUN  RET:TERM  1-9:WS  TAB/J/K:FOC  H/L:SIZE  M:SWAP  F:MONO  SHFT+F:FULL  SHFT+H:HDR  Q:CLOSE",
                     pos_tag,
                     hdr_tag,
                     mode,
-                    tiler.master_ratio_pct
+                    tiler.master_ratio_pct,
+                    mod_tag
                 )
             } else if out_w >= 640 {
                 format!("| W:{}{} | {} {}%", pos_tag, hdr_tag, mode, tiler.master_ratio_pct)
             } else {
                 format!("W:{}{} {}", pos_tag, hdr_tag, mode)
             };
+            let right_label = match (&cached_vol, cached_clock.is_empty()) {
+                (Some(v), false) => format!("{v} | {cached_clock}"),
+                (Some(v), true) => v.clone(),
+                (None, false) => cached_clock.clone(),
+                (None, true) => String::new(),
+            };
 
             let ws_counts = tiler.workspace_window_counts();
             let bar_hidden = tiler.fullscreen;
-            let cur_bar_state = (tiler.active_workspace, ws_counts, bar_label.clone(), bar_hidden);
+            let cur_bar_state = (
+                tiler.active_workspace,
+                ws_counts,
+                bar_label.clone(),
+                right_label.clone(),
+                bar_hidden,
+            );
             if last_bar_state.as_ref() != Some(&cur_bar_state) {
                 let shm = ShmMemfd::create((out_w as usize) * (bar_h as usize) * 4)?;
                 {
                     let mut map = shm.map_mut()?;
-                    render_status_bar_with_workspaces(
+                    render_status_bar_full(
                         out_w,
                         bar_h,
                         tiler.active_workspace,
                         &ws_counts,
                         &bar_label,
+                        &right_label,
                         map.as_mut_slice(),
                     );
                 }

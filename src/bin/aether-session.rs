@@ -81,6 +81,8 @@ OPTIONS:
     --kb-layout <LAYOUT>      XKB layout (default: $XKB_DEFAULT_LAYOUT or us)
     --kb-variant <VARIANT>    XKB variant (default: $XKB_DEFAULT_VARIANT)
     --kb-options <OPTIONS>    XKB options (default: $XKB_DEFAULT_OPTIONS)
+    --mod-key <both|super|alt> WM hotkey modifier (default: $AETHER_MOD_KEY or both)
+    --super-only              Use Super exclusively for WM hotkeys (frees Alt for apps)
     --wl-scale <1|2>          Override Wayland HiDPI integer scale (default: auto)
     --term-font <SPEC>        Default aether-term font name, path, or 'bitmap' (AETHER_TERM_FONT)
     --term-font-size <PX>     Default aether-term font size in pixels (AETHER_TERM_FONT_SIZE)
@@ -91,7 +93,8 @@ OPTIONS:
     --no-xwayland             Do not spawn rootless Xwayland
     -h, --help                Print this help text and exit
 
-HOTKEYS (Alt or Super):
+HOTKEYS (Alt or Super; configurable via --mod-key / --super-only):
+    D / Space                 Open builtin application/command runner
     Enter                     Launch aether-term
     1..9 / Left / Right       Switch workspace (+Shift moves focused window)
     Tab / J / K               Cycle window focus
@@ -135,6 +138,7 @@ fn main() -> std::io::Result<()> {
     let mut kb_layout = env::var("XKB_DEFAULT_LAYOUT").unwrap_or_else(|_| "us".to_owned());
     let mut kb_variant = env::var("XKB_DEFAULT_VARIANT").unwrap_or_default();
     let mut kb_options = env::var("XKB_DEFAULT_OPTIONS").unwrap_or_default();
+    let mut mod_key = env::var("AETHER_MOD_KEY").unwrap_or_else(|_| "both".to_owned());
     let mut wl_scale: Option<String> = None;
     let mut refresh_hz: Option<String> = None;
     let mut vrr_mode: Option<String> = None;
@@ -193,6 +197,14 @@ fn main() -> std::io::Result<()> {
                 if let Some(v) = args.next() {
                     kb_options = v;
                 }
+            }
+            "--mod-key" => {
+                if let Some(v) = args.next() {
+                    mod_key = v;
+                }
+            }
+            "--super-only" => {
+                mod_key = "super".to_owned();
             }
             "--wl-scale" => {
                 wl_scale = args.next();
@@ -344,6 +356,8 @@ fn main() -> std::io::Result<()> {
             comp_sock.to_str().unwrap(),
             "--runtime-dir",
             app_xdg_runtime_dir.to_str().unwrap(),
+            "--mod-key",
+            &mod_key,
         ])
         .env("XDG_RUNTIME_DIR", &app_xdg_runtime_dir)
         .env("WAYLAND_DISPLAY", &app_wayland_display)
@@ -415,7 +429,12 @@ fn main() -> std::io::Result<()> {
             term_font_size.as_deref().unwrap_or("auto")
         );
     }
-    println!("  Hotkeys: Alt/Super + 1..9/Left/Right (workspaces, +Shift move) | Enter (aether-term) | Tab/J/K (focus) | H/L (resize) | Shift+H (HDR) | M (swap/next) | F (monocle) | Shift+F (fullscreen) | Q (close) | PrtSc/Alt+P (screenshot)");
+    let mod_desc = match mod_key.to_ascii_lowercase().as_str() {
+        "super" | "meta" | "logo" | "win" => "Super",
+        "alt" => "Alt",
+        _ => "Alt/Super",
+    };
+    println!("  Hotkeys ({mod_desc}): D/Space (runner) | Enter (aether-term) | 1..9/Left/Right (workspaces, +Shift move) | Tab/J/K (focus) | H/L (resize) | Shift+H (HDR) | M (swap/next) | F (monocle) | Shift+F (fullscreen) | Q (close) | PrtSc/{mod_desc}+P (screenshot)");
     println!("  Session: Ctrl+Alt+Backspace to exit | Ctrl+Alt+F1..F12 to switch VT");
 
     // Launch any user-specified startup applications (--exec <cmd>).

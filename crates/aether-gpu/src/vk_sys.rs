@@ -2839,8 +2839,8 @@ impl GpuKmsCompositor {
             border_unfocused: (bu_img, bu_mem, bu_view),
             compute,
         };
-        comp.init_solid_color_image(comp.border_focused.0, 0xFF38_BDF8)?;
-        comp.init_solid_color_image(comp.border_unfocused.0, 0xFF33_4155)?;
+        comp.init_solid_color_image(comp.border_focused.0, 0xFF47_6A8A)?;
+        comp.init_solid_color_image(comp.border_unfocused.0, 0xFF2A_3444)?;
         Ok(comp)
     }
 

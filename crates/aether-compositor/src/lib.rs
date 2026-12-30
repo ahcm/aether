@@ -2221,9 +2221,9 @@ impl HeadlessCompositor {
                 };
                 if !is_borderless_fullscreen && border_hits {
                     let border_color = if self.focused_surface_id == Some(sid) {
-                        0xFF38_BDF8
+                        0xFF47_6A8A
                     } else {
-                        0xFF33_4155
+                        0xFF2A_3444
                     };
                     draw_outer_border(
                         &mut self.framebuffer,

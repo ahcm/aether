@@ -10,9 +10,14 @@ use std::collections::HashMap;
 use aether_wire::{Rect, Stratum, SurfaceInfo};
 
 pub mod audio;
+pub mod launcher;
 pub mod mpris;
 pub mod png;
-pub use audio::{VolumeAction, apply_volume_action};
+pub use audio::{VolumeAction, apply_volume_action, query_volume_status};
+pub use launcher::{
+    LauncherEntry, LauncherState, discover_entries, hit_test_launcher_row, launcher_geometry,
+    render_launcher,
+};
 pub use mpris::{MprisCommand, send_mpris_command};
 pub use png::encode_argb8888_png;
 
@@ -545,12 +550,26 @@ pub fn render_status_bar(width: u32, height: u32, label: &str, out_bytes: &mut [
 
 /// Renders the top desktop status bar with interactive workspace pill indicators (`1..=9`)
 /// on the left followed by the status label.
+/// Renders the full HiDPI status bar with workspace indicators, left info/notice text, and a
+/// right-aligned permanent status cluster (volume, date, time).
 pub fn render_status_bar_with_workspaces(
     width: u32,
     height: u32,
     active_ws: usize,
     ws_counts: &[usize; WORKSPACE_COUNT],
     label: &str,
+    out_bytes: &mut [u8],
+) {
+    render_status_bar_full(width, height, active_ws, ws_counts, label, "", out_bytes);
+}
+
+pub fn render_status_bar_full(
+    width: u32,
+    height: u32,
+    active_ws: usize,
+    ws_counts: &[usize; WORKSPACE_COUNT],
+    label: &str,
+    right_label: &str,
     out_bytes: &mut [u8],
 ) {
     let w = width as usize;
@@ -625,7 +644,27 @@ pub fn render_status_bar_with_workspaces(
     }
 
     x += 4 * scale;
-    draw_text_5x7_scaled(
+    let right_pad = 8 * scale;
+    let right_max_x = if !right_label.is_empty() {
+        let right_w = (right_label.len() as u32) * 6 * glyph_scale;
+        let rx = width.saturating_sub(right_w + right_pad);
+        draw_text_5x7_clipped(
+            out_bytes,
+            width,
+            height,
+            rx,
+            text_y,
+            glyph_scale,
+            right_label,
+            STATUS_BAR_FG,
+            width.saturating_sub(right_pad / 2),
+        );
+        rx.saturating_sub(8 * scale)
+    } else {
+        width.saturating_sub(right_pad)
+    };
+
+    draw_text_5x7_clipped(
         out_bytes,
         width,
         height,
@@ -634,11 +673,12 @@ pub fn render_status_bar_with_workspaces(
         glyph_scale,
         label,
         STATUS_BAR_FG,
+        right_max_x,
     );
 }
 
 #[allow(clippy::too_many_arguments)]
-fn fill_bar_rect(
+pub(crate) fn fill_bar_rect(
     buf: &mut [u8],
     fb_w: u32,
     fb_h: u32,
@@ -667,15 +707,34 @@ fn draw_text_5x7_scaled(
     buf: &mut [u8],
     fb_w: u32,
     fb_h: u32,
-    mut x: u32,
+    x: u32,
     y: u32,
     scale: u32,
     text: &str,
     color: u32,
 ) {
+    draw_text_5x7_clipped(buf, fb_w, fb_h, x, y, scale, text, color, fb_w);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_text_5x7_clipped(
+    buf: &mut [u8],
+    fb_w: u32,
+    fb_h: u32,
+    mut x: u32,
+    y: u32,
+    scale: u32,
+    text: &str,
+    color: u32,
+    max_x: u32,
+) {
     let px = color.to_le_bytes();
     let s = scale.max(1);
+    let lim_x = max_x.min(fb_w);
     for ch in text.bytes() {
+        if x + 5 * s > lim_x {
+            break;
+        }
         let glyph = glyph_5x7(ch.to_ascii_uppercase());
         for (row, &bits) in glyph.iter().enumerate() {
             for sy in 0..s {
@@ -687,7 +746,7 @@ fn draw_text_5x7_scaled(
                     if (bits & (1 << (4 - col))) != 0 {
                         for sx in 0..s {
                             let gx = x + col * s + sx;
-                            if gx < fb_w {
+                            if gx < lim_x {
                                 let off = ((py as usize) * (fb_w as usize) + (gx as usize)) * 4;
                                 buf[off..off + 4].copy_from_slice(&px);
                             }
@@ -746,6 +805,21 @@ fn glyph_5x7(ch: u8) -> [u8; 7] {
         b'%' => [0x19, 0x19, 0x02, 0x04, 0x08, 0x13, 0x13],
         b'.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C],
         b'_' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1F],
+        b'>' => [0x10, 0x08, 0x04, 0x02, 0x04, 0x08, 0x10],
+        b'<' => [0x02, 0x04, 0x08, 0x10, 0x08, 0x04, 0x02],
+        b'(' => [0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02],
+        b')' => [0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08],
+        b'[' => [0x0E, 0x08, 0x08, 0x08, 0x08, 0x08, 0x0E],
+        b']' => [0x0E, 0x02, 0x02, 0x02, 0x02, 0x02, 0x0E],
+        b'=' => [0x00, 0x00, 0x1F, 0x00, 0x1F, 0x00, 0x00],
+        b',' => [0x00, 0x00, 0x00, 0x00, 0x04, 0x04, 0x08],
+        b'!' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04],
+        b'?' => [0x0E, 0x11, 0x01, 0x06, 0x04, 0x00, 0x04],
+        b'~' => [0x00, 0x00, 0x08, 0x15, 0x02, 0x00, 0x00],
+        b'@' => [0x0E, 0x11, 0x17, 0x15, 0x17, 0x10, 0x0F],
+        b'\'' => [0x04, 0x04, 0x08, 0x00, 0x00, 0x00, 0x00],
+        b'"' => [0x0A, 0x0A, 0x00, 0x00, 0x00, 0x00, 0x00],
+        b'\\' => [0x10, 0x08, 0x04, 0x02, 0x01, 0x00, 0x00],
         _ => [0x00; 7],
     }
 }
