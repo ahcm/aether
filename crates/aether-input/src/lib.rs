@@ -396,13 +396,13 @@ impl EvdevTranslator {
                     };
                     self.pending_wheel_v = 0;
                     self.pending_wheel_h = 0;
-                    self.pending_hi_res_v = false;
-                    self.pending_hi_res_h = false;
                     out.push(InputAction::Compositor(InputEvent::PointerAxis {
                         vertical,
                         horizontal,
                     }));
                 }
+                self.pending_hi_res_v = false;
+                self.pending_hi_res_h = false;
             }
             EV_KEY => {
                 // Ignore kernel autorepeat (value == 2); Wayland clients handle repeat via repeat_info.
@@ -1241,6 +1241,35 @@ mod tests {
                 vertical: -120,
                 horizontal: -60,
             })
+        );
+
+        // Zero-sum hi-res packet must still clear pending_hi_res_v on EV_SYN so legacy REL_WHEEL works.
+        tr.set_natural_scroll(false);
+        out.clear();
+        for (ty, code, val) in [
+            (EV_REL, REL_WHEEL_HI_RES, 15),
+            (EV_REL, REL_WHEEL_HI_RES, -15),
+            (EV_SYN, 0, 0),
+            (EV_REL, REL_WHEEL, -1),
+            (EV_SYN, 0, 0),
+        ] {
+            tr.feed_event(
+                RawEvdevEvent {
+                    tv_sec: 1,
+                    tv_usec: 2,
+                    ev_type: ty,
+                    code,
+                    value: val,
+                },
+                &mut out,
+            );
+        }
+        assert_eq!(
+            out,
+            vec![InputAction::Compositor(InputEvent::PointerAxis {
+                vertical: 120,
+                horizontal: 0,
+            })]
         );
     }
 

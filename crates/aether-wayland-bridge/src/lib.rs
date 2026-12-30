@@ -522,6 +522,8 @@ struct WaylandClientSession {
     outputs: Vec<u32>,
     pointer_entered_surface: Option<u32>,
     last_pointer_fixed: (i32, i32),
+    /// Per-axis (vertical=0, horizontal=1) 1/120th-detent remainder for legacy v5..v7 `axis_discrete`.
+    axis_accum_120: [i32; 2],
     keyboard_entered_surface: Option<u32>,
     data_device_id: Option<u32>,
     primary_device_id: Option<u32>,
@@ -772,6 +774,7 @@ impl WaylandClientSession {
         }
         self.pointer_entered_surface = Some(wl_sid);
         self.last_pointer_fixed = (fx, fy);
+        self.axis_accum_120 = [0, 0];
     }
 
     fn send_keyboard_enter_to(&mut self, kid: u32, wl_sid: u32) {
@@ -1487,6 +1490,27 @@ impl WaylandClientSession {
                         {
                             let (fx, fy) = self.last_pointer_fixed;
                             self.ensure_pointer_entered_fixed(wl_sid, fx, fy);
+                            let mut legacy_steps = [0i32; 2];
+                            let has_legacy_discrete =
+                                self.pointers.iter().any(|&(_, ver)| (5..8).contains(&ver));
+                            if has_legacy_discrete {
+                                for (idx, delta_120) in [vertical, horizontal].into_iter().enumerate() {
+                                    if delta_120 == 0 {
+                                        continue;
+                                    }
+                                    // Reset fractional remainder when scroll direction reverses.
+                                    if self.axis_accum_120[idx] != 0
+                                        && self.axis_accum_120[idx].signum() != delta_120.signum()
+                                    {
+                                        self.axis_accum_120[idx] = 0;
+                                    }
+                                    self.axis_accum_120[idx] =
+                                        self.axis_accum_120[idx].saturating_add(delta_120);
+                                    let steps = self.axis_accum_120[idx] / 120;
+                                    self.axis_accum_120[idx] %= 120;
+                                    legacy_steps[idx] = steps;
+                                }
+                            }
                             let ptrs = self.pointers.clone();
                             for &(pid, ver) in &ptrs {
                                 if ver >= 5 {
@@ -1498,16 +1522,19 @@ impl WaylandClientSession {
                                     if delta_120 == 0 {
                                         continue;
                                     }
-                                    if ver >= 5 {
-                                        let steps = if delta_120.abs() >= 120 {
-                                            delta_120 / 120
-                                        } else {
-                                            delta_120.signum()
-                                        };
-                                        let mut disc = Vec::new();
-                                        wl_put_u32(&mut disc, axis_id);
-                                        wl_put_i32(&mut disc, steps);
-                                        self.send_event(pid, 8, &disc); // wl_pointer::axis_discrete
+                                    if ver >= 8 {
+                                        let mut v120 = Vec::new();
+                                        wl_put_u32(&mut v120, axis_id);
+                                        wl_put_i32(&mut v120, delta_120);
+                                        self.send_event(pid, 9, &v120); // wl_pointer::axis_value120
+                                    } else if ver >= 5 {
+                                        let steps = legacy_steps[axis_id as usize];
+                                        if steps != 0 {
+                                            let mut disc = Vec::new();
+                                            wl_put_u32(&mut disc, axis_id);
+                                            wl_put_i32(&mut disc, steps);
+                                            self.send_event(pid, 8, &disc); // wl_pointer::axis_discrete
+                                        }
                                     }
                                     // 120 units = 15.0 logical pixels -> 15 * 256 / 120 = 32 fixed units per 1/120 notch.
                                     let fixed_val = delta_120.saturating_mul(32);
@@ -1657,7 +1684,7 @@ impl WaylandClientSession {
                         (GLOBAL_WL_SUBCOMPOSITOR, "wl_subcompositor", 1u32),
                         (GLOBAL_WL_SHM, "wl_shm", 1u32),
                         (GLOBAL_XDG_WM_BASE, "xdg_wm_base", 2u32),
-                        (GLOBAL_WL_SEAT, "wl_seat", 7u32),
+                        (GLOBAL_WL_SEAT, "wl_seat", 8u32),
                         (GLOBAL_WL_OUTPUT, "wl_output", 4u32),
                         (
                             GLOBAL_ZXDG_DECORATION_MANAGER,
@@ -1725,7 +1752,7 @@ impl WaylandClientSession {
                         self.objects.insert(new_id, WlObject::XdgWmBase);
                     }
                     GLOBAL_WL_SEAT => {
-                        let sver = ver.clamp(1, 7);
+                        let sver = ver.clamp(1, 8);
                         self.objects.insert(new_id, WlObject::Seat { version: sver });
                         // Emit wl_seat::name before capabilities so sctk SeatHandler sees seat name
                         // when new_capability triggers get_keyboard/get_pointer.
@@ -4531,6 +4558,7 @@ impl WaylandBridgeServer {
             outputs: Vec::new(),
             pointer_entered_surface: None,
             last_pointer_fixed: (0, 0),
+            axis_accum_120: [0, 0],
             keyboard_entered_surface: None,
             data_device_id: None,
             primary_device_id: None,
