@@ -3946,6 +3946,7 @@ pub struct WaylandBridgeServer {
     dmabuf_main_device: u64,
     dmabuf_modifiers: Vec<u64>,
     xwayland_child: Option<Child>,
+    xwayland_display: Option<String>,
     xwm: Option<XwmClient>,
     pending_serial_pairs: HashMap<u64, (u32, bool, i32, i32)>,
     pending_id_pairs: HashMap<u32, (u32, bool, i32, i32)>,
@@ -4034,6 +4035,7 @@ impl WaylandBridgeServer {
             dmabuf_main_device,
             dmabuf_modifiers,
             xwayland_child: None,
+            xwayland_display: None,
             xwm: None,
             pending_serial_pairs: HashMap::new(),
             pending_id_pairs: HashMap::new(),
@@ -4077,6 +4079,7 @@ impl WaylandBridgeServer {
             .spawn()?;
         drop(child_wm_fd);
         self.xwayland_child = Some(child);
+        self.xwayland_display = Some(display.to_owned());
         self.xwm = Some(XwmClient::from_stream(wm_stream)?);
         eprintln!("aether-wayland-bridge: spawned rootless Xwayland on {display}");
         Ok(())
@@ -4598,8 +4601,27 @@ impl WaylandBridgeServer {
 impl Drop for WaylandBridgeServer {
     fn drop(&mut self) {
         if let Some(ref mut child) = self.xwayland_child {
-            let _ = child.kill();
-            let _ = child.wait();
+            // Send SIGTERM first so Xwayland removes /tmp/.X<N>-lock and /tmp/.X11-unix/X<N> cleanly.
+            let _ = aether_wire::send_sigterm(child.id());
+            let deadline = Instant::now() + std::time::Duration::from_millis(500);
+            let mut exited = false;
+            while Instant::now() < deadline {
+                if matches!(child.try_wait(), Ok(Some(_))) {
+                    exited = true;
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            if !exited {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+        if let Some(disp) = self.xwayland_display.take() {
+            if let Some(num) = disp.strip_prefix(':') {
+                let _ = std::fs::remove_file(format!("/tmp/.X{num}-lock"));
+                let _ = std::fs::remove_file(format!("/tmp/.X11-unix/X{num}"));
+            }
         }
     }
 }

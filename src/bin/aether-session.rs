@@ -46,11 +46,30 @@ fn has_xwayland_bin() -> bool {
     })
 }
 
+fn x11_lock_is_stale(lock_path: &Path) -> bool {
+    let Ok(contents) = fs::read_to_string(lock_path) else {
+        return false;
+    };
+    let Ok(pid) = contents.trim().parse::<u32>() else {
+        return true;
+    };
+    pid == 0 || !Path::new(&format!("/proc/{pid}")).exists()
+}
+
 fn find_free_x11_display() -> Option<String> {
-    for n in 1..=32u32 {
-        let sock = format!("/tmp/.X11-unix/X{n}");
-        let lock = format!("/tmp/.X{n}-lock");
-        if !Path::new(&sock).exists() && !Path::new(&lock).exists() {
+    for n in 1..=128u32 {
+        let sock = PathBuf::from(format!("/tmp/.X11-unix/X{n}"));
+        let lock = PathBuf::from(format!("/tmp/.X{n}-lock"));
+        if lock.exists() && x11_lock_is_stale(&lock) {
+            let _ = fs::remove_file(&lock);
+            let _ = fs::remove_file(&sock);
+        } else if !lock.exists() && sock.exists() {
+            // Socket with no lockfile is orphaned unless another process is actively listening.
+            if std::os::unix::net::UnixStream::connect(&sock).is_err() {
+                let _ = fs::remove_file(&sock);
+            }
+        }
+        if !sock.exists() && !lock.exists() {
             return Some(format!(":{n}"));
         }
     }
