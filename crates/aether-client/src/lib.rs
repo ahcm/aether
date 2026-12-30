@@ -141,6 +141,12 @@ impl BrokerClient {
     }
 }
 
+impl AsFd for BrokerClient {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.stream.as_fd()
+    }
+}
+
 #[derive(Debug)]
 pub struct CapturedFrame {
     pub frame_seq: u64,
@@ -179,6 +185,27 @@ pub struct CommitParams<'a> {
     pub protection: ProtectionFlags,
     pub semantics: Vec<SemanticNode>,
     pub buffer: Option<&'a ShmMemfd>,
+    pub acquire_fence: Option<&'a SyncFence>,
+    pub release_fence: Option<&'a SyncFence>,
+}
+
+/// Parameters for committing a raw buffer fd (such as a Vulkan-exported DMA-BUF) with explicit
+/// DRM fourcc/modifier/offset metadata.
+pub struct DmabufCommitParams<'a> {
+    pub surface_handle: Handle,
+    pub width: u32,
+    pub height: u32,
+    pub stride: u32,
+    pub pos_x: i32,
+    pub pos_y: i32,
+    pub damage: Rect,
+    pub clip: Option<Rect>,
+    pub transform: Transform2D,
+    pub buffer_format: BufferFormatMeta,
+    pub color: ColorMeta,
+    pub protection: ProtectionFlags,
+    pub semantics: Vec<SemanticNode>,
+    pub dmabuf_fd: Option<BorrowedFd<'a>>,
     pub acquire_fence: Option<&'a SyncFence>,
     pub release_fence: Option<&'a SyncFence>,
 }
@@ -432,42 +459,7 @@ impl CompositorClient {
     }
 
     pub fn commit_surface(&mut self, params: CommitParams<'_>) -> Result<u64, ClientError> {
-        let mut fds = Vec::new();
-        if let Some(b) = params.buffer {
-            fds.push(b.as_fd());
-        }
-        if let Some(a) = params.acquire_fence {
-            fds.push(a.as_fd());
-        }
-        if let Some(r) = params.release_fence {
-            fds.push(r.as_fd());
-        }
-        let msg = CompositorMsg::CommitSurface {
-            surface_handle: params.surface_handle,
-            width: params.width,
-            height: params.height,
-            stride: params.stride,
-            pos_x: params.pos_x,
-            pos_y: params.pos_y,
-            damage: params.damage,
-            clip: params.clip,
-            transform: params.transform,
-            buffer_format: BufferFormatMeta::default(),
-            color: params.color,
-            protection: params.protection,
-            semantics: params.semantics,
-            has_buffer: params.buffer.is_some(),
-            has_acquire_fence: params.acquire_fence.is_some(),
-            has_release_fence: params.release_fence.is_some(),
-        };
-        match self.roundtrip(&msg, &fds)?.0 {
-            CompositorMsg::CommitAccepted { commit_seq } => Ok(commit_seq),
-            CompositorMsg::Error { code, message } => Err(ClientError::Denied {
-                code,
-                reason: message,
-            }),
-            _ => Err(ClientError::UnexpectedReply("CommitSurface")),
-        }
+        self.commit_surface_with_format(params, BufferFormatMeta::default())
     }
 
     pub fn commit_surface_with_format(
@@ -475,17 +467,7 @@ impl CompositorClient {
         params: CommitParams<'_>,
         buffer_format: BufferFormatMeta,
     ) -> Result<u64, ClientError> {
-        let mut fds = Vec::new();
-        if let Some(b) = params.buffer {
-            fds.push(b.as_fd());
-        }
-        if let Some(a) = params.acquire_fence {
-            fds.push(a.as_fd());
-        }
-        if let Some(r) = params.release_fence {
-            fds.push(r.as_fd());
-        }
-        let msg = CompositorMsg::CommitSurface {
+        self.commit_surface_dmabuf(DmabufCommitParams {
             surface_handle: params.surface_handle,
             width: params.width,
             height: params.height,
@@ -499,7 +481,43 @@ impl CompositorClient {
             color: params.color,
             protection: params.protection,
             semantics: params.semantics,
-            has_buffer: params.buffer.is_some(),
+            dmabuf_fd: params.buffer.map(AsFd::as_fd),
+            acquire_fence: params.acquire_fence,
+            release_fence: params.release_fence,
+        })
+    }
+
+    /// Commits a surface with a raw `BorrowedFd` (e.g. Vulkan-exported DMA-BUF or `ShmMemfd`)
+    /// and explicit `BufferFormatMeta` (fourcc, DRM modifier, byte offset).
+    pub fn commit_surface_dmabuf(
+        &mut self,
+        params: DmabufCommitParams<'_>,
+    ) -> Result<u64, ClientError> {
+        let mut fds = Vec::new();
+        if let Some(b) = params.dmabuf_fd {
+            fds.push(b);
+        }
+        if let Some(a) = params.acquire_fence {
+            fds.push(a.as_fd());
+        }
+        if let Some(r) = params.release_fence {
+            fds.push(r.as_fd());
+        }
+        let msg = CompositorMsg::CommitSurface {
+            surface_handle: params.surface_handle,
+            width: params.width,
+            height: params.height,
+            stride: params.stride,
+            pos_x: params.pos_x,
+            pos_y: params.pos_y,
+            damage: params.damage,
+            clip: params.clip,
+            transform: params.transform,
+            buffer_format: params.buffer_format,
+            color: params.color,
+            protection: params.protection,
+            semantics: params.semantics,
+            has_buffer: params.dmabuf_fd.is_some(),
             has_acquire_fence: params.acquire_fence.is_some(),
             has_release_fence: params.release_fence.is_some(),
         };
@@ -830,6 +848,12 @@ impl CompositorClient {
     }
 }
 
+impl AsFd for CompositorClient {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.stream.as_fd()
+    }
+}
+
 /// Allocates a `ShmMemfd` filled with a solid ARGB8888 color.
 pub fn solid_shm_buffer(width: u32, height: u32, argb: u32) -> io::Result<ShmMemfd> {
     let bytes = (width as usize) * (height as usize) * 4;
@@ -843,4 +867,79 @@ pub fn solid_shm_buffer(width: u32, height: u32, argb: u32) -> io::Result<ShmMem
         }
     }
     Ok(shm)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::fd::AsRawFd;
+
+    use super::*;
+
+    #[test]
+    fn clients_expose_as_fd_and_commit_surface_dmabuf_sends_fd_and_format() {
+        let (b_cli_s, _b_srv_s) = SeqPacketStream::pair().unwrap();
+        let broker = BrokerClient::from_stream(b_cli_s);
+        assert!(broker.as_fd().as_raw_fd() >= 0);
+
+        let (c_cli_s, c_srv_s) = SeqPacketStream::pair().unwrap();
+        let mut comp = CompositorClient::from_stream(c_cli_s);
+        assert!(comp.as_fd().as_raw_fd() >= 0);
+
+        let shm = solid_shm_buffer(4, 4, 0xFF11_2233).unwrap();
+        let fmt = BufferFormatMeta {
+            fourcc: 0x3432_5258,
+            modifier: 0x0300_0000_0060_6014,
+            offset: 64,
+        };
+        let srv = std::thread::spawn(move || {
+            let mut buf = vec![0u8; MAX_PAYLOAD_BYTES + FRAME_HEADER_LEN];
+            let mut fds = Vec::new();
+            let n = c_srv_s.recv_packet(&mut buf, &mut fds).unwrap();
+            let msg = CompositorMsg::decode(&buf[..n], fds.len()).unwrap();
+            match msg {
+                CompositorMsg::CommitSurface {
+                    buffer_format,
+                    has_buffer,
+                    ..
+                } => {
+                    assert!(has_buffer);
+                    assert_eq!(fds.len(), 1);
+                    assert_eq!(buffer_format, fmt);
+                }
+                other => panic!("unexpected msg: {other:?}"),
+            }
+            let reply = CompositorMsg::CommitAccepted { commit_seq: 42 }
+                .encode()
+                .unwrap();
+            c_srv_s.send_packet(&reply, &[]).unwrap();
+        });
+
+        let seq = comp
+            .commit_surface_dmabuf(DmabufCommitParams {
+                surface_handle: Handle(1),
+                width: 4,
+                height: 4,
+                stride: 16,
+                pos_x: 0,
+                pos_y: 0,
+                damage: Rect {
+                    x: 0,
+                    y: 0,
+                    width: 4,
+                    height: 4,
+                },
+                clip: None,
+                transform: Transform2D::default(),
+                buffer_format: fmt,
+                color: ColorMeta::default(),
+                protection: ProtectionFlags::default(),
+                semantics: Vec::new(),
+                dmabuf_fd: Some(shm.as_fd()),
+                acquire_fence: None,
+                release_fence: None,
+            })
+            .unwrap();
+        assert_eq!(seq, 42);
+        srv.join().unwrap();
+    }
 }
