@@ -464,7 +464,9 @@ impl XwmClient {
         let scale = self.hidpi_scale.max(1);
         let dpi = 96 * scale;
         let cursor_size = 24 * scale;
-        let xrdb = format!("Xft.dpi:\t{dpi}\nXcursor.size:\t{cursor_size}\n");
+        let xrdb = format!(
+            "Xft.dpi:\t{dpi}\nXcursor.size:\t{cursor_size}\nXTerm*renderFont:\ttrue\nXTerm*faceName:\tmonospace\nXTerm*faceSize:\t11\n"
+        );
         self.send_change_property_bytes(
             self.root_window,
             X11_ATOM_RESOURCE_MANAGER,
