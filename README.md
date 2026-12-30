@@ -84,7 +84,7 @@ Modifier is `Alt` or `Super` by default (pass `--super-only` or `--mod-key super
 
 | Shortcut | Action |
 |---|---|
-| `Mod + D` / `Mod + Space` | Open builtin application/command runner (`Enter` runs, `Esc` closes) |
+| `Mod + R` / `Mod + Space` | Open builtin application/command runner (`Enter` runs, `Esc` closes) |
 | `Mod + Enter` | Launch `aether-term` (fallbacks: `$TERMINAL`, `foot`, `aether-demo-app`) |
 | `Mod + 1..9` | Switch to workspace `1..9` |
 | `Mod + Shift + 1..9` | Move focused window to workspace `1..9` |

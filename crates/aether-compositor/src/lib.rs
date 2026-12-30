@@ -517,6 +517,7 @@ impl HeadlessCompositor {
                         rect: frame_rect,
                         thickness: border_w,
                         focused: self.focused_surface_id == Some(sid),
+                        after_layer_idx: layers.len() - 1,
                     });
                 }
             }

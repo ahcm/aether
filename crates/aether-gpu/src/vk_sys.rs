@@ -2698,6 +2698,9 @@ pub struct GpuBorderRect {
     pub rect: Rect,
     pub thickness: u32,
     pub focused: bool,
+    /// Layer index after which this border is drawn so higher strata (e.g. Overlay runner/bar)
+    /// always composite on top of tile borders.
+    pub after_layer_idx: usize,
 }
 
 struct CachedShmTexture {
@@ -3661,99 +3664,108 @@ impl GpuKmsCompositor {
                     );
                 };
 
-                for (l, img_opt) in layers.iter().zip(resolved_imgs.iter()) {
-                    let Some((src_img, src_view, is_dmabuf)) = *img_opt else {
-                        continue;
-                    };
-                    if src_view == 0 {
-                        continue;
-                    }
-                    if is_dmabuf {
-                        self.vk.transition_image(
-                            cmd,
-                            src_img,
-                            VK_IMAGE_LAYOUT_UNDEFINED,
-                            VK_IMAGE_LAYOUT_GENERAL,
-                            0,
-                            VK_ACCESS_SHADER_READ_BIT,
-                            VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-                            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                            range,
-                        );
-                    }
-                    if let Some((sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1)) = clip_blit_rect(
-                        l.src_w, l.src_h, l.dst_x, l.dst_y, l.dst_w, l.dst_h, out_w, out_h,
-                    ) {
-                        let dw = dx1 - dx0;
-                        let dh = dy1 - dy0;
-                        let sw_f = l.src_w.max(1) as f32;
-                        let sh_f = l.src_h.max(1) as f32;
-                        let sampler = if (sx1 - sx0) == dw && (sy1 - sy0) == dh {
-                            comp.sampler_nearest
+                let border_focused_view = self.border_focused.2;
+                let border_unfocused_view = self.border_unfocused.2;
+                let draw_border_hdr =
+                    |b: &GpuBorderRect,
+                     dispatch_layer: &mut dyn FnMut(VkImageView, VkSampler, HdrComputePushConstants)| {
+                        let bview = if b.focused {
+                            border_focused_view
                         } else {
-                            comp.sampler_linear
+                            border_unfocused_view
                         };
-                        let pc = HdrComputePushConstants {
-                            dst_origin: [dx0, dy0],
-                            dst_size: [dw, dh],
-                            uv_origin: [sx0 as f32 / sw_f, sy0 as f32 / sh_f],
-                            uv_step: [
-                                (sx1 - sx0) as f32 / (sw_f * dw as f32),
-                                (sy1 - sy0) as f32 / (sh_f * dh as f32),
-                            ],
-                            src_cs: l.color.color_space as u32,
-                            dst_cs: dst_cs_u32,
-                            opaque: u32::from(l.opaque),
-                            _pad: 0,
-                            src_peak_nits: l.color.max_luminance_nits.max(80) as f32,
-                            dst_peak_nits: dst_peak,
-                            sdr_white_nits: sdr_white,
-                            _pad2: 0.0,
-                        };
-                        dispatch_layer(src_view, sampler, pc);
-                    }
-                }
-
-                for b in borders {
-                    let bview = if b.focused {
-                        self.border_focused.2
-                    } else {
-                        self.border_unfocused.2
+                        let t = b.thickness as i32;
+                        let fx0 = b.rect.x;
+                        let fy0 = b.rect.y;
+                        let fx1 = fx0.saturating_add(b.rect.width as i32);
+                        let fy1 = fy0.saturating_add(b.rect.height as i32);
+                        let strips = [
+                            (fx0 - t, fy0 - t, fx1 + t, fy0),
+                            (fx0 - t, fy1, fx1 + t, fy1 + t),
+                            (fx0 - t, fy0, fx0, fy1),
+                            (fx1, fy0, fx1 + t, fy1),
+                        ];
+                        for (rx0, ry0, rx1, ry1) in strips {
+                            let dx0 = rx0.clamp(0, out_w);
+                            let dy0 = ry0.clamp(0, out_h);
+                            let dx1 = rx1.clamp(0, out_w);
+                            let dy1 = ry1.clamp(0, out_h);
+                            if dx1 > dx0 && dy1 > dy0 {
+                                let pc = HdrComputePushConstants {
+                                    dst_origin: [dx0, dy0],
+                                    dst_size: [dx1 - dx0, dy1 - dy0],
+                                    uv_origin: [0.5, 0.5],
+                                    uv_step: [0.0, 0.0],
+                                    src_cs: 0,
+                                    dst_cs: dst_cs_u32,
+                                    opaque: 1,
+                                    _pad: 0,
+                                    src_peak_nits: sdr_white,
+                                    dst_peak_nits: dst_peak,
+                                    sdr_white_nits: sdr_white,
+                                    _pad2: 0.0,
+                                };
+                                dispatch_layer(bview, comp.sampler_nearest, pc);
+                            }
+                        }
                     };
-                    let t = b.thickness as i32;
-                    let fx0 = b.rect.x;
-                    let fy0 = b.rect.y;
-                    let fx1 = fx0.saturating_add(b.rect.width as i32);
-                    let fy1 = fy0.saturating_add(b.rect.height as i32);
-                    let strips = [
-                        (fx0 - t, fy0 - t, fx1 + t, fy0),
-                        (fx0 - t, fy1, fx1 + t, fy1 + t),
-                        (fx0 - t, fy0, fx0, fy1),
-                        (fx1, fy0, fx1 + t, fy1),
-                    ];
-                    for (rx0, ry0, rx1, ry1) in strips {
-                        let dx0 = rx0.clamp(0, out_w);
-                        let dy0 = ry0.clamp(0, out_h);
-                        let dx1 = rx1.clamp(0, out_w);
-                        let dy1 = ry1.clamp(0, out_h);
-                        if dx1 > dx0 && dy1 > dy0 {
-                            let pc = HdrComputePushConstants {
-                                dst_origin: [dx0, dy0],
-                                dst_size: [dx1 - dx0, dy1 - dy0],
-                                uv_origin: [0.5, 0.5],
-                                uv_step: [0.0, 0.0],
-                                src_cs: 0,
-                                dst_cs: dst_cs_u32,
-                                opaque: 1,
-                                _pad: 0,
-                                src_peak_nits: sdr_white,
-                                dst_peak_nits: dst_peak,
-                                sdr_white_nits: sdr_white,
-                                _pad2: 0.0,
-                            };
-                            dispatch_layer(bview, comp.sampler_nearest, pc);
+
+                for (layer_idx, (l, img_opt)) in layers.iter().zip(resolved_imgs.iter()).enumerate()
+                {
+                    if let Some((src_img, src_view, is_dmabuf)) = *img_opt {
+                        if src_view != 0 {
+                            if is_dmabuf {
+                                self.vk.transition_image(
+                                    cmd,
+                                    src_img,
+                                    VK_IMAGE_LAYOUT_UNDEFINED,
+                                    VK_IMAGE_LAYOUT_GENERAL,
+                                    0,
+                                    VK_ACCESS_SHADER_READ_BIT,
+                                    VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                    range,
+                                );
+                            }
+                            if let Some((sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1)) = clip_blit_rect(
+                                l.src_w, l.src_h, l.dst_x, l.dst_y, l.dst_w, l.dst_h, out_w, out_h,
+                            ) {
+                                let dw = dx1 - dx0;
+                                let dh = dy1 - dy0;
+                                let sw_f = l.src_w.max(1) as f32;
+                                let sh_f = l.src_h.max(1) as f32;
+                                let sampler = if (sx1 - sx0) == dw && (sy1 - sy0) == dh {
+                                    comp.sampler_nearest
+                                } else {
+                                    comp.sampler_linear
+                                };
+                                let pc = HdrComputePushConstants {
+                                    dst_origin: [dx0, dy0],
+                                    dst_size: [dw, dh],
+                                    uv_origin: [sx0 as f32 / sw_f, sy0 as f32 / sh_f],
+                                    uv_step: [
+                                        (sx1 - sx0) as f32 / (sw_f * dw as f32),
+                                        (sy1 - sy0) as f32 / (sh_f * dh as f32),
+                                    ],
+                                    src_cs: l.color.color_space as u32,
+                                    dst_cs: dst_cs_u32,
+                                    opaque: u32::from(l.opaque),
+                                    _pad: 0,
+                                    src_peak_nits: l.color.max_luminance_nits.max(80) as f32,
+                                    dst_peak_nits: dst_peak,
+                                    sdr_white_nits: sdr_white,
+                                    _pad2: 0.0,
+                                };
+                                dispatch_layer(src_view, sampler, pc);
+                            }
                         }
                     }
+                    for b in borders.iter().filter(|b| b.after_layer_idx == layer_idx) {
+                        draw_border_hdr(b, &mut dispatch_layer);
+                    }
+                }
+                for b in borders.iter().filter(|b| b.after_layer_idx >= layers.len()) {
+                    draw_border_hdr(b, &mut dispatch_layer);
                 }
 
                 // Copy composited rgba16f canvas into 10-bit/8-bit exportable KMS target.
@@ -3833,57 +3845,7 @@ impl GpuKmsCompositor {
                     );
                 }
 
-                for (l, img_opt) in layers.iter().zip(resolved_imgs.iter()) {
-                    let Some((src_img, _, is_dmabuf)) = *img_opt else {
-                        continue;
-                    };
-                    if is_dmabuf {
-                        self.vk.transition_image(
-                            cmd,
-                            src_img,
-                            VK_IMAGE_LAYOUT_UNDEFINED,
-                            VK_IMAGE_LAYOUT_GENERAL,
-                            0,
-                            VK_ACCESS_TRANSFER_READ_BIT,
-                            VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-                            VK_PIPELINE_STAGE_TRANSFER_BIT,
-                            range,
-                        );
-                    }
-                    if let Some((sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1)) = clip_blit_rect(
-                        l.src_w, l.src_h, l.dst_x, l.dst_y, l.dst_w, l.dst_h, out_w, out_h,
-                    ) {
-                        let blit = VkImageBlit {
-                            src_subresource: sub_layers,
-                            src_offsets: [
-                                VkOffset3D { x: sx0, y: sy0, z: 0 },
-                                VkOffset3D { x: sx1, y: sy1, z: 1 },
-                            ],
-                            dst_subresource: sub_layers,
-                            dst_offsets: [
-                                VkOffset3D { x: dx0, y: dy0, z: 0 },
-                                VkOffset3D { x: dx1, y: dy1, z: 1 },
-                            ],
-                        };
-                        let filter = if (sx1 - sx0) == (dx1 - dx0) && (sy1 - sy0) == (dy1 - dy0) {
-                            VK_FILTER_NEAREST
-                        } else {
-                            VK_FILTER_LINEAR
-                        };
-                        (self.vk.fns.cmd_blit_img)(
-                            cmd,
-                            src_img,
-                            VK_IMAGE_LAYOUT_GENERAL,
-                            target_img,
-                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                            1,
-                            &blit,
-                            filter,
-                        );
-                    }
-                }
-
-                for b in borders {
+                let draw_border_blit = |b: &GpuBorderRect| {
                     let bimg = if b.focused {
                         self.border_focused.0
                     } else {
@@ -3930,6 +3892,63 @@ impl GpuKmsCompositor {
                             );
                         }
                     }
+                };
+
+                for (layer_idx, (l, img_opt)) in layers.iter().zip(resolved_imgs.iter()).enumerate()
+                {
+                    if let Some((src_img, _, is_dmabuf)) = *img_opt {
+                        if is_dmabuf {
+                            self.vk.transition_image(
+                                cmd,
+                                src_img,
+                                VK_IMAGE_LAYOUT_UNDEFINED,
+                                VK_IMAGE_LAYOUT_GENERAL,
+                                0,
+                                VK_ACCESS_TRANSFER_READ_BIT,
+                                VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                                VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                range,
+                            );
+                        }
+                        if let Some((sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1)) = clip_blit_rect(
+                            l.src_w, l.src_h, l.dst_x, l.dst_y, l.dst_w, l.dst_h, out_w, out_h,
+                        ) {
+                            let blit = VkImageBlit {
+                                src_subresource: sub_layers,
+                                src_offsets: [
+                                    VkOffset3D { x: sx0, y: sy0, z: 0 },
+                                    VkOffset3D { x: sx1, y: sy1, z: 1 },
+                                ],
+                                dst_subresource: sub_layers,
+                                dst_offsets: [
+                                    VkOffset3D { x: dx0, y: dy0, z: 0 },
+                                    VkOffset3D { x: dx1, y: dy1, z: 1 },
+                                ],
+                            };
+                            let filter =
+                                if (sx1 - sx0) == (dx1 - dx0) && (sy1 - sy0) == (dy1 - dy0) {
+                                    VK_FILTER_NEAREST
+                                } else {
+                                    VK_FILTER_LINEAR
+                                };
+                            (self.vk.fns.cmd_blit_img)(
+                                cmd,
+                                src_img,
+                                VK_IMAGE_LAYOUT_GENERAL,
+                                target_img,
+                                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                1,
+                                &blit,
+                                filter,
+                            );
+                        }
+                    }
+                    for b in borders.iter().filter(|b| b.after_layer_idx == layer_idx) {
+                        draw_border_blit(b);
+                    }
+                }
+                for b in borders.iter().filter(|b| b.after_layer_idx >= layers.len()) {
+                    draw_border_blit(b);
                 }
             }
 

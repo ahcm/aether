@@ -94,7 +94,7 @@ OPTIONS:
     -h, --help                Print this help text and exit
 
 HOTKEYS (Alt or Super; configurable via --mod-key / --super-only):
-    D / Space                 Open builtin application/command runner
+    R / Space                 Open builtin application/command runner
     Enter                     Launch aether-term
     1..9 / Left / Right       Switch workspace (+Shift moves focused window)
     Tab / J / K               Cycle window focus
@@ -434,7 +434,7 @@ fn main() -> std::io::Result<()> {
         "alt" => "Alt",
         _ => "Alt/Super",
     };
-    println!("  Hotkeys ({mod_desc}): D/Space (runner) | Enter (aether-term) | 1..9/Left/Right (workspaces, +Shift move) | Tab/J/K (focus) | H/L (resize) | Shift+H (HDR) | M (swap/next) | F (monocle) | Shift+F (fullscreen) | Q (close) | PrtSc/{mod_desc}+P (screenshot)");
+    println!("  Hotkeys ({mod_desc}): R/Space (runner) | Enter (aether-term) | 1..9/Left/Right (workspaces, +Shift move) | Tab/J/K (focus) | H/L (resize) | Shift+H (HDR) | M (swap/next) | F (monocle) | Shift+F (fullscreen) | Q (close) | PrtSc/{mod_desc}+P (screenshot)");
     println!("  Session: Ctrl+Alt+Backspace to exit | Ctrl+Alt+F1..F12 to switch VT");
 
     // Launch any user-specified startup applications (--exec <cmd>).

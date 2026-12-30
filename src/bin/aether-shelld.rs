@@ -3,7 +3,7 @@
 //! `aether-shelld`: Trusted Shell HiDPI status bar + Interactive Master-Stack/Monocle Tiling WM + Builtin Runner.
 //!
 //! Global capability-gated hotkeys (`Alt`, `Super`, or both via `--mod-key`):
-//! - `Mod+D` / `Mod+Space`: open builtin application/command runner
+//! - `Mod+R` / `Mod+Space`: open builtin application/command runner
 //! - `Mod+Enter`: launch native `aether-term` (fallbacks: `$TERMINAL`, `foot`, `aether-demo-app`)
 //! - `Mod+J` / `Mod+K` / `Mod+Tab`: cycle window focus
 //! - `Mod+H` / `Mod+L`: shrink / grow master pane (5%)
@@ -49,10 +49,10 @@ const KEY_1: u32 = 2;
 const KEY_9: u32 = 10;
 const KEY_TAB: u32 = 15;
 const KEY_Q: u32 = 16;
+const KEY_R: u32 = 19;
 const KEY_U: u32 = 22;
 const KEY_P: u32 = 25;
 const KEY_ENTER: u32 = 28;
-const KEY_D: u32 = 32;
 const KEY_F: u32 = 33;
 const KEY_H: u32 = 35;
 const KEY_J: u32 = 36;
@@ -433,7 +433,7 @@ fn main() -> std::io::Result<()> {
 
     // Register scoped global WM hotkeys using configured modifier mode (both, super-only, or alt-only).
     let wm_keys = [
-        KEY_TAB, KEY_ENTER, KEY_D, KEY_SPACE, KEY_J, KEY_K, KEY_H, KEY_L, KEY_M, KEY_F, KEY_Q,
+        KEY_TAB, KEY_ENTER, KEY_R, KEY_SPACE, KEY_J, KEY_K, KEY_H, KEY_L, KEY_M, KEY_F, KEY_Q,
         KEY_P,
     ];
     let base_mods = args.mod_key.base_mods();
@@ -738,7 +738,7 @@ fn main() -> std::io::Result<()> {
                     }
                 }
                 match keycode {
-                    KEY_D | KEY_SPACE => {
+                    KEY_R | KEY_SPACE => {
                         if let Some(l) = launcher.take() {
                             let _ = cc.destroy_surface(l.handle);
                             let _ = cc.focus_surface(lay_cap_h, tiler.focused.unwrap_or(0));
@@ -993,7 +993,7 @@ fn main() -> std::io::Result<()> {
                 format!("| W:{}{} | {} | {}", pos_tag, hdr_tag, mode, msg)
             } else if out_w >= 1200 {
                 format!(
-                    "| W:{}{} | {} {}% | {}+D:RUN  RET:TERM  1-9:WS  TAB/J/K:FOC  H/L:SIZE  M:SWAP  F:MONO  SHFT+F:FULL  SHFT+H:HDR  Q:CLOSE",
+                    "| W:{}{} | {} {}% | {}+R:RUN  RET:TERM  1-9:WS  TAB/J/K:FOC  H/L:SIZE  M:SWAP  F:MONO  SHFT+F:FULL  SHFT+H:HDR  Q:CLOSE",
                     pos_tag,
                     hdr_tag,
                     mode,
