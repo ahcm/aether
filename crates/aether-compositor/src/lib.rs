@@ -482,6 +482,8 @@ impl HeadlessCompositor {
                 GpuLayerSource::CpuPixels {
                     surface_id: sid,
                     commit_seq: l.commit_seq,
+                    buf_w: l.width,
+                    buf_h: l.height,
                     pixels: &l.pixels,
                     damage: l.last_damage,
                 }

@@ -2676,6 +2676,10 @@ pub enum GpuLayerSource<'a> {
     CpuPixels {
         surface_id: u64,
         commit_seq: u64,
+        /// Full backing pixel buffer dimensions (row stride in pixels is `buf_w`).
+        /// May exceed `GpuSceneLayer::src_w`/`src_h` while a window is clipped during resize.
+        buf_w: u32,
+        buf_h: u32,
         pixels: &'a [u32],
         damage: Option<Rect>,
     },
@@ -3206,7 +3210,7 @@ impl GpuKmsCompositor {
         let mut total_upload_bytes = 0usize;
         struct PendingUploadMeta<'a> {
             surface_id: u64,
-            src_w: u32,
+            buf_w: u32,
             pixels: &'a [u32],
             first_init: bool,
             rx: u32,
@@ -3221,16 +3225,23 @@ impl GpuKmsCompositor {
             if let GpuLayerSource::CpuPixels {
                 surface_id,
                 commit_seq,
+                buf_w,
+                buf_h,
                 pixels,
                 damage,
             } = l.source
             {
-                if l.src_w == 0 || l.src_h == 0 || pixels.len() < (l.src_w * l.src_h) as usize {
+                if buf_w == 0
+                    || buf_h == 0
+                    || l.src_w == 0
+                    || l.src_h == 0
+                    || pixels.len() < (buf_w as usize).saturating_mul(buf_h as usize)
+                {
                     continue;
                 }
                 let mut first_init = false;
                 let needs_upload = match self.shm_cache.get(&surface_id) {
-                    Some(c) if c.width == l.src_w && c.height == l.src_h => {
+                    Some(c) if c.width == buf_w && c.height == buf_h => {
                         c.commit_seq != commit_seq
                     }
                     _ => {
@@ -3241,8 +3252,8 @@ impl GpuKmsCompositor {
                             self.vk.destroy_imported_image(old.image, old.mem);
                         }
                         let (img, mem) = self.vk.create_2d_image(
-                            l.src_w,
-                            l.src_h,
+                            buf_w,
+                            buf_h,
                             VK_IMAGE_USAGE_TRANSFER_DST_BIT
                                 | VK_IMAGE_USAGE_TRANSFER_SRC_BIT
                                 | VK_IMAGE_USAGE_SAMPLED_BIT,
@@ -3257,8 +3268,8 @@ impl GpuKmsCompositor {
                         self.shm_cache.insert(
                             surface_id,
                             CachedShmTexture {
-                                width: l.src_w,
-                                height: l.src_h,
+                                width: buf_w,
+                                height: buf_h,
                                 commit_seq: 0,
                                 image: img,
                                 mem,
@@ -3272,33 +3283,33 @@ impl GpuKmsCompositor {
                 if needs_upload {
                     let (rx, ry, rw, rh) = if !first_init {
                         if let Some(d) = damage {
-                            let x0 = d.x.clamp(0, l.src_w as i32) as u32;
-                            let y0 = d.y.clamp(0, l.src_h as i32) as u32;
+                            let x0 = d.x.clamp(0, buf_w as i32) as u32;
+                            let y0 = d.y.clamp(0, buf_h as i32) as u32;
                             let x1 = d
                                 .x
                                 .saturating_add(d.width as i32)
-                                .clamp(0, l.src_w as i32) as u32;
+                                .clamp(0, buf_w as i32) as u32;
                             let y1 = d
                                 .y
                                 .saturating_add(d.height as i32)
-                                .clamp(0, l.src_h as i32) as u32;
+                                .clamp(0, buf_h as i32) as u32;
                             if x1 > x0 && y1 > y0 {
                                 (x0, y0, x1 - x0, y1 - y0)
                             } else {
-                                (0, 0, l.src_w, l.src_h)
+                                (0, 0, buf_w, buf_h)
                             }
                         } else {
-                            (0, 0, l.src_w, l.src_h)
+                            (0, 0, buf_w, buf_h)
                         }
                     } else {
-                        (0, 0, l.src_w, l.src_h)
+                        (0, 0, buf_w, buf_h)
                     };
                     let bytes = (rw as usize) * (rh as usize) * 4;
                     let aligned_off = (total_upload_bytes + 15) & !15;
                     total_upload_bytes = aligned_off + bytes;
                     pending_meta.push(PendingUploadMeta {
                         surface_id,
-                        src_w: l.src_w,
+                        buf_w,
                         pixels,
                         first_init,
                         rx,
@@ -3318,12 +3329,12 @@ impl GpuKmsCompositor {
             self.ensure_upload_staging(total_upload_bytes)?;
             for m in pending_meta {
                 let row_bytes = (m.rw as usize) * 4;
-                let full_w = m.src_w as usize;
+                let full_w = m.buf_w as usize;
                 let rx_us = m.rx as usize;
                 let ry_us = m.ry as usize;
                 let rh_us = m.rh as usize;
                 unsafe {
-                    if rx_us == 0 && m.rw == m.src_w {
+                    if rx_us == 0 && m.rw == m.buf_w {
                         ptr::copy_nonoverlapping(
                             m.pixels[ry_us * full_w..].as_ptr().cast::<u8>(),
                             self.upload_ptr.add(m.buf_offset),
@@ -3368,7 +3379,7 @@ impl GpuKmsCompositor {
 
         // 3. Import GPU DMA-BUF layers directly in VRAM (zero CPU readback).
         let mut imported_dmabufs: Vec<(VkImage, VkDeviceMemory, VkImageView)> = Vec::new();
-        let mut resolved_imgs: Vec<Option<(VkImage, VkImageView, bool)>> =
+        let mut resolved_imgs: Vec<Option<(VkImage, VkImageView, bool, u32, u32)>> =
             Vec::with_capacity(layers.len());
         let cleanup_imported = |vk: &VulkanDevice, list: Vec<(VkImage, VkDeviceMemory, VkImageView)>| {
             for (img, mem, view) in list {
@@ -3416,7 +3427,7 @@ impl GpuKmsCompositor {
                                 0
                             };
                             imported_dmabufs.push((img, mem, view));
-                            resolved_imgs.push(Some((img, view, true)));
+                            resolved_imgs.push(Some((img, view, true, desc.width, desc.height)));
                         }
                         Err(e) => {
                             cleanup_imported(&self.vk, imported_dmabufs);
@@ -3428,7 +3439,7 @@ impl GpuKmsCompositor {
                     let img = self
                         .shm_cache
                         .get(surface_id)
-                        .map(|c| (c.image, c.view, false));
+                        .map(|c| (c.image, c.view, false, c.width, c.height));
                     resolved_imgs.push(img);
                 }
             }
@@ -3712,7 +3723,7 @@ impl GpuKmsCompositor {
 
                 for (layer_idx, (l, img_opt)) in layers.iter().zip(resolved_imgs.iter()).enumerate()
                 {
-                    if let Some((src_img, src_view, is_dmabuf)) = *img_opt {
+                    if let Some((src_img, src_view, is_dmabuf, tex_w, tex_h)) = *img_opt {
                         if src_view != 0 {
                             if is_dmabuf {
                                 self.vk.transition_image(
@@ -3727,13 +3738,18 @@ impl GpuKmsCompositor {
                                     range,
                                 );
                             }
+                            let crop_w = l.src_w.min(tex_w);
+                            let crop_h = l.src_h.min(tex_h);
                             if let Some((sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1)) = clip_blit_rect(
-                                l.src_w, l.src_h, l.dst_x, l.dst_y, l.dst_w, l.dst_h, out_w, out_h,
+                                crop_w, crop_h, l.dst_x, l.dst_y, l.dst_w, l.dst_h, out_w, out_h,
                             ) {
                                 let dw = dx1 - dx0;
                                 let dh = dy1 - dy0;
-                                let sw_f = l.src_w.max(1) as f32;
-                                let sh_f = l.src_h.max(1) as f32;
+                                // Normalize UVs by the full backing VkImage extent (`tex_w`/`tex_h`),
+                                // not the cropped `src_w`/`src_h`, so tile-clipped buffers crop cleanly
+                                // instead of squishing horizontally/vertically.
+                                let tw_f = tex_w.max(1) as f32;
+                                let th_f = tex_h.max(1) as f32;
                                 let sampler = if (sx1 - sx0) == dw && (sy1 - sy0) == dh {
                                     comp.sampler_nearest
                                 } else {
@@ -3742,10 +3758,10 @@ impl GpuKmsCompositor {
                                 let pc = HdrComputePushConstants {
                                     dst_origin: [dx0, dy0],
                                     dst_size: [dw, dh],
-                                    uv_origin: [sx0 as f32 / sw_f, sy0 as f32 / sh_f],
+                                    uv_origin: [sx0 as f32 / tw_f, sy0 as f32 / th_f],
                                     uv_step: [
-                                        (sx1 - sx0) as f32 / (sw_f * dw as f32),
-                                        (sy1 - sy0) as f32 / (sh_f * dh as f32),
+                                        (sx1 - sx0) as f32 / (tw_f * dw as f32),
+                                        (sy1 - sy0) as f32 / (th_f * dh as f32),
                                     ],
                                     src_cs: l.color.color_space as u32,
                                     dst_cs: dst_cs_u32,
@@ -3896,7 +3912,7 @@ impl GpuKmsCompositor {
 
                 for (layer_idx, (l, img_opt)) in layers.iter().zip(resolved_imgs.iter()).enumerate()
                 {
-                    if let Some((src_img, _, is_dmabuf)) = *img_opt {
+                    if let Some((src_img, _, is_dmabuf, tex_w, tex_h)) = *img_opt {
                         if is_dmabuf {
                             self.vk.transition_image(
                                 cmd,
@@ -3910,8 +3926,10 @@ impl GpuKmsCompositor {
                                 range,
                             );
                         }
+                        let crop_w = l.src_w.min(tex_w);
+                        let crop_h = l.src_h.min(tex_h);
                         if let Some((sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1)) = clip_blit_rect(
-                            l.src_w, l.src_h, l.dst_x, l.dst_y, l.dst_w, l.dst_h, out_w, out_h,
+                            crop_w, crop_h, l.dst_x, l.dst_y, l.dst_w, l.dst_h, out_w, out_h,
                         ) {
                             let blit = VkImageBlit {
                                 src_subresource: sub_layers,

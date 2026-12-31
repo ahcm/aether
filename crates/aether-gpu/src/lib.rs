@@ -373,6 +373,8 @@ mod tests {
                 source: GpuLayerSource::CpuPixels {
                     surface_id: 1,
                     commit_seq: 1,
+                    buf_w: 32,
+                    buf_h: 32,
                     pixels: &shm_hdr,
                     damage: None,
                 },
@@ -384,15 +386,17 @@ mod tests {
                 opaque: true,
             },
             GpuSceneLayer {
-                src_w: 32,
+                src_w: 16,
                 src_h: 32,
                 dst_x: 16,
                 dst_y: 16,
-                dst_w: 32,
+                dst_w: 16,
                 dst_h: 32,
                 source: GpuLayerSource::CpuPixels {
                     surface_id: 2,
                     commit_seq: 1,
+                    buf_w: 32,
+                    buf_h: 32,
                     pixels: &shm_alpha,
                     damage: None,
                 },
