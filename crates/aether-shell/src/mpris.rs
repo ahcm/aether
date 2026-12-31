@@ -179,7 +179,7 @@ fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
-fn hex_encode_ascii(s: &str) -> String {
+pub(crate) fn hex_encode_ascii(s: &str) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(s.len() * 2);
     for &b in s.as_bytes() {
@@ -189,7 +189,7 @@ fn hex_encode_ascii(s: &str) -> String {
     out
 }
 
-fn current_uid_string() -> Option<String> {
+pub(crate) fn current_uid_string() -> Option<String> {
     let status = fs::read_to_string("/proc/self/status").ok()?;
     for line in status.lines() {
         if let Some(rest) = line.strip_prefix("Uid:") {
@@ -202,7 +202,7 @@ fn current_uid_string() -> Option<String> {
     None
 }
 
-fn resolve_session_bus_path() -> Option<PathBuf> {
+pub(crate) fn resolve_session_bus_path() -> Option<PathBuf> {
     if let Ok(addr) = env::var("DBUS_SESSION_BUS_ADDRESS") {
         if let Some(p) = parse_dbus_unix_path(&addr) {
             if p.exists() {
@@ -374,26 +374,26 @@ impl DbusConn {
     }
 }
 
-fn pad_to(buf: &mut Vec<u8>, align: usize) {
+pub(crate) fn pad_to(buf: &mut Vec<u8>, align: usize) {
     let rem = buf.len() % align;
     if rem != 0 {
         buf.resize(buf.len() + (align - rem), 0);
     }
 }
 
-fn align_up(off: usize, align: usize) -> usize {
+pub(crate) fn align_up(off: usize, align: usize) -> usize {
     let rem = off % align;
     if rem == 0 { off } else { off + (align - rem) }
 }
 
-fn put_dbus_str(buf: &mut Vec<u8>, s: &str) {
+pub(crate) fn put_dbus_str(buf: &mut Vec<u8>, s: &str) {
     pad_to(buf, 4);
     buf.extend_from_slice(&(s.len() as u32).to_le_bytes());
     buf.extend_from_slice(s.as_bytes());
     buf.push(0);
 }
 
-fn put_header_field_str(buf: &mut Vec<u8>, code: u8, sig_char: u8, val: &str) {
+pub(crate) fn put_header_field_str(buf: &mut Vec<u8>, code: u8, sig_char: u8, val: &str) {
     pad_to(buf, 8);
     buf.push(code);
     buf.push(1);
@@ -402,7 +402,7 @@ fn put_header_field_str(buf: &mut Vec<u8>, code: u8, sig_char: u8, val: &str) {
     put_dbus_str(buf, val);
 }
 
-fn put_header_field_sig(buf: &mut Vec<u8>, val: &str) {
+pub(crate) fn put_header_field_sig(buf: &mut Vec<u8>, val: &str) {
     pad_to(buf, 8);
     buf.push(FIELD_SIGNATURE);
     buf.push(1);
@@ -458,7 +458,7 @@ struct DecodedMsg {
     body: Vec<u8>,
 }
 
-fn read_u32_endian(bytes: &[u8], off: usize, le: bool) -> io::Result<u32> {
+pub(crate) fn read_u32_endian(bytes: &[u8], off: usize, le: bool) -> io::Result<u32> {
     let slice = bytes
         .get(off..off + 4)
         .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "truncated u32"))?;

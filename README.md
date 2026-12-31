@@ -38,7 +38,7 @@ Run any binary with `--help` for its full option list.
 | `aether-session` | Orchestrates a complete desktop session (`compositord`, `brokerd`, `shelld`, `wayland-bridge`) |
 | `aether-compositord` | Data-plane compositor daemon (headless or `--kms /dev/dri/card0`) |
 | `aether-brokerd` | Control-plane capability policy broker daemon |
-| `aether-shelld` | Trusted HiDPI status bar, tiling WM, global hotkeys, screenshots |
+| `aether-shelld` | Trusted HiDPI status bar, tiling WM, global hotkeys, builtin runner, MPRIS2/volume control, native `org.freedesktop.Notifications` toast overlay, screenshots |
 | `aether-wayland-bridge` | Isolated Wayland compatibility bridge and rootless Xwayland XWM |
 | `aether-term` | Native HiDPI PTY terminal emulator (zero Wayland overhead) |
 | `aether-demo-app` | Minimal interactive native Aether client |

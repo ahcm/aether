@@ -33,10 +33,11 @@ use aether_input::{
     MOD_ANY, MOD_CTRL, MOD_SHIFT, MOD_SUPER,
 };
 use aether_shell::{
-    LauncherState, MasterStackTiler, MprisCommand, VolumeAction, WORKSPACE_COUNT,
-    apply_volume_action, discover_entries, encode_argb8888_png, hit_test_launcher_row,
-    launcher_geometry, query_volume_status, render_launcher, render_status_bar_full,
-    send_mpris_command,
+    LauncherState, MasterStackTiler, MprisCommand, NotifEvent, NotificationQueue,
+    NotificationServer, ToastStackLayout, VolumeAction, WORKSPACE_COUNT, apply_volume_action,
+    compute_toast_layout, discover_entries, encode_argb8888_png, hit_test_launcher_row,
+    hit_test_toast, launcher_geometry, query_volume_status, render_launcher, render_notifications,
+    render_status_bar_full, send_mpris_command,
 };
 use aether_term::{KeyboardLayout, evdev_key_to_ansi_layout};
 use aether_wire::{
@@ -560,6 +561,18 @@ fn main() -> std::io::Result<()> {
     let mut status_notice: Option<(String, Instant)> = None;
     let mut held_vol_key: Option<(u32, Instant)> = None;
     let mut launcher: Option<ActiveLauncher> = None;
+    let notif_server = match NotificationServer::start() {
+        Ok(srv) => {
+            eprintln!("aether-shelld: notifications service active (org.freedesktop.Notifications)");
+            Some(srv)
+        }
+        Err(e) => {
+            eprintln!("aether-shelld: notifications service unavailable ({e})");
+            None
+        }
+    };
+    let mut notif_queue = NotificationQueue::new();
+    let mut toast_surface: Option<(Handle, u64, ToastStackLayout, i32)> = None;
     let mut cached_vol = query_volume_status();
     let mut cached_clock = format_local_datetime();
     let mut last_vol_poll = Instant::now();
@@ -582,6 +595,36 @@ fn main() -> std::io::Result<()> {
         let mut layout_dirty = false;
         while let Ok(Some(deliv)) = cc.poll_input() {
             if deliv.hotkey_cap_handle.is_none() {
+                // Click on a visible notification toast card dismisses it immediately.
+                if let Some((_, toast_sid, ref layout, ref mut last_ty)) = toast_surface {
+                    if deliv.target_surface_id == toast_sid {
+                        match deliv.event {
+                            InputEvent::PointerMove { y, .. } => {
+                                *last_ty = y;
+                            }
+                            InputEvent::PointerButton {
+                                button,
+                                pressed: true,
+                            } if button == u32::from(BTN_LEFT) => {
+                                if let Some(idx) = hit_test_toast(layout, *last_ty) {
+                                    if let Some(id) = notif_queue.dismiss_index(idx) {
+                                        if let Some(ref srv) = notif_server {
+                                            srv.notify_closed(id, 2);
+                                        }
+                                        if launcher.is_none() {
+                                            let _ = cc.focus_surface(
+                                                lay_cap_h,
+                                                tiler.focused.unwrap_or(0),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                        continue;
+                    }
+                }
                 // Direct input delivered to the active builtin launcher overlay.
                 let mut close_launcher = false;
                 let mut run_cmd: Option<(String, String)> = None;
@@ -949,6 +992,77 @@ fn main() -> std::io::Result<()> {
         if let Some(ref mut l) = launcher {
             if l.dirty {
                 let _ = commit_launcher(&mut cc, l, tiler.scale);
+            }
+        }
+
+        // Poll org.freedesktop.Notifications D-Bus events, expire old toasts, and update overlay.
+        let now_notif = Instant::now();
+        notif_queue.set_fullscreen(tiler.fullscreen, now_notif);
+        if let Some(ref srv) = notif_server {
+            for ev in srv.poll_events() {
+                match ev {
+                    NotifEvent::Show(n) => notif_queue.push(n, tiler.fullscreen, now_notif),
+                    NotifEvent::Close(id) => {
+                        notif_queue.close_by_id(id);
+                    }
+                }
+            }
+            for expired_id in notif_queue.expire(now_notif) {
+                srv.notify_closed(expired_id, 1);
+            }
+        }
+        if notif_queue.dirty {
+            notif_queue.dirty = false;
+            if let Some(layout) =
+                compute_toast_layout(notif_queue.visible(), out_w, out_h, bar_h, tiler.scale)
+            {
+                let created = if let Some((h, sid, ref mut prev_lay, _)) = toast_surface {
+                    *prev_lay = layout.clone();
+                    Some((h, sid))
+                } else if let Ok((h, sid)) = cc.create_surface(surf_cap_h, bar_stratum.0) {
+                    toast_surface = Some((h, sid, layout.clone(), -1));
+                    Some((h, sid))
+                } else {
+                    None
+                };
+                if let Some((th, _)) = created {
+                    if let Ok(shm) =
+                        ShmMemfd::create((layout.width as usize) * (layout.height as usize) * 4)
+                    {
+                        if let Ok(mut map) = shm.map_mut() {
+                            render_notifications(
+                                notif_queue.visible(),
+                                &layout,
+                                tiler.scale,
+                                map.as_mut_slice(),
+                            );
+                        }
+                        let _ = cc.commit_surface(CommitParams {
+                            surface_handle: th,
+                            width: layout.width,
+                            height: layout.height,
+                            stride: layout.width * 4,
+                            pos_x: layout.pos_x,
+                            pos_y: layout.pos_y,
+                            damage: Rect {
+                                x: 0,
+                                y: 0,
+                                width: layout.width,
+                                height: layout.height,
+                            },
+                            clip: None,
+                            transform: Transform2D::default(),
+                            color: ColorMeta::default(),
+                            protection: ProtectionFlags::default(),
+                            semantics: Vec::new(),
+                            buffer: Some(&shm),
+                            acquire_fence: None,
+                            release_fence: None,
+                        });
+                    }
+                }
+            } else if let Some((th, _, _, _)) = toast_surface.take() {
+                let _ = cc.destroy_surface(th);
             }
         }
 

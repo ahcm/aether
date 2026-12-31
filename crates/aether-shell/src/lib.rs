@@ -12,6 +12,7 @@ use aether_wire::{Rect, Stratum, SurfaceInfo};
 pub mod audio;
 pub mod launcher;
 pub mod mpris;
+pub mod notifications;
 pub mod png;
 pub use audio::{VolumeAction, apply_volume_action, query_volume_status};
 pub use launcher::{
@@ -19,6 +20,10 @@ pub use launcher::{
     render_launcher,
 };
 pub use mpris::{MprisCommand, send_mpris_command};
+pub use notifications::{
+    NotifEvent, Notification, NotificationQueue, NotificationServer, ToastStackLayout, Urgency,
+    compute_toast_layout, hit_test_toast, render_notifications,
+};
 pub use png::encode_argb8888_png;
 
 pub const WORKSPACE_COUNT: usize = 9;

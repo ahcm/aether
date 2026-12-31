@@ -56,6 +56,31 @@ fn x11_lock_is_stale(lock_path: &Path) -> bool {
     pid == 0 || !Path::new(&format!("/proc/{pid}")).exists()
 }
 
+fn resolve_dbus_session_address(xdg_runtime_dir: &Path) -> Option<String> {
+    if let Ok(addr) = env::var("DBUS_SESSION_BUS_ADDRESS") {
+        if !addr.is_empty() {
+            return Some(addr);
+        }
+    }
+    let bus_in_xdg = xdg_runtime_dir.join("bus");
+    if bus_in_xdg.exists() {
+        return Some(format!("unix:path={}", bus_in_xdg.display()));
+    }
+    if let Ok(status) = fs::read_to_string("/proc/self/status") {
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("Uid:") {
+                if let Some(uid) = rest.split_whitespace().next() {
+                    let p = PathBuf::from(format!("/run/user/{uid}/bus"));
+                    if p.exists() {
+                        return Some(format!("unix:path={}", p.display()));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 fn find_free_x11_display() -> Option<String> {
     for n in 1..=128u32 {
         let sock = PathBuf::from(format!("/tmp/.X11-unix/X{n}"));
@@ -362,6 +387,7 @@ fn main() -> std::io::Result<()> {
     } else {
         None
     };
+    let dbus_addr = resolve_dbus_session_address(&app_xdg_runtime_dir);
 
     // 3. Trusted Shell + Master-Stack Tiling WM + Hotkey Launcher (Alt+Enter / Super+Enter).
     let mut shell_cmd = Command::new(sibling_bin("aether-shelld"));
@@ -385,6 +411,9 @@ fn main() -> std::io::Result<()> {
         .env("XKB_DEFAULT_OPTIONS", &kb_options);
     if let Some(ref disp) = x11_display {
         shell_cmd.env("DISPLAY", disp);
+    }
+    if let Some(ref addr) = dbus_addr {
+        shell_cmd.env("DBUS_SESSION_BUS_ADDRESS", addr);
     }
     if let Some(ref f) = term_font {
         shell_cmd.env("AETHER_TERM_FONT", f);
@@ -433,6 +462,9 @@ fn main() -> std::io::Result<()> {
     if let Some(ref disp) = x11_display {
         println!("  DISPLAY={disp} (rootless Xwayland)");
     }
+    if let Some(ref addr) = dbus_addr {
+        println!("  DBUS_SESSION_BUS_ADDRESS={addr}");
+    }
     println!(
         "  Keyboard: layout={} variant={}",
         kb_layout,
@@ -478,6 +510,9 @@ fn main() -> std::io::Result<()> {
                 .env("XKB_DEFAULT_OPTIONS", &kb_options);
             if let Some(ref disp) = x11_display {
                 exec_cmd.env("DISPLAY", disp);
+            }
+            if let Some(ref addr) = dbus_addr {
+                exec_cmd.env("DBUS_SESSION_BUS_ADDRESS", addr);
             }
             if let Some(ref f) = term_font {
                 exec_cmd.env("AETHER_TERM_FONT", f);
