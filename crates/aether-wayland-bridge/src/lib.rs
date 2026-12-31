@@ -1278,8 +1278,17 @@ impl WaylandClientSession {
             }
         }
 
-        // Propagate compositor tiling resizes, focus transitions, HDR mode toggles, and WM close requests at ~12.5Hz.
-        if self.last_layout_poll.elapsed() >= std::time::Duration::from_millis(80) {
+        // Propagate compositor tiling resizes, focus transitions, HDR mode toggles, and WM close requests.
+        // Poll faster while a newly mapped toplevel is waiting for its first WM tile rect.
+        let has_unplaced_toplevel = self.surfaces.values().any(|s| {
+            s.is_managed_toplevel() && s.aether_handle.is_some() && s.last_tile_size.is_none()
+        });
+        let layout_poll_interval = if has_unplaced_toplevel {
+            std::time::Duration::from_millis(15)
+        } else {
+            std::time::Duration::from_millis(80)
+        };
+        if self.last_layout_poll.elapsed() >= layout_poll_interval {
             self.last_layout_poll = Instant::now();
             if let Ok((hdr_on, hdr_nits)) = self.aether_cc.get_hdr_state() {
                 if hdr_on != self.hdr_preferred || (hdr_on && hdr_nits != self.hdr_max_nits) {

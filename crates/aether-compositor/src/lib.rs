@@ -129,6 +129,8 @@ struct ClientConn {
     rep_ring: Option<ShmRingProducer>,
     /// Activated hotkey capabilities owned by this connection: (cap_id, handle, keycode, modifiers).
     hotkeys: Vec<(CapabilityId, Handle, u32, u16)>,
+    /// Active `LayoutControl` capability id when this connection acts as a tiling WM.
+    layout_cap: Option<CapabilityId>,
     input_queue: VecDeque<DeliveredInput>,
 }
 
@@ -870,9 +872,13 @@ impl HeadlessCompositor {
             width: out_w,
             height: out_h,
         };
+        let layout_wm_active = self.has_active_layout_controller();
         let mut visible_root_normal = 0usize;
         let mut covers_output = false;
         for (&sid, s) in &self.surfaces {
+            if !self.surface_is_placed(sid, layout_wm_active) {
+                continue;
+            }
             let Some(ref l) = s.committed else {
                 continue;
             };
@@ -927,6 +933,7 @@ impl HeadlessCompositor {
             req_ring: None,
             rep_ring: None,
             hotkeys: Vec::new(),
+            layout_cap: None,
             input_queue: VecDeque::new(),
         });
         Ok(())
@@ -1352,11 +1359,33 @@ impl HeadlessCompositor {
         clip
     }
 
+    /// Returns true while a connected client holds an active `LayoutControl` capability (e.g.
+    /// `aether-shelld`). While active, newly committed `Normal` root surfaces wait for their first
+    /// `SetSurfaceLayout` tile rect before rendering so they never flash at `(0, 0)`.
+    fn has_active_layout_controller(&self) -> bool {
+        self.conns.iter().any(|conn| {
+            conn.layout_cap
+                .is_some_and(|cid| self.grants.contains_key(&cid))
+        })
+    }
+
+    fn surface_is_placed(&self, surface_id: u64, layout_wm_active: bool) -> bool {
+        if !layout_wm_active {
+            return true;
+        }
+        let root_id = self.root_surface_id(surface_id);
+        match self.surfaces.get(&root_id) {
+            Some(root) if root.stratum == Stratum::Normal => root.layout_override.is_some(),
+            _ => true,
+        }
+    }
+
     fn sorted_render_order(&self) -> Vec<(Stratum, u64)> {
+        let layout_wm_active = self.has_active_layout_controller();
         let mut order: Vec<(Stratum, u64, i32, u64)> = self
             .surfaces
             .values()
-            .filter(|s| s.committed.is_some())
+            .filter(|s| s.committed.is_some() && self.surface_is_placed(s.id, layout_wm_active))
             .map(|s| {
                 let root = self.root_surface_id(s.id);
                 let rel_z = if s.parent.is_none() {
@@ -1420,6 +1449,7 @@ impl HeadlessCompositor {
                             req_ring: None,
                             rep_ring: None,
                             hotkeys: Vec::new(),
+                            layout_cap: None,
                             input_queue: VecDeque::new(),
                         });
                     }
@@ -1515,6 +1545,9 @@ impl HeadlessCompositor {
 
         for idx in disconnected.into_iter().rev() {
             let conn = self.conns.swap_remove(idx);
+            if conn.layout_cap.is_some() {
+                self.damage_all();
+            }
             if let Some(id) = conn.identity {
                 let before = self.surfaces.len();
                 self.surfaces.retain(|_, s| s.owner != id);
@@ -2460,6 +2493,8 @@ impl HeadlessCompositor {
                             self.conns[conn_idx]
                                 .hotkeys
                                 .push((cap_id, handle, keycode, modifiers));
+                        } else if scope == CapabilityScope::LayoutControl {
+                            self.conns[conn_idx].layout_cap = Some(cap_id);
                         }
                         (CompositorMsg::CapabilityActivated { handle }, Vec::new())
                     }
@@ -4303,6 +4338,7 @@ mod tests {
             handles: HandleTable::new(64),
             surface_count: 0,
             hotkeys: Vec::new(),
+            layout_cap: None,
             input_queue: VecDeque::new(),
             req_ring: None,
             rep_ring: None,
@@ -4429,5 +4465,84 @@ mod tests {
             }
         );
         assert!(comp.conns[2].input_queue.is_empty());
+    }
+
+    #[test]
+    fn unplaced_normal_surface_waits_for_layout_when_wm_active() {
+        let mut comp =
+            HeadlessCompositor::new(CompositorConfig::headless(640, 480), None, None).unwrap();
+        let app_id = IdentityId(1);
+        let shell_id = IdentityId(2);
+
+        let mut shell_conn = make_test_conn(shell_id);
+        let lay_cap = CapabilityId(42);
+        comp.grants.insert(
+            lay_cap,
+            CapabilityGrant {
+                cap_id: lay_cap,
+                identity: shell_id,
+                scope: CapabilityScope::LayoutControl,
+                activation_token: [7u8; 16],
+                expires_at_frame: 0,
+            },
+        );
+        shell_conn.layout_cap = Some(lay_cap);
+        comp.conns.push(make_test_conn(app_id));
+        comp.conns.push(shell_conn);
+
+        let make_committed = |id, owner, stratum| {
+            let mut s = make_dummy_surface(id, owner);
+            s.stratum = stratum;
+            s.committed = Some(LatchedSurface {
+                commit_seq: 1,
+                width: 64,
+                height: 64,
+                stride: 64 * 4,
+                pos_x: 0,
+                pos_y: 0,
+                clip: None,
+                transform: Transform2D::default(),
+                buffer_format: BufferFormatMeta::default(),
+                color: ColorMeta::default(),
+                protection: ProtectionFlags::default(),
+                semantics: Vec::new(),
+                opaque: true,
+                pixels: vec![0xFF22_88EE; 64 * 64],
+                pixels_valid: true,
+                last_damage: None,
+                scanout_buffer: None,
+                is_dmabuf: false,
+                pending_release_fence: None,
+            });
+            s
+        };
+        comp.surfaces
+            .insert(1, make_committed(1, app_id, Stratum::Normal));
+        comp.surfaces
+            .insert(2, make_committed(2, shell_id, Stratum::Overlay));
+
+        // While LayoutControl WM is active, unplaced Normal surface stays hidden (no (0, 0) flash),
+        // while Overlay surface renders immediately.
+        assert_eq!(comp.sorted_render_order(), vec![(Stratum::Overlay, 2)]);
+
+        // Once WM assigns a tile rect, Normal surface enters render order at its tile.
+        comp.surfaces.get_mut(&1).unwrap().layout_override = Some(Rect {
+            x: 200,
+            y: 48,
+            width: 300,
+            height: 300,
+        });
+        assert_eq!(
+            comp.sorted_render_order(),
+            vec![(Stratum::Normal, 1), (Stratum::Overlay, 2)]
+        );
+
+        // If WM disconnects, unplaced Normal surfaces fall back to visible immediately.
+        comp.surfaces.get_mut(&1).unwrap().layout_override = None;
+        comp.conns.pop();
+        assert_eq!(
+            comp.sorted_render_order(),
+            vec![(Stratum::Normal, 1), (Stratum::Overlay, 2)]
+        );
     }
 }
