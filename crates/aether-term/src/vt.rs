@@ -81,6 +81,10 @@ enum ParserState {
     Csi,
     Osc,
     OscEsc,
+    Dcs,
+    DcsEsc,
+    StringIgnore,
+    StringIgnoreEsc,
 }
 
 fn dec_special_graphics(b: u8) -> char {
@@ -458,6 +462,13 @@ impl TerminalGrid {
                     self.osc_buf.clear();
                     self.state = ParserState::Osc;
                 }
+                b'P' => {
+                    self.osc_buf.clear();
+                    self.state = ParserState::Dcs;
+                }
+                b'X' | b'^' | b'_' => {
+                    self.state = ParserState::StringIgnore;
+                }
                 b'(' | b')' => self.state = ParserState::EscCharset(b),
                 b'*' | b'+' | b'#' => self.state = ParserState::EscIgnoreOne,
                 b'7' => {
@@ -529,6 +540,35 @@ impl TerminalGrid {
                 } else {
                     self.osc_buf.clear();
                 }
+                self.state = ParserState::Ground;
+            }
+            ParserState::Dcs => {
+                if b == 0x1B {
+                    self.state = ParserState::DcsEsc;
+                } else if b == 0x18 || b == 0x1A {
+                    self.osc_buf.clear();
+                    self.state = ParserState::Ground;
+                } else if self.osc_buf.len() < 256 {
+                    self.osc_buf.push(b);
+                }
+            }
+            ParserState::DcsEsc => {
+                if b == b'\\' {
+                    let seq = std::mem::take(&mut self.osc_buf);
+                    self.dispatch_dcs(&seq);
+                } else {
+                    self.osc_buf.clear();
+                }
+                self.state = ParserState::Ground;
+            }
+            ParserState::StringIgnore => {
+                if b == 0x1B {
+                    self.state = ParserState::StringIgnoreEsc;
+                } else if b == 0x18 || b == 0x1A {
+                    self.state = ParserState::Ground;
+                }
+            }
+            ParserState::StringIgnoreEsc => {
                 self.state = ParserState::Ground;
             }
         }
@@ -621,6 +661,16 @@ impl TerminalGrid {
         for r in top..(top + n) {
             let off = r * self.cols;
             self.cells[off..off + self.cols].fill(blank);
+        }
+    }
+
+    fn dispatch_dcs(&mut self, raw: &[u8]) {
+        if raw.starts_with(b"+q") {
+            // XTGETTCAP query (e.g. nvim `ESC P +q4D73 ESC \`): reply unsupported immediately.
+            self.replies.extend_from_slice(b"\x1bP0+r\x1b\\");
+        } else if raw.starts_with(b"$q") {
+            // DECRQSS query: reply invalid/unsupported immediately.
+            self.replies.extend_from_slice(b"\x1bP0$r\x1b\\");
         }
     }
 
@@ -1453,12 +1503,14 @@ mod tests {
         grid.feed(b"\r\n\x1b)0\x0eqq\x0fq");
         assert_eq!(grid.row_text(3), "──q");
 
-        // Neovim OSC 10/11 background/foreground queries, CSI ? 996 n color scheme DSR, DA1/DA2.
-        grid.feed(b"\x1b]11;?\x07\x1b]10;?\x1b\\\x1b[?996n\x1b[c\x1b[>c\x1b[5n");
+        // Neovim OSC 10/11 background/foreground queries, CSI ? 996 n color scheme DSR, DA1/DA2,
+        // and DCS XTGETTCAP (+q4D73) + APC strings (must not render raw text onto the grid).
+        grid.feed(b"\x1b]11;?\x07\x1b]10;?\x1b\\\x1b[?996n\x1b[c\x1b[>c\x1b[5n\x1bP+q4D73\x1b\\\x1b_Gi=1\x1b\\");
+        assert_eq!(grid.row_text(3), "──q");
         let rep = String::from_utf8(grid.take_replies()).unwrap();
         assert_eq!(
             rep,
-            "\x1b]11;rgb:0f0f/1717/2a2a\x07\x1b]10;rgb:e2e2/e8e8/f0f0\x1b\\\x1b[?997;1n\x1b[?62;22c\x1b[>1;10;0c\x1b[0n"
+            "\x1b]11;rgb:0f0f/1717/2a2a\x07\x1b]10;rgb:e2e2/e8e8/f0f0\x1b\\\x1b[?997;1n\x1b[?62;22c\x1b[>1;10;0c\x1b[0n\x1bP0+r\x1b\\"
         );
     }
 }
