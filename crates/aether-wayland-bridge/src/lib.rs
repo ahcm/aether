@@ -3866,7 +3866,7 @@ impl WaylandClientSession {
             rotation_deg: 0,
         };
 
-        let _ = self.aether_cc.commit_surface_with_format(
+        if let Err(e) = self.aether_cc.commit_surface_with_format(
             CommitParams {
                 surface_handle: aether_handle,
                 width,
@@ -3885,7 +3885,12 @@ impl WaylandClientSession {
                 release_fence: Some(&rel),
             },
             fmt_meta,
-        );
+        ) {
+            eprintln!(
+                "aether-wayland-bridge: commit_surface failed comm={} surf={wl_sid} {width}x{height} stride={stride} fmt=0x{:x} mod=0x{:x}: {e:?}",
+                self.client_comm, fmt_meta.fourcc, fmt_meta.modifier
+            );
+        }
 
         let (was_mapped, parent_wl) = if let Some(s) = self.surfaces.get_mut(&wl_sid) {
             let prev_mapped = s.mapped;

@@ -798,9 +798,8 @@ impl XwmClient {
                 &[x11_win],
             );
         }
-        if self.atoms.wm_protocols != 0 && self.atoms.wm_take_focus != 0 {
-            self.send_wm_protocol_message(x11_win, self.atoms.wm_take_focus);
-        }
+        // Do not send unsolicited WM_TAKE_FOCUS: ICCCM requires checking WM_PROTOCOLS first,
+        // and Xt clients like xterm bind all WM_PROTOCOLS ClientMessages to DeleteWindow().
         let _ = self.flush_tx();
     }
 
