@@ -76,10 +76,49 @@ impl Default for Cell {
 enum ParserState {
     Ground,
     Esc,
+    EscCharset(u8),
     EscIgnoreOne,
     Csi,
     Osc,
     OscEsc,
+}
+
+fn dec_special_graphics(b: u8) -> char {
+    match b {
+        b'`' => '◆',
+        b'a' => '▒',
+        b'f' => '°',
+        b'g' => '±',
+        b'j' => '┘',
+        b'k' => '┐',
+        b'l' => '┌',
+        b'm' => '└',
+        b'n' => '┼',
+        b'o' => '⎺',
+        b'p' => '⎻',
+        b'q' => '─',
+        b'r' => '⎼',
+        b's' => '⎽',
+        b't' => '├',
+        b'u' => '┤',
+        b'v' => '┴',
+        b'w' => '┬',
+        b'x' => '│',
+        b'y' => '≤',
+        b'z' => '≥',
+        b'{' => 'π',
+        b'|' => '≠',
+        b'}' => '£',
+        b'~' => '·',
+        _ => b as char,
+    }
+}
+
+fn format_osc_rgb(argb: u32) -> String {
+    let r = (argb >> 16) & 0xFF;
+    let g = (argb >> 8) & 0xFF;
+    let b = argb & 0xFF;
+    format!("rgb:{r:02x}{r:02x}/{g:02x}{g:02x}/{b:02x}{b:02x}")
 }
 
 pub struct TerminalGrid {
@@ -104,6 +143,10 @@ pub struct TerminalGrid {
     reverse: bool,
     state: ParserState,
     csi_buf: Vec<u8>,
+    osc_buf: Vec<u8>,
+    g0_dec_graphics: bool,
+    g1_dec_graphics: bool,
+    use_g1: bool,
     utf8_buf: [u8; 4],
     utf8_len: usize,
     utf8_need: usize,
@@ -138,6 +181,10 @@ impl TerminalGrid {
             reverse: false,
             state: ParserState::Ground,
             csi_buf: Vec::with_capacity(32),
+            osc_buf: Vec::with_capacity(64),
+            g0_dec_graphics: false,
+            g1_dec_graphics: false,
+            use_g1: false,
             utf8_buf: [0; 4],
             utf8_len: 0,
             utf8_need: 0,
@@ -368,8 +415,22 @@ impl TerminalGrid {
                             self.cur_col = self.cols - 1;
                         }
                     }
-                    0x07 | 0x00 | 0x0E | 0x0F => {}
-                    0x20..=0x7E => self.put_char(b as char),
+                    0x0E => self.use_g1 = true,
+                    0x0F => self.use_g1 = false,
+                    0x07 | 0x00 => {}
+                    0x20..=0x7E => {
+                        let dec_active = if self.use_g1 {
+                            self.g1_dec_graphics
+                        } else {
+                            self.g0_dec_graphics
+                        };
+                        let ch = if dec_active {
+                            dec_special_graphics(b)
+                        } else {
+                            b as char
+                        };
+                        self.put_char(ch);
+                    }
                     0xC0..=0xDF => {
                         self.utf8_buf[0] = b;
                         self.utf8_len = 1;
@@ -393,8 +454,12 @@ impl TerminalGrid {
                     self.csi_buf.clear();
                     self.state = ParserState::Csi;
                 }
-                b']' => self.state = ParserState::Osc,
-                b'(' | b')' | b'*' | b'+' | b'#' => self.state = ParserState::EscIgnoreOne,
+                b']' => {
+                    self.osc_buf.clear();
+                    self.state = ParserState::Osc;
+                }
+                b'(' | b')' => self.state = ParserState::EscCharset(b),
+                b'*' | b'+' | b'#' => self.state = ParserState::EscIgnoreOne,
                 b'7' => {
                     self.saved_cursor = (self.cur_col, self.cur_row);
                     self.state = ParserState::Ground;
@@ -425,6 +490,15 @@ impl TerminalGrid {
                 }
                 _ => self.state = ParserState::Ground,
             },
+            ParserState::EscCharset(slot) => {
+                let is_dec = b == b'0';
+                if slot == b'(' {
+                    self.g0_dec_graphics = is_dec;
+                } else if slot == b')' {
+                    self.g1_dec_graphics = is_dec;
+                }
+                self.state = ParserState::Ground;
+            }
             ParserState::EscIgnoreOne => {
                 self.state = ParserState::Ground;
             }
@@ -439,12 +513,22 @@ impl TerminalGrid {
             }
             ParserState::Osc => {
                 if b == 0x07 {
+                    let seq = std::mem::take(&mut self.osc_buf);
                     self.state = ParserState::Ground;
+                    self.dispatch_osc(&seq, b"\x07");
                 } else if b == 0x1B {
                     self.state = ParserState::OscEsc;
+                } else if self.osc_buf.len() < 256 {
+                    self.osc_buf.push(b);
                 }
             }
             ParserState::OscEsc => {
+                if b == b'\\' {
+                    let seq = std::mem::take(&mut self.osc_buf);
+                    self.dispatch_osc(&seq, b"\x1b\\");
+                } else {
+                    self.osc_buf.clear();
+                }
                 self.state = ParserState::Ground;
             }
         }
@@ -540,10 +624,35 @@ impl TerminalGrid {
         }
     }
 
+    fn dispatch_osc(&mut self, raw: &[u8], terminator: &[u8]) {
+        let Ok(text) = std::str::from_utf8(raw) else {
+            return;
+        };
+        let Some((code, arg)) = text.split_once(';') else {
+            return;
+        };
+        if arg != "?" {
+            return;
+        }
+        let color = match code {
+            "10" => DEFAULT_FG,
+            "11" => DEFAULT_BG,
+            "12" => CURSOR_COLOR,
+            _ => return,
+        };
+        let resp = format!("\x1b]{code};{}", format_osc_rgb(color));
+        self.replies.extend_from_slice(resp.as_bytes());
+        self.replies.extend_from_slice(terminator);
+    }
+
     fn dispatch_csi(&mut self, raw: &[u8], cmd: u8) {
         let text = std::str::from_utf8(raw).unwrap_or("");
         let private = text.starts_with('?');
-        let body = text.trim_start_matches(['?', '>', '!']);
+        let secondary = text.starts_with('>');
+        let decrqm = text.ends_with('$');
+        let body = text
+            .trim_start_matches(['?', '>', '!'])
+            .trim_end_matches('$');
         let params: Vec<usize> = if body.is_empty() {
             Vec::new()
         } else {
@@ -559,8 +668,34 @@ impl TerminalGrid {
                 .unwrap_or(def)
         };
 
+        if secondary {
+            if cmd == b'c' {
+                // DA2 secondary device attributes (VT220-compatible xterm response).
+                self.replies.extend_from_slice(b"\x1b[>1;10;0c");
+            }
+            return;
+        }
+
         if private {
             match cmd {
+                b'n' => {
+                    // CSI ? 996 n: color-scheme DSR query (1 = dark background, 2 = light).
+                    if params.first().copied() == Some(996) {
+                        self.replies.extend_from_slice(b"\x1b[?997;1n");
+                    }
+                }
+                b'p' if decrqm => {
+                    let mode = params.first().copied().unwrap_or(0);
+                    let status = match mode {
+                        1 => if self.app_cursor_keys { 1 } else { 2 },
+                        25 => if self.cursor_visible { 1 } else { 2 },
+                        47 | 1047 | 1049 => if self.alt_cells.is_some() { 1 } else { 2 },
+                        2031 => 2,
+                        _ => 0,
+                    };
+                    let resp = format!("\x1b[?{mode};{status}$y");
+                    self.replies.extend_from_slice(resp.as_bytes());
+                }
                 b'h' | b'l' => {
                     let enable = cmd == b'h';
                     for &mode in &params {
@@ -723,12 +858,20 @@ impl TerminalGrid {
                 self.cur_row = self.saved_cursor.1.min(self.rows - 1);
                 self.wrap_next = false;
             }
-            b'n' => {
-                if params.first().copied() == Some(6) {
+            b'c' => {
+                // DA1 primary device attributes (VT220 + ANSI color).
+                if params.first().copied().unwrap_or(0) == 0 {
+                    self.replies.extend_from_slice(b"\x1b[?62;22c");
+                }
+            }
+            b'n' => match params.first().copied() {
+                Some(5) => self.replies.extend_from_slice(b"\x1b[0n"),
+                Some(6) => {
                     let resp = format!("\x1b[{};{}R", self.cur_row + 1, self.cur_col + 1);
                     self.replies.extend_from_slice(resp.as_bytes());
                 }
-            }
+                _ => {}
+            },
             b'm' => self.apply_sgr(&params),
             _ => {}
         }
@@ -1296,5 +1439,26 @@ mod tests {
         grid.reset_scroll();
         grid.set_selection((0, 0), (4, 1));
         assert_eq!(grid.selected_text().as_deref(), Some("line2\nline3"));
+    }
+
+    #[test]
+    fn dec_special_graphics_and_osc_dsr_queries() {
+        let mut grid = TerminalGrid::new(20, 4);
+        // ncdu / ncurses DEC line drawing via G0 ESC(0 / ESC(B and G1 ESC)0 + SO/SI.
+        grid.feed(b"\x1b(0lqqk\r\nx  x\r\nmqqj\x1b(Bq");
+        assert_eq!(grid.row_text(0), "┌──┐");
+        assert_eq!(grid.row_text(1), "│  │");
+        assert_eq!(grid.row_text(2), "└──┘q");
+
+        grid.feed(b"\r\n\x1b)0\x0eqq\x0fq");
+        assert_eq!(grid.row_text(3), "──q");
+
+        // Neovim OSC 10/11 background/foreground queries, CSI ? 996 n color scheme DSR, DA1/DA2.
+        grid.feed(b"\x1b]11;?\x07\x1b]10;?\x1b\\\x1b[?996n\x1b[c\x1b[>c\x1b[5n");
+        let rep = String::from_utf8(grid.take_replies()).unwrap();
+        assert_eq!(
+            rep,
+            "\x1b]11;rgb:0f0f/1717/2a2a\x07\x1b]10;rgb:e2e2/e8e8/f0f0\x1b\\\x1b[?997;1n\x1b[?62;22c\x1b[>1;10;0c\x1b[0n"
+        );
     }
 }
