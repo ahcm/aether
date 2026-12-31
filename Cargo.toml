@@ -15,7 +15,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "GPL-2.0-or-later"
 repository = "https://github.com/ahcm/aether"
@@ -23,17 +23,17 @@ keywords = ["display-server", "compositor", "wayland", "kms", "linux"]
 categories = ["gui", "os::linux-apis"]
 
 [workspace.dependencies]
-aether-wire = { version = "0.1.0", path = "crates/aether-wire" }
-aether-broker = { version = "0.1.0", path = "crates/aether-broker" }
-aether-compositor = { version = "0.1.0", path = "crates/aether-compositor" }
-aether-client = { version = "0.1.0", path = "crates/aether-client" }
-aether-kms = { version = "0.1.0", path = "crates/aether-kms" }
-aether-profiles = { version = "0.1.0", path = "crates/aether-profiles" }
-aether-input = { version = "0.1.0", path = "crates/aether-input" }
-aether-shell = { version = "0.1.0", path = "crates/aether-shell" }
-aether-wayland-bridge = { version = "0.1.0", path = "crates/aether-wayland-bridge" }
-aether-gpu = { version = "0.1.0", path = "crates/aether-gpu" }
-aether-term = { version = "0.1.0", path = "crates/aether-term" }
+aether-wire = { version = "0.2.0", path = "crates/aether-wire" }
+aether-broker = { version = "0.2.0", path = "crates/aether-broker" }
+aether-compositor = { version = "0.2.0", path = "crates/aether-compositor" }
+aether-client = { version = "0.2.0", path = "crates/aether-client" }
+aether-kms = { version = "0.2.0", path = "crates/aether-kms" }
+aether-profiles = { version = "0.2.0", path = "crates/aether-profiles" }
+aether-input = { version = "0.2.0", path = "crates/aether-input" }
+aether-shell = { version = "0.2.0", path = "crates/aether-shell" }
+aether-wayland-bridge = { version = "0.2.0", path = "crates/aether-wayland-bridge" }
+aether-gpu = { version = "0.2.0", path = "crates/aether-gpu" }
+aether-term = { version = "0.2.0", path = "crates/aether-term" }
 
 [package]
 name = "aether-display"

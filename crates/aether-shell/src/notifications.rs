@@ -786,7 +786,7 @@ impl NotifDbusConn {
                     let mut body = Vec::new();
                     put_dbus_str(&mut body, "aether-shelld");
                     put_dbus_str(&mut body, "Aether");
-                    put_dbus_str(&mut body, "0.1.0");
+                    put_dbus_str(&mut body, env!("CARGO_PKG_VERSION"));
                     put_dbus_str(&mut body, "1.2");
                     let _ = self.send_method_return(dest, msg.serial, Some("ssss"), &body);
                 }
