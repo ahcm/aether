@@ -119,6 +119,7 @@ OPTIONS:
     --hdr <auto|on|off>       HDR10 BT.2020 PQ output mode (default: auto; Shift+H toggles live)
     --hdr-max-nits <NITS>     HDR10 mastering peak luminance in nits (default: 1000)
     --sdr-white-nits <NITS>   SDR reference white luminance in HDR mode (default: 203)
+    --lock-dpms-secs <SECS>   DPMS display blank timeout while locked (default: 30, 0=off)
     --evdev-auto              Auto-open and grab all readable /dev/input/event* devices
     --evdev <DEVICE>          Attach an explicit /dev/input/event* device (repeatable)
     --natural-scroll          Reverse mouse wheel direction (or set AETHER_NATURAL_SCROLL=1)
@@ -147,6 +148,7 @@ HOTKEYS (Alt or Super; configurable via --mod-key / --super-only):
     F                         Toggle monocle layout
     Shift+F                   Toggle borderless fullscreen
     Shift+H                   Toggle live KMS HDR10 output
+    Shift+L                   Lock session (PAM unix_chkpwd, OLED DPMS sleep)
     Q                         Close focused window
     PrintScreen / P           Save PNG screenshot to ~/Pictures
     Ctrl+Alt+F1..F12          Switch Linux VT
@@ -189,6 +191,9 @@ fn main() -> std::io::Result<()> {
     let mut hdr_mode: Option<String> = None;
     let mut hdr_max_nits: Option<String> = None;
     let mut sdr_white_nits: Option<String> = None;
+    let mut lock_dpms_secs: Option<String> = env::var("AETHER_LOCK_DPMS_SECS")
+        .ok()
+        .filter(|v| !v.is_empty());
     let mut term_font: Option<String> = env::var("AETHER_TERM_FONT").ok().filter(|v| !v.is_empty());
     let mut term_font_size: Option<String> = env::var("AETHER_TERM_FONT_SIZE").ok().filter(|v| !v.is_empty());
 
@@ -268,6 +273,9 @@ fn main() -> std::io::Result<()> {
             "--sdr-white-nits" => {
                 sdr_white_nits = args.next();
             }
+            "--lock-dpms-secs" => {
+                lock_dpms_secs = args.next();
+            }
             "--term-font" => {
                 term_font = args.next();
             }
@@ -337,6 +345,9 @@ fn main() -> std::io::Result<()> {
     }
     if let Some(ref white) = sdr_white_nits {
         comp_cmd.args(["--sdr-white-nits", white]);
+    }
+    if let Some(ref secs) = lock_dpms_secs {
+        comp_cmd.args(["--lock-dpms-secs", secs]);
     }
     for dev in &evdev_devs {
         comp_cmd.args(["--evdev", dev]);
@@ -485,7 +496,7 @@ fn main() -> std::io::Result<()> {
         "alt" => "Alt",
         _ => "Alt/Super",
     };
-    println!("  Hotkeys ({mod_desc}): R/Space (runner) | Enter (aether-term) | 1..9/Left/Right (workspaces, +Shift move) | Tab/J/K (focus) | H/L (resize) | Shift+H (HDR) | M (swap/next) | F (monocle) | Shift+F (fullscreen) | Q (close) | PrtSc/{mod_desc}+P (screenshot)");
+    println!("  Hotkeys ({mod_desc}): R/Space (runner) | Enter (aether-term) | 1..9/Left/Right (workspaces, +Shift move) | Tab/J/K (focus) | H/L (resize) | Shift+H (HDR) | Shift+L (lock) | M (swap/next) | F (monocle) | Shift+F (fullscreen) | Q (close) | PrtSc/{mod_desc}+P (screenshot)");
     println!("  Session: Ctrl+Alt+Backspace to exit | Ctrl+Alt+F1..F12 to switch VT");
 
     // Launch any user-specified startup applications (--exec <cmd>).

@@ -67,6 +67,7 @@ pub struct KmsScanoutSink {
     colorspace_default: Option<u64>,
     max_bpc_prop_id: Option<u32>,
     dpms_prop_id: Option<u32>,
+    dpms_off: bool,
     link_status_prop_id: Option<u32>,
     hdr_blob_id: Option<u32>,
     hdr_enabled: bool,
@@ -320,6 +321,7 @@ impl KmsScanoutSink {
             colorspace_default,
             max_bpc_prop_id,
             dpms_prop_id,
+            dpms_off: false,
             link_status_prop_id,
             hdr_blob_id: None,
             hdr_enabled: false,
@@ -1110,10 +1112,82 @@ impl KmsScanoutSink {
         }
     }
 
+    /// Returns true while the connector is powered down via `DRM_MODE_DPMS_OFF`.
+    pub fn is_dpms_off(&self) -> bool {
+        self.dpms_off
+    }
+
+    /// Powers off the display panel (`DRM_MODE_DPMS_OFF`) for OLED-safe lock-screen sleep.
+    pub fn set_dpms_off(&mut self) -> io::Result<()> {
+        if self.dpms_off {
+            return Ok(());
+        }
+        let _ = self.node.drain_flip_events();
+        self.flip_pending = false;
+        if self.hw_cursor.is_some() {
+            let _ = self.node.set_cursor_bo(self.crtc_id, 0, 0, 0, 0, 0);
+        }
+        if let Some(pid) = self.dpms_prop_id {
+            self.node.set_object_property(
+                self.connector_id,
+                DRM_MODE_OBJECT_CONNECTOR,
+                pid,
+                3, // DRM_MODE_DPMS_OFF
+            )?;
+        } else {
+            self.node.set_crtc(self.crtc_id, 0, &[], None)?;
+        }
+        self.dpms_off = true;
+        Ok(())
+    }
+
+    /// Powers the display panel back on (`DRM_MODE_DPMS_ON`) and restores active CRTC scanout.
+    pub fn set_dpms_on(&mut self) -> io::Result<()> {
+        if !self.dpms_off {
+            return Ok(());
+        }
+        if let Some(pid) = self.dpms_prop_id {
+            let _ = self.node.set_object_property(
+                self.connector_id,
+                DRM_MODE_OBJECT_CONNECTOR,
+                pid,
+                0, // DRM_MODE_DPMS_ON
+            );
+        }
+        let fb_id = match (self.gpu_front_slot, &self.gpu_fbs) {
+            (Some(s), Some(fbs)) => fbs[s & 1].fb_id,
+            _ => self.buffers[self.front_idx].fb_id,
+        };
+        let res = self
+            .node
+            .set_crtc(self.crtc_id, fb_id, &[self.connector_id], Some(self.mode));
+        let _ = self.node.drain_flip_events();
+        self.dpms_off = false;
+        self.flip_pending = false;
+        self.connector_disconnected = false;
+        self.modeset_done = res.is_ok();
+        self.last_modeset_at = Instant::now();
+        self.buf_needs_full = [true, true];
+        self.buf_dirty = [None, None];
+        self.apply_hardware_cursor_state();
+        res
+    }
+
     /// Restores the saved console CRTC and drops DRM master so another VT can take over display.
     pub fn suspend_for_vt_switch(&mut self) {
         let _ = self.node.drain_flip_events();
         self.flip_pending = false;
+        if self.dpms_off {
+            if let Some(pid) = self.dpms_prop_id {
+                let _ = self.node.set_object_property(
+                    self.connector_id,
+                    DRM_MODE_OBJECT_CONNECTOR,
+                    pid,
+                    0,
+                );
+            }
+            self.dpms_off = false;
+        }
         if self.hdr_enabled {
             let _ = self.set_hdr_enabled(false, self.hdr_max_nits);
         }
@@ -1241,6 +1315,17 @@ impl Drop for KmsScanoutSink {
     fn drop(&mut self) {
         let _ = self.node.drain_flip_events();
         self.flip_pending = false;
+        if self.dpms_off {
+            if let Some(pid) = self.dpms_prop_id {
+                let _ = self.node.set_object_property(
+                    self.connector_id,
+                    DRM_MODE_OBJECT_CONNECTOR,
+                    pid,
+                    0, // DRM_MODE_DPMS_ON
+                );
+            }
+            self.dpms_off = false;
+        }
         if self.hdr_enabled || self.hdr_blob_id.is_some() {
             let _ = self.set_hdr_enabled(false, self.hdr_max_nits);
         }

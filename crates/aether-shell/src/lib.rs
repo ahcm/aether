@@ -11,6 +11,7 @@ use aether_wire::{Rect, Stratum, SurfaceInfo};
 
 pub mod audio;
 pub mod launcher;
+pub mod lockscreen;
 pub mod mpris;
 pub mod notifications;
 pub mod png;
@@ -18,6 +19,10 @@ pub use audio::{VolumeAction, apply_volume_action, query_volume_status};
 pub use launcher::{
     LauncherEntry, LauncherState, discover_entries, hit_test_launcher_row, launcher_geometry,
     render_launcher,
+};
+pub use lockscreen::{
+    LockScreenState, LockStatus, LogindLockMonitor, format_lock_clock_and_date,
+    render_lock_screen, resolve_current_username,
 };
 pub use mpris::{MprisCommand, send_mpris_command};
 pub use notifications::{

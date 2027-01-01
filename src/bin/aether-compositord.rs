@@ -84,6 +84,7 @@ struct DaemonArgs {
     hdr_mode: HdrMode,
     hdr_max_nits: u32,
     sdr_white_nits: u32,
+    lock_dpms_secs: u64,
     width: u32,
     height: u32,
     tick_ms: u64,
@@ -109,6 +110,7 @@ OPTIONS:
     --hdr <auto|on|off>         HDR10 BT.2020 PQ output mode (default: auto)
     --hdr-max-nits <NITS>       HDR10 mastering peak luminance in nits (default: 1000)
     --sdr-white-nits <NITS>     SDR reference white luminance in HDR mode (default: 203)
+    --lock-dpms-secs <SECS>     Blank display via DPMS after N idle seconds while locked (default: 30, 0=off)
     --evdev-auto                Open and grab all readable /dev/input/event* devices
     --evdev <DEVICE>            Attach an explicit /dev/input/event* device (repeatable)
     --natural-scroll            Reverse mouse wheel direction (or set AETHER_NATURAL_SCROLL=1)
@@ -144,6 +146,10 @@ fn parse_args() -> DaemonArgs {
         hdr_mode: HdrMode::Auto,
         hdr_max_nits: 1000,
         sdr_white_nits: 203,
+        lock_dpms_secs: env::var("AETHER_LOCK_DPMS_SECS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(30),
         width: 320,
         height: 240,
         tick_ms: 16,
@@ -200,6 +206,11 @@ fn parse_args() -> DaemonArgs {
             "--sdr-white-nits" => {
                 if let Some(v) = args.next().and_then(|s| s.parse().ok()) {
                     cfg.sdr_white_nits = v;
+                }
+            }
+            "--lock-dpms-secs" => {
+                if let Some(v) = args.next().and_then(|s| s.parse().ok()) {
+                    cfg.lock_dpms_secs = v;
                 }
             }
             "--width" => {
@@ -412,6 +423,8 @@ fn main() -> std::io::Result<()> {
     let mut vt_state = VtState::Active;
     let mut last_watched_fds: Vec<i32> = Vec::new();
     let mut last_hotplug_check = Instant::now();
+    let mut was_session_locked = false;
+    let mut last_lock_activity = Instant::now();
 
     while !terminate.load(Ordering::Acquire) {
         {
@@ -515,17 +528,34 @@ fn main() -> std::io::Result<()> {
             continue;
         }
 
+        let locked_now = compositor.is_session_locked();
         for action in evdev.drain_actions() {
+            if locked_now {
+                last_lock_activity = Instant::now();
+                if let Some(ref mut sink) = kms_sink {
+                    if sink.is_dpms_off() {
+                        if sink.set_dpms_on().is_ok() {
+                            eprintln!("aether-compositord: display dpms on (lock wake)");
+                        }
+                        compositor.mark_dirty();
+                    }
+                }
+            }
             match action {
                 InputAction::Compositor(ev) => {
-                    if let aether_wire::InputEvent::PointerMove { x, y } = ev {
-                        if let Some(ref mut sink) = kms_sink {
-                            sink.move_hardware_cursor(x, y);
+                    if !locked_now {
+                        if let aether_wire::InputEvent::PointerMove { x, y } = ev {
+                            if let Some(ref mut sink) = kms_sink {
+                                sink.move_hardware_cursor(x, y);
+                            }
                         }
                     }
                     compositor.inject_hardware_input(ev);
                 }
                 InputAction::SwitchVt(vt) => {
+                    if locked_now {
+                        continue;
+                    }
                     let current = aether_wire::active_vt();
                     if session_vt.is_none() {
                         session_vt = current;
@@ -558,6 +588,9 @@ fn main() -> std::io::Result<()> {
                     }
                 }
                 InputAction::TerminateSession => {
+                    if locked_now {
+                        continue;
+                    }
                     terminate.store(true, Ordering::SeqCst);
                     break;
                 }
@@ -570,7 +603,8 @@ fn main() -> std::io::Result<()> {
 
         let flip_completed = kms_sink.as_mut().is_some_and(|sink| sink.poll_flip_events());
         let now = Instant::now();
-        if uevent.as_ref().is_some_and(|u| u.poll_drm_hotplug()) {
+        let dpms_sleeping = kms_sink.as_ref().is_some_and(|s| s.is_dpms_off());
+        if !dpms_sleeping && uevent.as_ref().is_some_and(|u| u.poll_drm_hotplug()) {
             last_hotplug_check = now;
             if let Some(ref mut sink) = kms_sink {
                 if sink.handle_hotplug_event() {
@@ -584,7 +618,7 @@ fn main() -> std::io::Result<()> {
                     eprintln!("aether-compositord: kms connector disconnected (awaiting display reconnect)");
                 }
             }
-        } else if last_hotplug_check.elapsed() >= Duration::from_millis(500) {
+        } else if !dpms_sleeping && last_hotplug_check.elapsed() >= Duration::from_millis(500) {
             last_hotplug_check = now;
             if let Some(ref mut sink) = kms_sink {
                 if sink.check_hotplug_and_recover() {
@@ -593,6 +627,37 @@ fn main() -> std::io::Result<()> {
                 }
             }
         }
+
+        let locked_after_poll = compositor.is_session_locked();
+        if locked_after_poll && !was_session_locked {
+            was_session_locked = true;
+            last_lock_activity = now;
+            if let Some(ref mut sink) = kms_sink {
+                sink.set_hardware_cursor_visible(false);
+            }
+        } else if !locked_after_poll && was_session_locked {
+            was_session_locked = false;
+            if let Some(ref mut sink) = kms_sink {
+                if sink.is_dpms_off() {
+                    let _ = sink.set_dpms_on();
+                    compositor.mark_dirty();
+                }
+                sink.set_hardware_cursor_visible(true);
+            }
+        }
+        if locked_after_poll
+            && args.lock_dpms_secs > 0
+            && last_lock_activity.elapsed() >= Duration::from_secs(args.lock_dpms_secs)
+        {
+            if let Some(ref mut sink) = kms_sink {
+                if !sink.is_dpms_off() && !sink.is_connector_disconnected() {
+                    if sink.set_dpms_off().is_ok() {
+                        eprintln!("aether-compositord: display dpms off (session locked)");
+                    }
+                }
+            }
+        }
+
         let flip_blocked = kms_sink.as_ref().is_some_and(|sink| sink.is_flip_pending());
         if (now >= next_frame || flip_completed) && !flip_blocked {
             if compositor.frame_seq() == 0
@@ -601,8 +666,24 @@ fn main() -> std::io::Result<()> {
                 || compositor.has_expiring_grants()
             {
                 let _ = compositor.step_frame();
+                let locked_frame = compositor.is_session_locked();
+                if locked_frame && !was_session_locked {
+                    was_session_locked = true;
+                    last_lock_activity = now;
+                    if let Some(ref mut sink) = kms_sink {
+                        sink.set_hardware_cursor_visible(false);
+                    }
+                } else if !locked_frame && was_session_locked {
+                    was_session_locked = false;
+                    if let Some(ref mut sink) = kms_sink {
+                        if sink.is_dpms_off() {
+                            let _ = sink.set_dpms_on();
+                        }
+                        sink.set_hardware_cursor_visible(true);
+                    }
+                }
                 if let Some(ref mut sink) = kms_sink {
-                    if sink.is_connector_disconnected() {
+                    if sink.is_connector_disconnected() || sink.is_dpms_off() {
                         compositor.finish_gpu_direct_frame();
                         compositor.release_scanout_fences();
                     } else {
@@ -751,15 +832,29 @@ fn main() -> std::io::Result<()> {
                 }
                 // Immediately drain any input + client IPC (such as Wayland bridge poll_input/sync)
                 // that arrived while step_frame() or KMS present was executing.
+                let locked_post = compositor.is_session_locked();
                 for action in evdev.drain_actions() {
+                    if locked_post {
+                        last_lock_activity = Instant::now();
+                        if let Some(ref mut sink) = kms_sink {
+                            if sink.is_dpms_off() {
+                                if sink.set_dpms_on().is_ok() {
+                                    eprintln!("aether-compositord: display dpms on (lock wake)");
+                                }
+                                compositor.mark_dirty();
+                            }
+                        }
+                    }
                     if let InputAction::Compositor(ev) = action {
-                        if let aether_wire::InputEvent::PointerMove { x, y } = ev {
-                            if let Some(ref mut sink) = kms_sink {
-                                sink.move_hardware_cursor(x, y);
+                        if !locked_post {
+                            if let aether_wire::InputEvent::PointerMove { x, y } = ev {
+                                if let Some(ref mut sink) = kms_sink {
+                                    sink.move_hardware_cursor(x, y);
+                                }
                             }
                         }
                         compositor.inject_hardware_input(ev);
-                    } else if matches!(action, InputAction::TerminateSession) {
+                    } else if matches!(action, InputAction::TerminateSession) && !locked_post {
                         terminate.store(true, Ordering::SeqCst);
                         break;
                     }

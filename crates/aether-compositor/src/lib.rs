@@ -860,9 +860,19 @@ impl HeadlessCompositor {
         self.last_composited_damage
     }
 
+    /// Returns true when any committed `Stratum::SessionLock` surface is active.
+    pub fn is_session_locked(&self) -> bool {
+        self.surfaces
+            .values()
+            .any(|s| s.stratum == Stratum::SessionLock && s.committed.is_some())
+    }
+
     /// Returns `true` when a single root `Normal` surface fills the entire output (borderless
     /// fullscreen game/app), used to enable CRTC VRR automatically in `--vrr auto` mode.
     pub fn is_single_fullscreen_surface(&self) -> bool {
+        if self.is_session_locked() {
+            return false;
+        }
         if self.direct_scanout_sid.is_some() || self.fast_present_sid.is_some() {
             return true;
         }
@@ -2312,7 +2322,7 @@ impl HeadlessCompositor {
             );
         }
 
-        if self.config.cursor_visible && !self.config.hardware_cursor {
+        if self.config.cursor_visible && !self.config.hardware_cursor && !self.is_session_locked() {
             let ui_scale = if out_w >= 2560 || out_h >= 1600 { 2 } else { 1 };
             draw_cursor(
                 &mut self.framebuffer,

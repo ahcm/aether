@@ -62,6 +62,7 @@ pub const KEY_PAUSE: u16 = 119;
 pub const KEY_LEFTMETA: u16 = 125;
 pub const KEY_RIGHTMETA: u16 = 126;
 pub const KEY_STOP: u16 = 128;
+pub const KEY_SCREENLOCK: u16 = 152;
 pub const KEY_NEXTSONG: u16 = 163;
 pub const KEY_PLAYPAUSE: u16 = 164;
 pub const KEY_PREVIOUSSONG: u16 = 165;

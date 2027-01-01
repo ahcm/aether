@@ -38,7 +38,7 @@ Run any binary with `--help` for its full option list.
 | `aether-session` | Orchestrates a complete desktop session (`compositord`, `brokerd`, `shelld`, `wayland-bridge`) |
 | `aether-compositord` | Data-plane compositor daemon (headless or `--kms /dev/dri/card0`) |
 | `aether-brokerd` | Control-plane capability policy broker daemon |
-| `aether-shelld` | Trusted HiDPI status bar, tiling WM, global hotkeys, builtin runner, MPRIS2/volume control, native `org.freedesktop.Notifications` toast overlay, screenshots |
+| `aether-shelld` | Trusted HiDPI status bar, tiling WM, global hotkeys, builtin runner, `SessionLock` screenlock, MPRIS2/volume control, native `org.freedesktop.Notifications` toast overlay, screenshots |
 | `aether-wayland-bridge` | Isolated Wayland compatibility bridge and rootless Xwayland XWM |
 | `aether-term` | Native HiDPI PTY terminal emulator (zero Wayland overhead) |
 | `aether-demo-app` | Minimal interactive native Aether client |
@@ -95,6 +95,7 @@ Modifier is `Alt` or `Super` by default (pass `--super-only` or `--mod-key super
 | `Mod + F` | Toggle monocle layout |
 | `Mod + Shift + F` | Toggle borderless fullscreen (enables VRR in `--vrr auto`) |
 | `Mod + Shift + H` | Toggle live KMS HDR10 output (`HDR` badge in status bar) |
+| `Mod + Shift + L` / `XF86ScreenSaver` | Lock session (`Stratum::SessionLock`, PAM `unix_chkpwd`, auto-DPMS sleep & `logind` suspend lock) |
 | `Mod + Q` | Close focused window |
 | `PrintScreen` / `Mod + P` | Save PNG screenshot to `~/Pictures` |
 | `Volume Up / Down / Mute / MicMute` | PipeWire (`wpctl`) / PulseAudio (`pactl`) volume control with OSD |

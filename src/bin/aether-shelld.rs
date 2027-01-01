@@ -11,6 +11,7 @@
 //! - `Mod+F`: toggle monocle layout
 //! - `Mod+Shift+F`: toggle true borderless fullscreen (hides top bar)
 //! - `Mod+Shift+H`: toggle live KMS HDR10 output
+//! - `Mod+Shift+L` / `XF86ScreenSaver`: lock session (`Stratum::SessionLock`, PAM `unix_chkpwd`)
 //! - `Mod+1..9` / `Mod+Left/Right`: switch workspace (+Shift moves focused window)
 //! - `Mod+Q`: close focused window
 //! - `PrintScreen` / `Mod+P`: capture capability-gated PNG screenshot
@@ -29,15 +30,16 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use aether_client::{BrokerClient, CommitParams, CompositorClient};
 use aether_input::{
     BTN_LEFT, KEY_BACKSPACE, KEY_MICMUTE, KEY_MUTE, KEY_NEXTSONG, KEY_PAUSE, KEY_PLAY,
-    KEY_PLAYPAUSE, KEY_PREVIOUSSONG, KEY_STOP, KEY_STOPCD, KEY_VOLUMEDOWN, KEY_VOLUMEUP, MOD_ALT,
-    MOD_ANY, MOD_CTRL, MOD_SHIFT, MOD_SUPER,
+    KEY_PLAYPAUSE, KEY_PREVIOUSSONG, KEY_SCREENLOCK, KEY_STOP, KEY_STOPCD, KEY_VOLUMEDOWN,
+    KEY_VOLUMEUP, MOD_ALT, MOD_ANY, MOD_CTRL, MOD_SHIFT, MOD_SUPER,
 };
 use aether_shell::{
-    LauncherState, MasterStackTiler, MprisCommand, NotifEvent, NotificationQueue,
-    NotificationServer, ToastStackLayout, VolumeAction, WORKSPACE_COUNT, apply_volume_action,
-    compute_toast_layout, discover_entries, encode_argb8888_png, hit_test_launcher_row,
-    hit_test_toast, launcher_geometry, query_volume_status, render_launcher, render_notifications,
-    render_status_bar_full, send_mpris_command,
+    LauncherState, LockScreenState, LogindLockMonitor, MasterStackTiler, MprisCommand, NotifEvent,
+    NotificationQueue, NotificationServer, ToastStackLayout, VolumeAction, WORKSPACE_COUNT,
+    apply_volume_action, compute_toast_layout, discover_entries, encode_argb8888_png,
+    format_lock_clock_and_date, hit_test_launcher_row, hit_test_toast, launcher_geometry,
+    query_volume_status, render_launcher, render_lock_screen, render_notifications,
+    render_status_bar_full, resolve_current_username, send_mpris_command,
 };
 use aether_term::{KeyboardLayout, evdev_key_to_ansi_layout};
 use aether_wire::{
@@ -50,6 +52,7 @@ const KEY_1: u32 = 2;
 const KEY_9: u32 = 10;
 const KEY_TAB: u32 = 15;
 const KEY_Q: u32 = 16;
+const KEY_W: u32 = 17;
 const KEY_R: u32 = 19;
 const KEY_U: u32 = 22;
 const KEY_P: u32 = 25;
@@ -226,6 +229,51 @@ fn launch_command(args: &ShellArgs, cmd: &str) -> Result<(), String> {
             eprintln!("aether-shelld: runner launched `{cmd}`");
         })
         .map_err(|e| format!("spawn failed: {e}"))
+}
+
+struct ActiveLockScreen {
+    handle: Handle,
+    surface_id: u64,
+    state: LockScreenState,
+    last_clock_refresh: Instant,
+}
+
+fn commit_lock_screen(
+    cc: &mut CompositorClient,
+    lock: &mut ActiveLockScreen,
+    out_w: u32,
+    out_h: u32,
+    scale: u32,
+) -> std::io::Result<()> {
+    let shm = ShmMemfd::create((out_w as usize) * (out_h as usize) * 4)?;
+    {
+        let mut map = shm.map_mut()?;
+        render_lock_screen(&lock.state, out_w, out_h, scale, map.as_mut_slice());
+    }
+    let _ = cc.commit_surface(CommitParams {
+        surface_handle: lock.handle,
+        width: out_w,
+        height: out_h,
+        stride: out_w * 4,
+        pos_x: 0,
+        pos_y: 0,
+        damage: Rect {
+            x: 0,
+            y: 0,
+            width: out_w,
+            height: out_h,
+        },
+        clip: None,
+        transform: Transform2D::default(),
+        color: ColorMeta::default(),
+        protection: ProtectionFlags::default(),
+        semantics: Vec::new(),
+        buffer: Some(&shm),
+        acquire_fence: None,
+        release_fence: None,
+    });
+    lock.state.dirty = false;
+    Ok(())
 }
 
 struct ActiveLauncher {
@@ -409,25 +457,34 @@ fn main() -> std::io::Result<()> {
     };
 
     let (_, session_token) = bc.authenticate().expect("shell auth");
-    let bar_stratum = match bc.request_capability(
+    let (max_stratum, bar_stratum, surf_cap_tok) = match bc.request_capability(
         CapabilityScope::CreateSurface {
-            max_stratum: Stratum::Overlay,
+            max_stratum: Stratum::SessionLock,
         },
         0,
     ) {
-        Ok((_, _, tok)) => (Stratum::Overlay, tok),
-        Err(_) => {
-            let (_, _, tok) = bc
-                .request_capability(
-                    CapabilityScope::CreateSurface {
-                        max_stratum: Stratum::Floating,
-                    },
-                    0,
-                )
-                .expect("shell fallback surface cap");
-            (Stratum::Floating, tok)
-        }
+        Ok((_, _, tok)) => (Stratum::SessionLock, Stratum::Overlay, tok),
+        Err(_) => match bc.request_capability(
+            CapabilityScope::CreateSurface {
+                max_stratum: Stratum::Overlay,
+            },
+            0,
+        ) {
+            Ok((_, _, tok)) => (Stratum::Overlay, Stratum::Overlay, tok),
+            Err(_) => {
+                let (_, _, tok) = bc
+                    .request_capability(
+                        CapabilityScope::CreateSurface {
+                            max_stratum: Stratum::Floating,
+                        },
+                        0,
+                    )
+                    .expect("shell fallback surface cap");
+                (Stratum::Floating, Stratum::Floating, tok)
+            }
+        },
     };
+    let can_lock = max_stratum >= Stratum::SessionLock;
     let (_, _, lay_tok) = bc
         .request_capability(CapabilityScope::LayoutControl, 0)
         .expect("shell layout cap");
@@ -453,7 +510,7 @@ fn main() -> std::io::Result<()> {
             }
         }
     }
-    for kc in [KEY_F, KEY_H, KEY_TAB] {
+    for kc in [KEY_F, KEY_H, KEY_L, KEY_TAB] {
         for &mods in shift_mods {
             if let Ok((_, _, tok)) = bc.request_capability(
                 CapabilityScope::RegisterHotkey {
@@ -501,6 +558,7 @@ fn main() -> std::io::Result<()> {
         KEY_VOLUMEUP,
         KEY_PAUSE,
         KEY_STOP,
+        KEY_SCREENLOCK,
         KEY_MICMUTE,
         KEY_PLAYPAUSE,
         KEY_PLAY,
@@ -534,7 +592,7 @@ fn main() -> std::io::Result<()> {
         }
         Err(last_err.unwrap())
     };
-    let surf_cap_h = activate_retry(bar_stratum.1).expect("activate bar cap");
+    let surf_cap_h = activate_retry(surf_cap_tok).expect("activate surface cap");
     let lay_cap_h = activate_retry(lay_tok).expect("activate layout cap");
     let mut failed_hotkeys = 0usize;
     for tok in hotkey_tokens {
@@ -547,7 +605,7 @@ fn main() -> std::io::Result<()> {
     }
 
     let (bar_handle, _bar_sid) = cc
-        .create_surface(surf_cap_h, bar_stratum.0)
+        .create_surface(surf_cap_h, bar_stratum)
         .expect("create status bar");
 
     let mut tiler = MasterStackTiler::new(out_w, out_h);
@@ -561,6 +619,13 @@ fn main() -> std::io::Result<()> {
     let mut status_notice: Option<(String, Instant)> = None;
     let mut held_vol_key: Option<(u32, Instant)> = None;
     let mut launcher: Option<ActiveLauncher> = None;
+    let mut lock_screen: Option<ActiveLockScreen> = None;
+    let lock_username = resolve_current_username();
+    let mut logind_monitor = if can_lock {
+        LogindLockMonitor::connect()
+    } else {
+        None
+    };
     let notif_server = match NotificationServer::start() {
         Ok(srv) => {
             eprintln!("aether-shelld: notifications service active (org.freedesktop.Notifications)");
@@ -589,11 +654,51 @@ fn main() -> std::io::Result<()> {
     const PREV_SONG_KC: u32 = KEY_PREVIOUSSONG as u32;
     const STOP_CD_KC: u32 = KEY_STOPCD as u32;
     const STOP_KC: u32 = KEY_STOP as u32;
+    const SCREENLOCK_KC: u32 = KEY_SCREENLOCK as u32;
     const BS_KC: u32 = KEY_BACKSPACE as u32;
 
     while !terminate.load(Ordering::Acquire) {
         let mut layout_dirty = false;
+        let mut trigger_lock = false;
+        if let Some(ref mut mon) = logind_monitor {
+            if mon.poll_lock_requested() {
+                trigger_lock = true;
+            }
+        }
         while let Ok(Some(deliv)) = cc.poll_input() {
+            if let Some(ref mut lock) = lock_screen {
+                if deliv.target_surface_id == lock.surface_id {
+                    if let InputEvent::Key {
+                        keycode,
+                        modifiers,
+                        pressed: true,
+                    } = deliv.event
+                    {
+                        match keycode {
+                            KEY_ENTER | KEY_KPENTER => lock.state.submit(),
+                            KEY_ESC => lock.state.clear_password(),
+                            BS_KC => lock.state.pop_char(),
+                            KEY_U | KEY_W if (modifiers & MOD_CTRL) != 0 => {
+                                lock.state.clear_password();
+                            }
+                            _ => {
+                                if (modifiers & (MOD_CTRL | MOD_ALT | MOD_SUPER)) == 0 {
+                                    if let Some(bytes) = evdev_key_to_ansi_layout(
+                                        keycode, modifiers, false, kb_layout,
+                                    ) {
+                                        if let Ok(text) = std::str::from_utf8(&bytes) {
+                                            if !text.starts_with('\x1b') {
+                                                lock.state.push_str(text);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
             if deliv.hotkey_cap_handle.is_none() {
                 // Click on a visible notification toast card dismisses it immediately.
                 if let Some((_, toast_sid, ref layout, ref mut last_ty)) = toast_surface {
@@ -785,7 +890,7 @@ fn main() -> std::io::Result<()> {
                         if let Some(l) = launcher.take() {
                             let _ = cc.destroy_surface(l.handle);
                             let _ = cc.focus_surface(lay_cap_h, tiler.focused.unwrap_or(0));
-                        } else if let Ok((lh, lsid)) = cc.create_surface(surf_cap_h, bar_stratum.0)
+                        } else if let Ok((lh, lsid)) = cc.create_surface(surf_cap_h, bar_stratum)
                         {
                             let entries = discover_entries(exe_dir.as_deref());
                             let (lw, lh_px, lx, ly) =
@@ -846,8 +951,15 @@ fn main() -> std::io::Result<()> {
                         }
                     }
                     KEY_L => {
-                        tiler.adjust_master_ratio(5);
-                        layout_dirty = true;
+                        if (modifiers & MOD_SHIFT) != 0 {
+                            trigger_lock = true;
+                        } else {
+                            tiler.adjust_master_ratio(5);
+                            layout_dirty = true;
+                        }
+                    }
+                    SCREENLOCK_KC => {
+                        trigger_lock = true;
                     }
                     KEY_M => {
                         if tiler.monocle || tiler.fullscreen {
@@ -989,6 +1101,55 @@ fn main() -> std::io::Result<()> {
             }
         }
 
+        if trigger_lock && lock_screen.is_none() {
+            if can_lock {
+                if let Some(l) = launcher.take() {
+                    let _ = cc.destroy_surface(l.handle);
+                }
+                if let Some((th, _, _, _)) = toast_surface.take() {
+                    let _ = cc.destroy_surface(th);
+                }
+                held_vol_key = None;
+                if let Ok((lh, lsid)) = cc.create_surface(surf_cap_h, Stratum::SessionLock) {
+                    let (hm, date) = format_lock_clock_and_date();
+                    let mut active = ActiveLockScreen {
+                        handle: lh,
+                        surface_id: lsid,
+                        state: LockScreenState::new(lock_username.clone(), hm, date),
+                        last_clock_refresh: Instant::now(),
+                    };
+                    let _ = commit_lock_screen(&mut cc, &mut active, out_w, out_h, tiler.scale);
+                    lock_screen = Some(active);
+                    eprintln!("aether-shelld: session locked ({lock_username})");
+                }
+            } else {
+                status_notice = Some((
+                    "LOCK UNAVAILABLE".to_owned(),
+                    Instant::now() + Duration::from_secs(3),
+                ));
+            }
+        }
+
+        if let Some(ref mut lock) = lock_screen {
+            let now_lock = Instant::now();
+            if lock.state.poll(now_lock) == Some(true) {
+                let unlocked = lock_screen.take().unwrap();
+                let _ = cc.destroy_surface(unlocked.handle);
+                let _ = cc.focus_surface(lay_cap_h, tiler.focused.unwrap_or(0));
+                notif_queue.dirty = true;
+                eprintln!("aether-shelld: session unlocked ({lock_username})");
+            } else {
+                if lock.last_clock_refresh.elapsed() >= Duration::from_secs(5) {
+                    let (hm, date) = format_lock_clock_and_date();
+                    lock.state.update_clock(hm, date);
+                    lock.last_clock_refresh = now_lock;
+                }
+                if lock.state.dirty {
+                    let _ = commit_lock_screen(&mut cc, lock, out_w, out_h, tiler.scale);
+                }
+            }
+        }
+
         if let Some(ref mut l) = launcher {
             if l.dirty {
                 let _ = commit_launcher(&mut cc, l, tiler.scale);
@@ -997,11 +1158,13 @@ fn main() -> std::io::Result<()> {
 
         // Poll org.freedesktop.Notifications D-Bus events, expire old toasts, and update overlay.
         let now_notif = Instant::now();
-        notif_queue.set_fullscreen(tiler.fullscreen, now_notif);
+        notif_queue.set_fullscreen(tiler.fullscreen || lock_screen.is_some(), now_notif);
         if let Some(ref srv) = notif_server {
             for ev in srv.poll_events() {
                 match ev {
-                    NotifEvent::Show(n) => notif_queue.push(n, tiler.fullscreen, now_notif),
+                    NotifEvent::Show(n) => {
+                        notif_queue.push(n, tiler.fullscreen || lock_screen.is_some(), now_notif)
+                    }
                     NotifEvent::Close(id) => {
                         notif_queue.close_by_id(id);
                     }
@@ -1011,7 +1174,7 @@ fn main() -> std::io::Result<()> {
                 srv.notify_closed(expired_id, 1);
             }
         }
-        if notif_queue.dirty {
+        if lock_screen.is_none() && notif_queue.dirty {
             notif_queue.dirty = false;
             if let Some(layout) =
                 compute_toast_layout(notif_queue.visible(), out_w, out_h, bar_h, tiler.scale)
@@ -1019,7 +1182,7 @@ fn main() -> std::io::Result<()> {
                 let created = if let Some((h, sid, ref mut prev_lay, _)) = toast_surface {
                     *prev_lay = layout.clone();
                     Some((h, sid))
-                } else if let Ok((h, sid)) = cc.create_surface(surf_cap_h, bar_stratum.0) {
+                } else if let Ok((h, sid)) = cc.create_surface(surf_cap_h, bar_stratum) {
                     toast_surface = Some((h, sid, layout.clone(), -1));
                     Some((h, sid))
                 } else {
@@ -1078,7 +1241,7 @@ fn main() -> std::io::Result<()> {
         if let Ok(surfaces) = cc.list_surfaces(lay_cap_h) {
             let prev_focused = tiler.focused;
             tiler.sync_windows(&surfaces);
-            if launcher.is_none() && tiler.focused != prev_focused {
+            if launcher.is_none() && lock_screen.is_none() && tiler.focused != prev_focused {
                 let _ = cc.focus_surface(lay_cap_h, tiler.focused.unwrap_or(0));
             }
 
